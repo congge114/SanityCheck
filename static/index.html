@@ -161,6 +161,20 @@
                                :aria-invalid="!seedValid" placeholder="留空则每次随机" autocomplete="off">
                         <span class="bad" x-show="!seedValid">输入 0 至 2147483647 的整数</span>
                     </label>
+                    <label class="side-field">评判画像
+                        <select class="control select-control" x-model="modelProfile">
+                            <option value="auto">自动匹配</option>
+                            <template x-for="profile in profiles" :key="profile.id">
+                                <option :value="profile.id" x-text="profile.name"></option>
+                            </template>
+                        </select>
+                    </label>
+                    <label class="check-inline">
+                        <input type="checkbox" :checked="judgeOn" @change="judgeOverride = $event.target.checked">
+                        混合模型裁判
+                    </label>
+                    <button class="btn btn-xs btn-ghost judge-settings-link" type="button"
+                            x-show="judgeOn && !config.judge_model" @click="openSettings()">前往设置配置裁判模型</button>
                 </div>
             </section>
 
@@ -306,6 +320,7 @@
                                     </div>
                                     <div class="score-meta">
                                         <span>置信度 <b class="mono" x-text="pct(score?.confidence)"></b></span>
+                                        <span class="chip info" x-show="score?.profile_name" x-text="score?.profile_name"></span>
                                         <span class="chip warn" x-show="score?.cap_applied" x-text="capLabel(score?.cap_applied)"></span>
                                     </div>
                                 </div>
@@ -329,6 +344,13 @@
                                         <span x-show="score?.sniffer_penalty" class="chip warn" x-text="'嗅探 −' + score?.sniffer_penalty"></span>
                                     </div>
                                 </div>
+                            </div>
+
+                            <div class="judge-summary" x-show="record?.judge_enabled && score">
+                                <span>客观确定性分 <b class="mono" x-text="fmt(score?.deterministic_score, 1)"></b></span>
+                                <span>模型裁判分 <b class="mono" x-text="score?.judge_score == null ? '未计分' : fmt(score?.judge_score, 1)"></b></span>
+                                <p class="chip warn" x-show="score?.self_judge_warning">裁判与被测模型可能同源或共用代理节点</p>
+                                <p class="chip warn" x-show="score?.judge_divergence_warning" x-text="score?.judge_divergence_warning"></p>
                             </div>
 
                             <div class="attribution">
@@ -591,6 +613,7 @@
                             <div class="panel-tools" x-show="tab === 'history'">
                                 <select class="control select-control control-inline" aria-label="筛选历史软件"
                                         :value="historyAgent" @change="setHistoryAgent($event.target.value)">
+                                    <option value="" :selected="!historyAgent">全部软件</option>
                                     <template x-for="option in agentOptions" :key="option.id">
                                         <option :value="option.id" :selected="historyAgent === option.id" x-text="option.name"></option>
                                     </template>
@@ -618,10 +641,11 @@
                         <div class="tab-bar" role="tablist" aria-label="趋势视图">
                             <button type="button" :class="tab === 'history' && 'current'" :aria-pressed="tab === 'history'" @click="changeTab('history')">历史趋势</button>
                             <button type="button" :class="tab === 'sniffer' && 'current'" :aria-pressed="tab === 'sniffer'" @click="changeTab('sniffer')">嗅探延迟</button>
+                            <button type="button" :class="tab === 'compare' && 'current'" :aria-pressed="tab === 'compare'" @click="changeTab('compare')">横向对比</button>
                         </div>
 
                         <div class="chart-wrap">
-                            <div class="chart-legend">
+                            <div class="chart-legend" x-show="tab !== 'compare'">
                                 <span><i class="dot-cyan"></i><span x-text="tab === 'history' ? 'Sanity Score' : 'TTFT'"></span></span>
                                 <span>
                                     <i :class="tab === 'history' ? 'dot-green' : 'dot-violet'"></i>
@@ -629,14 +653,25 @@
                                 </span>
                             </div>
                             <div class="chart-stage">
-                                <canvas x-ref="trendCanvas" role="img" :aria-label="tab === 'history' ? '满血指数与 IPPure 纯净度历史曲线' : 'TTFT 与思考耗时趋势'"></canvas>
-                                <p class="chart-overlay" x-show="!chartReady || (tab === 'history' ? !historyRows.length : !sniffEvents.length)"
-                                   x-text="!chartReady ? '图表组件加载失败，可查看下方记录。' : tab === 'history' ? (historyLoading ? '正在载入历史…' : '当前筛选暂无历史记录') : '暂无捕获请求'"></p>
+                                <canvas x-ref="trendCanvas" role="img" :aria-label="tab === 'compare' ? '多运行指标分组柱状图' : tab === 'history' ? '满血指数与 IPPure 纯净度历史曲线' : 'TTFT 与思考耗时趋势'"></canvas>
+                                <p class="chart-overlay" x-show="!chartReady || (tab === 'compare' ? !comparison : tab === 'history' ? !historyRows.length : !sniffEvents.length)"
+                                   x-text="!chartReady ? '图表组件加载失败，可查看下方记录。' : tab === 'compare' ? '从历史记录选择 2–4 条进行对比' : tab === 'history' ? (historyLoading ? '正在载入历史…' : '当前筛选暂无历史记录') : '暂无捕获请求'"></p>
                             </div>
                         </div>
 
                         <div x-show="tab === 'history'" class="history-list">
+                            <div class="compare-actions" x-show="historyRows.length || compareIds.length">
+                                <span class="muted" x-text="'已选 ' + compareIds.length + ' / 4'"></span>
+                                <button type="button" class="btn btn-xs btn-ghost" :disabled="!compareIds.length || comparing" @click="compareIds = []">清空选择</button>
+                                <button type="button" class="btn btn-xs btn-primary" :disabled="compareIds.length < 2 || comparing"
+                                        @click="compareSelected()" x-text="comparing ? '正在对比…' : '对比已选'"></button>
+                            </div>
                             <template x-for="row in historyRows" :key="row.run_id">
+                              <div class="history-entry">
+                                <input type="checkbox" :checked="compareIds.includes(row.run_id)"
+                                       :disabled="comparing || row.status === 'running' || (compareIds.length >= 4 && !compareIds.includes(row.run_id))"
+                                       :aria-label="'选择对比 ' + (row.codex_model ?? agentName(row.agent_id)) + ' ' + time(row.started_at, true)"
+                                       @change="toggleCompare(row.run_id)">
                                 <button class="history-row" type="button" @click="openHistory(row.run_id)" :class="selectedHistory === row.run_id && 'current'">
                                     <time class="mono muted" x-text="time(row.completed_at ?? row.started_at, true)"></time>
                                     <span x-text="tierName(row.tier)"></span>
@@ -647,12 +682,67 @@
                                     </span>
                                     <b class="mono" x-text="fmt(row.sanity_score, 1)"></b>
                                 </button>
+                              </div>
                             </template>
                             <div class="paginator" x-show="historyTotal > 30">
                                 <button type="button" class="btn btn-xs btn-ghost" :disabled="historyOffset === 0" @click="loadHistory(historyOffset - 30)">上一页</button>
                                 <span class="muted mono" x-text="(historyOffset + 1) + '–' + (historyOffset + historyRows.length) + ' / ' + historyTotal"></span>
                                 <button type="button" class="btn btn-xs btn-ghost" :disabled="historyOffset + 30 >= historyTotal" @click="loadHistory(historyOffset + 30)">下一页</button>
                             </div>
+                        </div>
+
+                        <div class="comparison-matrix" x-show="tab === 'compare' && comparison">
+                            <table aria-label="运行指标与单题得分对比">
+                                <thead>
+                                    <tr>
+                                        <th scope="col">指标与题目</th>
+                                        <template x-for="(run, index) in (comparison?.runs ?? [])" :key="run.run_id">
+                                            <th scope="col">
+                                                <span x-text="(index + 1) + '. ' + (run.codex_model ?? agentName(run.agent_id))"></span>
+                                                <small x-text="[agentName(run.agent_id), tierName(run.tier), time(run.started_at, true)].join(' · ')"></small>
+                                                <small x-text="run.profile_name ?? '—'"></small>
+                                                <small x-show="run.seed != null" x-text="'Seed ' + run.seed"></small>
+                                            </th>
+                                        </template>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <template x-for="metric in comparisonMetrics" :key="metric[0]">
+                                        <tr>
+                                            <th scope="row" x-text="metric[1]"></th>
+                                            <template x-for="run in (comparison?.runs ?? [])" :key="run.run_id">
+                                                <td class="mono" x-text="fmt(run[metric[0]], 1)"></td>
+                                            </template>
+                                        </tr>
+                                    </template>
+                                    <tr>
+                                        <th scope="row">单题耗时中位数</th>
+                                        <template x-for="run in (comparison?.runs ?? [])" :key="run.run_id">
+                                            <td class="mono" x-text="ms(run.median_case_duration_ms)"></td>
+                                        </template>
+                                    </tr>
+                                    <tr>
+                                        <th scope="row">Token 总数</th>
+                                        <template x-for="run in (comparison?.runs ?? [])" :key="run.run_id">
+                                            <td class="mono" x-text="count(run.total_tokens)"></td>
+                                        </template>
+                                    </tr>
+                                    <tr>
+                                        <th scope="row">归因</th>
+                                        <template x-for="run in (comparison?.runs ?? [])" :key="run.run_id">
+                                            <td x-text="run.attribution_title ?? '—'"></td>
+                                        </template>
+                                    </tr>
+                                    <template x-for="row in (comparison?.cases ?? [])" :key="row.case_id">
+                                        <tr>
+                                            <th scope="row" :title="row.case_id" x-text="row.title"></th>
+                                            <template x-for="run in comparison.runs" :key="run.run_id">
+                                                <td class="mono" x-text="fmt(row.scores[run.run_id], 1)"></td>
+                                            </template>
+                                        </tr>
+                                    </template>
+                                </tbody>
+                            </table>
                         </div>
 
                         <div x-show="tab === 'sniffer'" class="anomalies">
@@ -712,6 +802,30 @@
                 <label class="check-inline" x-show="config.openai_api_key_set">
                     <input type="checkbox" x-model="clearApiKey">清除已保存的 API Key
                 </label>
+                <section class="judge-settings auth-cache-card" aria-label="模型裁判配置">
+                    <strong>模型裁判配置</strong>
+                    <label class="check-inline"><input type="checkbox" x-model="settingsDraft.judge_enabled">默认开启混合模型裁判</label>
+                    <label>裁判提供商
+                        <select class="control select-control" :value="settingsDraft.judge_provider" @change="setJudgeProvider($event.target.value)">
+                            <option value="openai_api">OpenAI 兼容 API</option>
+                            <option value="anthropic_api">Anthropic API</option>
+                            <option value="gemini_api">Gemini API</option>
+                        </select>
+                    </label>
+                    <label>裁判 Base URL<input class="control" type="url" required x-model="settingsDraft.judge_base_url"></label>
+                    <label>裁判模型<input class="control" x-model="settingsDraft.judge_model" placeholder="输入独立的裁判模型 ID"></label>
+                    <label>裁判 API Key 环境变量<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.judge_api_key_env"></label>
+                    <label>裁判 API Key<input class="control" type="password" x-model="settingsDraft.judge_api_key" :disabled="clearJudgeKey" placeholder="留空保持不变" autocomplete="new-password"></label>
+                    <label class="check-inline" x-show="config.judge_api_key_set"><input type="checkbox" x-model="clearJudgeKey">清除本地保存的裁判 Key</label>
+                    <small>开启后，题目指定的沙盒代码及配置允许的模型回复会发送给裁判提供商。</small>
+                    <div class="auth-cache-actions">
+                        <button class="btn btn-xs btn-ghost" type="button" @click="testJudge()" :disabled="testingJudge || saving"
+                                x-text="testingJudge ? '测试中…' : '测试裁判连通性'"></button>
+                        <small>使用已保存的配置</small>
+                    </div>
+                    <span role="status" x-show="judgeTest" :class="judgeTest?.ok ? 'good' : 'bad'"
+                          x-text="judgeTest?.ok ? '连接正常，Rubric JSON 验证通过' : judgeTest?.error"></span>
+                </section>
                 <label>嗅探代理上游地址<input class="control" type="url" required x-model="settingsDraft.sniffer_upstream_url" spellcheck="false"></label>
                 <label>嗅探代理监听端口<input class="control" type="number" min="1" max="65535" required x-model.number="settingsDraft.sniffer_port"></label>
                 <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>

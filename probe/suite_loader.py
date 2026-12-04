@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from core.models import (
+    LlmJudgeValidatorSpec,
     AstValidatorSpec, BenchmarkSuite, FormatValidatorSpec, SandboxStateValidatorSpec,
     UnitTestValidatorSpec, VisionCaptchaValidatorSpec,
 )
@@ -121,6 +122,12 @@ def _check_cases(suite: BenchmarkSuite) -> None:
                             errors.append({"path": image_loc, "message": "Captcha image path overlaps a case file"})
                         fixture_files.add(parts)
                         fixture_parents.update(parents)
+                case LlmJudgeValidatorSpec():
+                    for pos, target in enumerate(spec.config.target_files):
+                        _safe_case_path(target, [*config_loc, "target_files", pos], errors)
+                    ids = [item.id for item in spec.config.rubric]
+                    if len(set(ids)) != len(ids):
+                        errors.append({"path": [*config_loc, "rubric"], "message": "Duplicate rubric item ID"})
     if errors:
         raise SuiteValidationError(errors)
 

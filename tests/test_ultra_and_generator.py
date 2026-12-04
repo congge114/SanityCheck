@@ -51,8 +51,7 @@ def test_dag_vectors_interpolate_only_supported_case_fields(tmp_data_dir: Path) 
     assert instance.fixtures[0].path == template.fixtures[0].path
     assert json.loads(instance.fixtures[0].content) == generated["dag_weights"]
     assert instance.follow_up_turns == ["prefix=" + generated["dag_prefix"]]
-    unit_test = instance.validators[-1]
-    assert isinstance(unit_test, UnitTestValidatorSpec)
+    unit_test, = (spec for spec in instance.validators if isinstance(spec, UnitTestValidatorSpec))
     rendered = unit_test.config.test_code
     assert rendered and "{{" not in rendered and generated["dag_prefix"] in rendered
     compile(rendered, "<generated DAG test>", "exec")

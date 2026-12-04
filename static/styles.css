@@ -485,6 +485,9 @@ svg { vertical-align: middle; }
     -webkit-appearance: none;
     appearance: none;
     padding-right: 24px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='m3.2 4.7 2.8 2.8 2.8-2.8' fill='none' stroke='%2364748b' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
     background-position: right 8px center;
@@ -646,7 +649,7 @@ svg { vertical-align: middle; }
 }
 .score-top {
     display: grid;
-    grid-template-columns: 196px minmax(0, 1fr);
+    grid-template-columns: minmax(218px, auto) minmax(0, 1fr);
     gap: 18px;
     align-items: center;
 }
@@ -654,7 +657,7 @@ svg { vertical-align: middle; }
     padding-right: 16px;
     border-right: 1px solid var(--border-hairline);
 }
-.score-row { display: flex; align-items: baseline; gap: 6px; }
+.score-row { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
 .score-val {
     font-size: 48px;
     font-weight: 700;
@@ -662,7 +665,7 @@ svg { vertical-align: middle; }
     letter-spacing: -0.045em;
     color: var(--text-primary);
 }
-.score-max { font-size: 13px; color: var(--text-faint); }
+.score-max { font-size: 13px; color: var(--text-faint); white-space: nowrap; }
 .grade-tag {
     margin-left: 4px;
     align-self: center;
@@ -984,6 +987,35 @@ details[open] > summary .chevron { transform: rotate(180deg); }
     font-size: 11.5px;
     border-bottom: 1px solid var(--border-hairline);
 }
+.judge-summary, .compare-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    padding: 8px 12px;
+    font-size: 12px;
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    background: rgba(255, 255, 255, 0.5);
+}
+.judge-summary .chip { white-space: normal; }
+.judge-settings > label:not(.check-inline) { display: grid; gap: 4px; }
+.judge-settings-link { justify-self: start; }
+.compare-actions { margin: 8px 12px; }
+.history-entry { display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: center; }
+.history-entry > input { margin: 0 auto; accent-color: var(--linear-indigo); }
+.comparison-matrix { overflow-x: auto; padding: 8px 12px 14px; }
+.comparison-matrix table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.comparison-matrix th, .comparison-matrix td {
+    min-width: 104px;
+    padding: 8px 9px;
+    border-bottom: 1px solid var(--border-hairline);
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+}
+.comparison-matrix thead th { background: rgba(255, 255, 255, 0.62); }
+.comparison-matrix small { display: block; color: var(--text-muted); font-weight: 400; }
 .validator {
     border-top: 1px solid var(--border-hairline);
     padding-top: 8px;

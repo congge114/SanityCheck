@@ -12,7 +12,9 @@ from threading import Event
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+import respx
 import yaml
 
 # Recent Starlette releases prefer httpx2 for TestClient. Keep exercising the
@@ -235,10 +237,97 @@ def test_multi_agent_routes_and_config_never_return_key(api_client, tmp_path: Pa
     assert completed["status"] == "completed" and completed["network_report"]["target_agent"] == "claude_code"
     assert completed["benchmark_report"]["agent_id"] == "claude_code"
     assert completed["benchmark_report"]["passed_cases"] == 3
-    assert client.get("/api/history").json()["total"] == 0
+    assert client.get("/api/history").json()["total"] == 1
+    assert client.get("/api/history?agent_id=codex").json()["total"] == 0
     assert client.get("/api/history?agent_id=claude_code").json()["runs"][0]["agent_id"] == "claude_code"
     assert client.get("/api/baseline?tier=lite&agent_id=claude_code").json()["sample_count"] == 1
     assert client.get("/api/baseline?tier=lite").json()["sample_count"] == 0
+
+
+@respx.mock
+def test_profiles_judge_and_cross_run_compare(api_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _, _ = api_client
+    key = "synthetic-private-rubric-key"
+    monkeypatch.setattr("probe.llm_judge.ProxyDetector.detect", lambda *_: ProxyDetectResult(routing_mode=RoutingMode.DIRECT))
+    url = "https://api.openai.com/v1/chat/completions"
+
+    def answer(request):
+        assert request.headers["Authorization"] == f"Bearer {key}"
+        assert key.encode() not in request.content
+        rubric_id = "connection" if b"Structured output check" in request.content else "architecture"
+        text = json.dumps({
+            "items": [{"id": rubric_id, "points": 2, "evidence": "agent message", "reason": key}],
+            "cheating_suspected": False,
+        })
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+    respx.post(url).mock(side_effect=answer)
+    assert {item["id"] for item in client.get("/api/profiles").json()} == {
+        "flagship_reasoning", "balanced_coding", "fast_lightweight",
+    }
+    configured = client.put("/api/config", json={"judge_api_key": key, "judge_model": "same-judge"})
+    assert configured.status_code == 200 and configured.json()["judge_api_key_set"]
+    for response in (configured, client.get("/api/config")):
+        assert "judge_api_key" not in response.json() and key not in response.text
+    assert client.put("/api/config", json={"judge_api_key": None}).json()["judge_api_key_set"]
+    assert client.post("/api/judge/test").json() == {"ok": True}
+
+    payload = {
+        "id": "review", "name": "Rubric test", "description": "Local plus judge", "tier": "custom",
+        "metadata": {"estimated_tokens": 100, "estimated_duration_sec": 1},
+        "cases": [{
+            "id": "audited", "title": "Audited", "category": "reasoning", "prompt": "return a result",
+            "validators": [
+                {"type": "format_check", "id": "anchor", "required": True,
+                 "config": {"must_match_regex": ["^never returned$"]}},
+                {"type": "llm_judge", "id": "review", "config": {
+                    "rubric": [{"id": "architecture", "title": "Architecture", "criteria": "Cite concrete evidence"}],
+                }},
+            ],
+        }],
+    }
+    assert client.post("/api/suites/import", files={"file": ("review.json", json.dumps(payload))}).status_code == 201
+    service = client.app.state.services
+    assert client.portal is not None
+
+    async def wait_until_finished() -> None:
+        if service._active is not None:
+            await service._active.task
+
+    def run(suite_id: str, judge: bool) -> dict[str, Any]:
+        response = client.post("/api/diagnostics/run", json={
+            "suite_id": suite_id, "run_network": False, "codex_model": "same-judge", "enable_judge": judge,
+            "model_profile": "fast_lightweight",
+        })
+        assert response.status_code == 202
+        with client.websocket_connect(f"/ws/events?run_id={response.json()['run_id']}") as ws:
+            for _ in range(30):
+                message = ws.receive_json()
+                assert key not in json.dumps(message)
+                if message["event"] == "run.completed":
+                    break
+            else:
+                pytest.fail("Diagnostic did not complete")
+        client.portal.call(wait_until_finished)
+        return message["payload"]
+
+    audited, lite = run("review", True), run("lite", False)
+    score = audited["sanity_result"]
+    assert score["profile_id"] == "fast_lightweight" and score["self_judge_warning"]
+    assert (score["deterministic_score"], score["judge_score"]) == (0, 100)
+    assert audited["benchmark_report"]["case_results"][0]["score"] <= 40
+    assert lite["sanity_result"]["judge_score"] is None
+    ids = [audited["run_id"], lite["run_id"]]
+    comparison = client.get("/api/compare", params={"run_ids": ",".join(ids)}).json()
+    assert [row["run_id"] for row in comparison["runs"]] == ids
+    assert comparison["runs"][0]["judge_score"] == 100
+    matrix = {row["case_id"]: row["scores"] for row in comparison["cases"]}
+    assert matrix["audited"][ids[1]] is None
+    assert any(row[ids[0]] is None and row[ids[1]] == 100 for row in matrix.values())
+    assert client.get("/api/compare", params={"run_ids": f"{ids[0]},{ids[0]}"}).status_code == 422
+    assert client.get("/api/compare", params={"run_ids": f"{ids[0]},missing"}).status_code == 404
+    assert all(key.encode() not in path.read_bytes() for path in service.storage.db_path.parent.glob("sanitycheck.db*"))
+    assert client.put("/api/config", json={"judge_api_key": ""}).json()["judge_api_key_set"] is False
 
 
 def test_local_auth_cache_status_and_reset(api_client, codex_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

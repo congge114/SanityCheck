@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from math import isfinite
-from statistics import median
+from statistics import mean, median
 from typing import Any, Literal
 
 from core.models import (
     AttributionCode, BaselineComparison, BenchmarkReport, BenchmarkSuite, CodexAuthCacheStatus,
     GatewayStatus, NetworkProbeReport, RoutingConsistencyStatus, SanityScoreResult, SnifferMetricEvent,
+    weighted_validator_score,
 )
+from core.profiles import MODEL_PROFILES, ModelProfileSpec
 from probe.network import compute_ip_composite_score
 
 _WEIGHTS = {
@@ -51,7 +53,10 @@ class SanityScorer:
         sniffer_events: list[SnifferMetricEvent] | None = None,
         recent_runs: list[dict[str, Any]] | None = None,
         auth_cache: CodexAuthCacheStatus | None = None,
+        profile: ModelProfileSpec | None = None,
+        self_judge_warning: bool = False,
     ) -> SanityScoreResult:
+        profile = profile or MODEL_PROFILES["balanced_coding"]
         tier = suite.tier if suite is not None else (
             benchmark_report.tier if benchmark_report is not None else "standard"
         )
@@ -73,18 +78,24 @@ class SanityScorer:
         flags = {flag for event in sniffer_events or () for flag in event.anomaly_flags}
         penalty = min(20, 15 * ("MODEL_MISMATCH" in flags) + 10 * ("ZERO_REASONING_ANOMALY" in flags))
         reasoning_penalty = 0.0
+        deterministic_score, judge_score = _review_scores(benchmark_report, suite)
+        divergence = None
+        if (deterministic_score is not None and judge_score is not None
+                and abs(deterministic_score - judge_score) >= profile.judge_divergence_threshold):
+            divergence = "确定性单测与模型裁判分歧较大，建议展开单题证据人工复核"
         if benchmark_report is None:
-            bench, latency, baseline = 0.0, 0.0, BaselineComparison()
+            bench, objective, latency, baseline = 0.0, 0.0, 0.0, BaselineComparison()
             raw, cap = ip - penalty, None
             messages.append("本次只评估网络。运行一套题库即可测量 Codex 算力。")
         else:
             bench = benchmark_report.weighted_score
+            objective = deterministic_score if judge_score is not None and deterministic_score is not None else bench
             samples = baseline_samples or []
-            latency, baseline = _benchmark_latency(benchmark_report, samples)
+            latency, baseline = _benchmark_latency(benchmark_report, samples, profile, objective)
             wb, wi, wl = _WEIGHTS[tier]
             raw = wb * bench + wi * ip + wl * latency - penalty
-            cap = (55.0, "BENCHMARK_BELOW_40") if bench < 40 else (
-                (72.0, "BENCHMARK_BELOW_60") if bench < 60 else None
+            cap = (55.0, f"BENCHMARK_BELOW_{profile.severe_cap_threshold}") if objective < profile.severe_cap_threshold else (
+                (72.0, f"BENCHMARK_BELOW_{profile.moderate_cap_threshold}") if objective < profile.moderate_cap_threshold else None
             )
             reasoning_median = baseline.baseline_median_reasoning_ms
             threshold = 0.35 * reasoning_median if reasoning_median is not None and (
@@ -109,10 +120,12 @@ class SanityScorer:
         session_risk = (
             auth_cache is not None and auth_cache.has_auth_cache
             and network_report is not None and network_report.ippure.fraud_score <= 25 and ip >= 75
-            and benchmark_report is not None and bench < 75
-            and type(last_bench) in {int, float} and 0 <= last_bench < 75
+            and benchmark_report is not None and objective < profile.bench_pass_threshold
+            and type(last_bench) in {int, float} and 0 <= last_bench < profile.bench_pass_threshold
         )
-        code, title, detail, action = _attribute(network_report, benchmark_report, ip, baseline, session_risk)
+        code, title, detail, action = _attribute(
+            network_report, benchmark_report, ip, baseline, session_risk, objective, profile.bench_pass_threshold,
+        )
         messages.insert(0, action)
         if tier == "lite" and benchmark_report is not None and 55 <= score <= 82:
             messages.append("建议切换 standard (~91%) 或 deep (~97%) 档位进行高置信度复测")
@@ -124,7 +137,33 @@ class SanityScorer:
             cap_applied=cap[1] if cap is not None else None, attribution_code=code, attribution_title=title,
             attribution_detail=detail, recommendations=messages, baseline=baseline,
             session_poisoning_suspected=code is AttributionCode.SESSION_POISONING_SUSPECTED,
+            profile_id=profile.id, profile_name=profile.name, deterministic_score=deterministic_score,
+            judge_score=judge_score, judge_divergence_warning=divergence, self_judge_warning=self_judge_warning,
         )
+
+
+def _review_scores(
+    report: BenchmarkReport | None, suite: BenchmarkSuite | None,
+) -> tuple[float | None, float | None]:
+    if report is None:
+        return None, None
+    if not any(case.validator_results for case in report.case_results):
+        return report.weighted_score, None
+    weights = {case.id: max(0.0, case.weight) for case in suite.cases} if suite else {}
+    objective_sum = weight_sum = 0.0
+    judges = []
+    for case in report.case_results:
+        local = [item for item in case.validator_results if item.validator_type != "llm_judge"]
+        judges.extend(item.score for item in case.validator_results
+                      if item.validator_type == "llm_judge" and not item.details.get("skipped"))
+        score = weighted_validator_score(local) if case.validator_results else case.score
+        if any(item.required and not item.passed for item in local):
+            score = min(score, 40.0)
+        weight = weights.get(case.case_id, 1.0)
+        objective_sum += weight * score
+        weight_sum += weight
+    return (round(objective_sum / weight_sum, 1) if weight_sum else 0.0,
+            round(mean(judges), 1) if judges else None)
 
 
 def _reasoning_samples(samples: list[dict[str, float]]) -> list[float]:
@@ -157,7 +196,7 @@ def _check_reasoning_bypass(report: BenchmarkReport, threshold_ms: float) -> boo
 
 
 def _benchmark_latency(
-    report: BenchmarkReport, samples: list[dict[str, float]],
+    report: BenchmarkReport, samples: list[dict[str, float]], profile: ModelProfileSpec, objective: float,
 ) -> tuple[float, BaselineComparison]:
     baseline = SanityScorer.summarize_baseline(samples)
     if baseline.baseline_median_score is not None:
@@ -170,11 +209,11 @@ def _benchmark_latency(
     assert baseline.baseline_median_duration_ms is not None
     ratio = report.median_case_duration_ms / baseline.baseline_median_duration_ms
     baseline.duration_ratio = ratio
-    if ratio > 1.40:
-        return max(35.0, 100.0 - (ratio - 1.40) * 45.0), baseline
+    if ratio > profile.slow_ratio_threshold:
+        return max(35.0, 100.0 - (ratio - profile.slow_ratio_threshold) * 45.0), baseline
     if ratio >= 0.60:
         return 100.0, baseline
-    if ratio < 0.45 and report.weighted_score < 75:
+    if ratio < profile.fast_downgrade_ratio and objective < profile.bench_pass_threshold:
         baseline.suspicious_fast_downgrade = True
         return 25.0, baseline
     return 95.0, baseline
@@ -182,7 +221,7 @@ def _benchmark_latency(
 
 def _attribute(
     network: NetworkProbeReport | None, benchmark: BenchmarkReport | None,
-    ip: float, baseline: BaselineComparison, session_risk: bool,
+    ip: float, baseline: BaselineComparison, session_risk: bool, bench: float, pass_threshold: float,
 ) -> tuple[AttributionCode, str, str, str]:
     if network is not None and network.dual_channel.proxy_effective is False:
         return (AttributionCode.PROXY_MISCONFIGURED, "代理出口配置异常",
@@ -203,7 +242,7 @@ def _attribute(
     if session_risk:
         return (AttributionCode.SESSION_POISONING_SUSPECTED,
                 "疑似旧 Session Token 风控标签残留（Session Poisoning）",
-                "当前 IP 纯净度较高，最近两次评测均低于 75 分，且本机存在 Codex 认证缓存。",
+                f"当前 IP 纯净度较高，最近两次评测均低于 {pass_threshold:g} 分，且本机存在 Codex 认证缓存。",
                 "若怀疑旧 Session Token 风控标签残留，请先备份并清理认证缓存，"
                 "再执行 codex login 重新登录，用同一模型复测。")
 
@@ -216,18 +255,17 @@ def _attribute(
                 f"IP 子分为 {ip:.1f}。",
                 "运行 standard 或 deep 题库获得算力评分。")
 
-    bench = benchmark.weighted_score
     risky = ip < 60 or (network is not None and network.ippure.fraud_score >= 51)
-    if risky and (bench < 75 or baseline.suspicious_fast_downgrade):
+    if risky and (bench < pass_threshold or baseline.suspicious_fast_downgrade):
         return (AttributionCode.IP_RISK_SILENT_DEGRADATION, "IPPure 风险过高触发静默降级",
                 f"IP 子分 {ip:.1f}、评测分 {bench:.1f}，风险信号与算力下降同时出现。",
                 "切换到信誉更好的出口，用相同题库和模型复测以核对影响。")
-    if ip >= 75 and bench < 75:
+    if ip >= 75 and bench < pass_threshold:
         detail = "当前出口的 IP 子分" if network is not None else "按缺省值估算的 IP 子分"
         return (AttributionCode.IP_CLEAN_REASONING_DEGRADED, "IP 纯净但深层推理不达标",
                 f"{detail}为 {ip:.1f}，评测分为 {bench:.1f}。",
                 "核对模型与推理设置，再用同一出口对比 standard 或 deep 题库结果。")
-    if ip < 55 and bench >= 75:
+    if ip < 55 and bench >= pass_threshold:
         return (AttributionCode.IP_RISK_LATENT_WARNING, "当前算力达标但 IPPure 风险偏高",
                 f"评测分 {bench:.1f} 已达标，IP 子分 {ip:.1f} 偏低。",
                 "比较其他出口的 IP 风险与网关状态，保留稳定的出口。")

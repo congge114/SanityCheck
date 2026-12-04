@@ -19,6 +19,7 @@ from core.models import (
 )
 from core.notifier import send_notification
 from core.paths import get_data_dir
+from core.profiles import MODEL_PROFILES, ModelProfileId, ModelProfileSpec, resolve_model_profile
 from core.proxy_detect import ProxyDetector
 from core.scorer import SanityScorer
 from core.storage import StorageManager
@@ -28,11 +29,12 @@ from probe.case_generator import MAX_SEED, resolve_seed
 from probe.codex_auth import inspect_codex_auth_cache, reset_codex_auth_cache
 from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN, discover_codex_models, read_codex_config
 from probe.codex_runner import CodexCLIInfo, CodexRunner
+from probe.llm_judge import LLMJudgeEvaluator, judge_secrets
 from probe.network import NetworkProbe
 from probe.proxy_sniffer import LocalProxySniffer, SnifferMode
 from probe.runners import BaseAgentRunner, RUNNER_REGISTRY, create_runner
 from probe.runners.base import redact_secrets
-from probe.runners.openai_api import api_secrets, valid_api_model
+from probe.runners.openai_api import valid_api_model
 from probe.suite_loader import SuiteLoader, SuiteValidationError
 
 router = APIRouter(prefix="/api")
@@ -51,6 +53,8 @@ class DiagnosticRequest(NetworkRequest):
     reasoning_effort: str | None = None
     run_network: bool = True
     seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
+    model_profile: ModelProfileId = "auto"
+    enable_judge: bool | None = None
 
 
 class SnifferStartRequest(BaseModel):
@@ -63,6 +67,7 @@ class SnifferStartRequest(BaseModel):
 class _ActiveRun:
     record: DiagnosticRunRecord
     cancel: asyncio.Event
+    profile: ModelProfileSpec
     reasoning_effort: str | None = None
     task: asyncio.Task[None] | None = None
 
@@ -93,7 +98,7 @@ class AppServices:
 
     async def health_snapshot(self) -> dict[str, Any]:
         settings = await asyncio.to_thread(self.config.load)
-        secrets = api_secrets(settings)
+        secrets = judge_secrets(settings)
         config = await asyncio.to_thread(read_codex_config)
         async with self._health_lock:
             if self.codex_runner is not None:
@@ -139,7 +144,7 @@ class AppServices:
             if cached is not None and monotonic() < cached[0]:
                 return cached[1]
             settings = await asyncio.to_thread(self.config.load)
-            secrets = api_secrets(settings)
+            secrets = judge_secrets(settings)
 
             async def status(agent_id: AgentId) -> AgentStatusItem:
                 runner = self.runner_for(agent_id, settings)
@@ -225,7 +230,7 @@ class AppServices:
             valid_model = valid_api_model if agent_id == "openai_api" else MODEL_ID_PATTERN.fullmatch
             if model is not None and not valid_model(model):
                 raise HTTPException(422, "Invalid Codex model ID" if agent_id == "codex" else "Invalid model ID")
-            if model is not None and any(secret in model for secret in api_secrets(settings)):
+            if model is not None and any(secret in model for secret in judge_secrets(settings)):
                 raise HTTPException(422, "Invalid model ID")
             effort = args.reasoning_effort or None
             if effort is not None and not REASONING_EFFORT_PATTERN.fullmatch(effort):
@@ -240,9 +245,13 @@ class AppServices:
                 run_id=str(uuid4()), status="running", tier=suite.tier if suite else "network",
                 suite_id=suite.id if suite else None,
                 codex_model=model, agent_id=agent_id, seed=resolve_seed(args.seed),
+                judge_enabled=bool(suite and (settings.judge_enabled if args.enable_judge is None else args.enable_judge)),
             )
             await self.storage.save_run(record)
-            active = _ActiveRun(record=record, cancel=asyncio.Event(), reasoning_effort=effort)
+            active = _ActiveRun(
+                record=record, cancel=asyncio.Event(), reasoning_effort=effort,
+                profile=resolve_model_profile(args.model_profile, agent_id, model, effort),
+            )
             self._active = active
             active.task = asyncio.create_task(self._run(active, args, suite, settings), name=f"diagnostic:{record.run_id}")
             return record.model_copy()
@@ -262,6 +271,7 @@ class AppServices:
     ) -> None:
         record, cancel = active.record, active.cancel
         run_id = record.run_id
+        evaluator = LLMJudgeEvaluator(settings) if record.judge_enabled else None
         try:
             await self.event_bus.publish("run.started", {
                 "run_id": run_id, "suite_id": record.suite_id, "tier": record.tier,
@@ -283,8 +293,10 @@ class AppServices:
 
             if suite is not None and not cancel.is_set():
                 runner = self.runner_for(record.agent_id, settings)
-                secrets = api_secrets(settings)
-                engine = BenchmarkEngine(runner, self.suites, self.event_bus, secrets=secrets)
+                secrets = judge_secrets(settings)
+                engine = BenchmarkEngine(
+                    runner, self.suites, self.event_bus, secrets=secrets, judge_evaluator=evaluator,
+                )
                 record.benchmark_report = await engine.run_suite(
                     suite, run_id, codex_model=record.codex_model, cancel_event=cancel,
                     reasoning_effort=active.reasoning_effort,
@@ -316,10 +328,20 @@ class AppServices:
                     record.status = "cancelled"
                 else:
                     recent = self.sniffer.get_recent_anomalies() if self.sniffer.get_status().running else []
+                    network = record.network_report
+                    target_proxy = settings.proxy_override if record.agent_id == "openai_api" else None
+                    if target_proxy is None and network is not None:
+                        target_proxy = network.proxy_info.proxy_url
+                    self_judging = evaluator is not None and evaluator.is_self_judging(
+                        record.agent_id, record.codex_model,
+                        settings.openai_api_base_url if record.agent_id == "openai_api" else None,
+                        target_proxy=target_proxy,
+                    )
                     record.sanity_result = SanityScorer.score(
                         suite=suite, network_report=record.network_report, benchmark_report=record.benchmark_report,
                         baseline_samples=samples, sniffer_events=recent,
                         recent_runs=recent_runs, auth_cache=auth_cache,
+                        profile=active.profile, self_judge_warning=self_judging,
                     )
                     record.status = "completed"
         except asyncio.CancelledError:
@@ -375,6 +397,17 @@ async def codex_models(request: Request) -> CodexModelsResponse:
 @router.get("/agents")
 async def agents(request: Request) -> list[AgentStatusItem]:
     return await _services(request).agents_snapshot()
+
+
+@router.get("/profiles")
+async def profiles() -> list[ModelProfileSpec]:
+    return list(MODEL_PROFILES.values())
+
+
+@router.post("/judge/test")
+async def test_judge_connection(request: Request) -> dict[str, Any]:
+    settings = await asyncio.to_thread(_services(request).config.load)
+    return await LLMJudgeEvaluator(settings).test_connection()
 
 
 @router.get("/agents/{agent_id}/models")
@@ -513,10 +546,42 @@ async def get_diagnostics(request: Request, run_id: str) -> DiagnosticRunRecord:
 @router.get("/history")
 async def history(
     request: Request, tier: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 30,
-    offset: Annotated[int, Query(ge=0)] = 0, model: str | None = None, agent_id: AgentId = "codex",
+    offset: Annotated[int, Query(ge=0)] = 0, model: str | None = None, agent_id: AgentId | None = None,
 ) -> dict[str, Any]:
     runs, total = await _services(request).storage.list_runs(tier, limit, offset, model or None, agent_id)
     return {"runs": runs, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/compare")
+async def compare(request: Request, run_ids: Annotated[str, Query(min_length=3, max_length=768)]) -> dict[str, Any]:
+    ids = [item.strip() for item in run_ids.split(",")]
+    if not 2 <= len(ids) <= 6 or not all(ids) or len(set(ids)) != len(ids):
+        raise HTTPException(422, "Specify 2–6 distinct run IDs")
+    storage = _services(request).storage
+    records = await asyncio.gather(*(storage.get_run(run_id) for run_id in ids))
+    runs, matrix = [], {}
+    for record in records:
+        if record is None:
+            raise HTTPException(404, "One or more diagnostic runs were not found")
+        benchmark, score = record.benchmark_report, record.sanity_result
+        runs.append({
+            "run_id": record.run_id, "started_at": record.started_at, "seed": record.seed,
+            "agent_id": record.agent_id, "codex_model": record.codex_model, "tier": record.tier,
+            "profile_name": score.profile_name if score else None, "sanity_score": score.sanity_score if score else None,
+            "deterministic_score": (score.deterministic_score if score and score.deterministic_score is not None
+                                    else benchmark.weighted_score if benchmark and not record.judge_enabled else None),
+            "judge_score": score.judge_score if score else None, "ip_component": score.ip_component if score else None,
+            "latency_component": score.latency_component if score else None,
+            "median_case_duration_ms": benchmark.median_case_duration_ms if benchmark else None,
+            "total_tokens": benchmark.total_tokens if benchmark else None,
+            "attribution_title": score.attribution_title if score else None,
+        })
+        for case in benchmark.case_results if benchmark else ():
+            row = matrix.setdefault(case.case_id, {
+                "case_id": case.case_id, "title": case.title, "scores": dict.fromkeys(ids),
+            })
+            row["scores"][record.run_id] = case.score
+    return {"runs": runs, "cases": list(matrix.values())}
 
 
 @router.get("/baseline")

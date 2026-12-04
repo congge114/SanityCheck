@@ -267,9 +267,31 @@ class VisionCaptchaValidatorSpec(BaseModel):
     required: bool
 
 
+class RubricItem(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=200)
+    criteria: str = Field(min_length=1, max_length=1000)
+    max_points: Literal[2] = 2
+
+
+class LlmJudgeConfig(BaseModel):
+    rubric: list[RubricItem] = Field(min_length=1, max_length=12)
+    target_files: list[str] = Field(default_factory=list, max_length=20)
+    include_agent_message: bool = True
+    max_code_chars: int = Field(default=12000, ge=1, le=40000)
+
+
+class LlmJudgeValidatorSpec(BaseModel):
+    type: Literal["llm_judge"]
+    id: str
+    config: LlmJudgeConfig
+    weight: float = 0.25
+    required: bool = False
+
+
 ValidatorSpec = Annotated[
     Union[AstValidatorSpec, UnitTestValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec,
-          VisionCaptchaValidatorSpec],
+          VisionCaptchaValidatorSpec, LlmJudgeValidatorSpec],
     Field(discriminator="type"),
 ]
 BenchmarkTier = Literal["lite", "standard", "deep", "ultra", "custom"]
@@ -321,13 +343,19 @@ class BenchmarkSuite(BaseModel):
 
 class ValidatorResult(BaseModel):
     validator_id: str
-    validator_type: Literal["ast_check", "unit_test", "format_check", "sandbox_state", "vision_captcha"]
+    validator_type: Literal["ast_check", "unit_test", "format_check", "sandbox_state", "vision_captcha", "llm_judge"]
     passed: bool
     score: Score
     weight: float = 1.0
     required: bool = False
     summary: str = ""
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+def weighted_validator_score(results: list[ValidatorResult]) -> float:
+    weights = [max(0.0, item.weight) for item in results]
+    total = sum(weights)
+    return sum(weight * item.score for weight, item in zip(weights, results)) / total if total else 0.0
 
 
 class CaseResult(BaseModel):
@@ -430,6 +458,12 @@ class SanityScoreResult(BaseModel):
     recommendations: list[str] = Field(default_factory=list)
     baseline: BaselineComparison
     session_poisoning_suspected: bool = False
+    profile_id: str = "balanced_coding"
+    profile_name: str = "均衡编程主力"
+    deterministic_score: Score | None = None
+    judge_score: Score | None = None
+    judge_divergence_warning: str | None = None
+    self_judge_warning: bool = False
 
 
 class DiagnosticRunRecord(BaseModel):
@@ -446,6 +480,7 @@ class DiagnosticRunRecord(BaseModel):
     error_message: str | None = None
     agent_id: AgentId = "codex"
     seed: int | None = None
+    judge_enabled: bool = False
 
 
 class CodexAuthFileInfo(BaseModel):

@@ -14,6 +14,7 @@ from probe.case_generator import CaseTemplateEngine, resolve_seed
 from probe.codex_runner import (
     CodexTurnOutput, SandboxContext, case_path_parts, file_sha256, safe_resolve_under_sandbox,
 )
+from probe.llm_judge import LLMJudgeEvaluator
 from probe.runners.base import BaseAgentRunner, redact_secrets
 from probe.suite_loader import SuiteLoader
 from probe.validators import ValidationContext, evaluate_case_validators
@@ -52,12 +53,13 @@ def _redact_captcha_codes(value: Any, pattern: re.Pattern[str]) -> Any:
 class BenchmarkEngine:
     def __init__(
         self, codex_runner: BaseAgentRunner, suite_loader: SuiteLoader, event_bus: EventBus,
-        *, secrets: tuple[str, ...] = (),
+        *, secrets: tuple[str, ...] = (), judge_evaluator: LLMJudgeEvaluator | None = None,
     ) -> None:
         self.codex_runner = codex_runner
         self.suite_loader = suite_loader
         self.event_bus = event_bus
         self.secrets = secrets
+        self.judge_evaluator = judge_evaluator
 
     async def run_suite(
         self, suite: BenchmarkSuite, run_id: str, codex_model: str | None = None,
@@ -197,8 +199,12 @@ class BenchmarkEngine:
                 ctx = ValidationContext(
                     sandbox.sandbox_dir, sandbox.initial_hashes, output.agent_message, output.raw_stdout,
                     dynamic_secrets=dynamic_secrets,
+                    judge_evaluator=self.judge_evaluator, judge_deadline=started + case.timeout_sec,
                 )
                 result.score, passed, result.validator_results = await evaluate_case_validators(case.validators, ctx)
+                for validation in result.validator_results:
+                    if validation.validator_type == "llm_judge" and validation.details.get("skipped"):
+                        await self.event_bus.log("warn", "judge", redact(validation.summary), run_id)
                 if secret_pattern is not None or self.secrets:
                     for validation in result.validator_results:
                         validation.summary = redact(validation.summary)

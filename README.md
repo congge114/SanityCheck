@@ -10,7 +10,6 @@
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Backend" src="https://img.shields.io/badge/FastAPI-Async-009688?logo=fastapi&logoColor=white"/>
   <img alt="Frontend" src="https://img.shields.io/badge/Frontend-Zero--Build%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-146%20Passed-22c55e"/>
 </p>
 
 ---
@@ -33,21 +32,24 @@
 - **双通道防泄漏校验**：对比直连通道与代理通道出口 IP，精准抓出“开了系统代理但实际没生效/同 IP 泄漏”的配置错误，并支持 macOS `scutil` / Windows 注册表 / TUN 透明代理识别。
 - **OpenAI 网关被动探测**：零 Token 消耗探测 `api.openai.com` 与 `chatgpt.com` 握手耗时、地区封禁（`GEO_RESTRICTED`）、限流（`429`）、Cloudflare 拦截与 `cf-ray` 边缘机房（如 `NRT`/`SJC`/`SIN`）。
 
-### 2. 自动检测本地 Codex 模型与面板直选
-- 自动发现本机 `codex` CLI（支持 macOS Homebrew / NVM / ChatGPT 桌面版内置 CLI 与 Windows `.exe`/`.cmd`）。
+### 2. 多软件适配与模型发现
+- 支持 Codex CLI、Claude Code、Gemini CLI 和 OpenAI 兼容 API。CLI 自动发现可执行文件，可在设置中指定路径。兼容 API 使用自定义 Base URL 与 API Key，模型列表支持自动发现和手动输入。
 - 只读解析 `$CODEX_HOME/config.toml` 与 `models_cache.json`（**白名单机制，绝不读取 `auth.json` 或任何 Provider 密钥**），主面板直接下拉切换：
   - **自动跟随当前模型** / 本机全部可用模型 / 手动输入任意模型 ID；
   - 动态匹配各模型支持的 **推理强度（`low` / `medium` / `high` / `xhigh` 等）**。
-- SQLite 历史基线按 **`(档位, 模型名)`** 自动隔离，横向对比多个模型互不污染。
+- SQLite 历史基线按 **软件、档位与模型** 隔离。网络探针使用对应厂商的网关。
 
-### 3. 三档内置题库 + 可插拔自定义题库（100% 本地确定性判分）
-**严禁依赖 LLM 当裁判**，全部题目通过 4 类本地确定性判分器组合验证：
+### 3. 四档内置题库与可插拔自定义题库
+默认由本地确定性判分器完成评测。开启模型裁判后，确定性必过规则与最低分门槛仍生效。
 
 | 档位 | 题量 | 考察覆盖范围 | 预估 Token | 预估耗时 | 检出置信度 |
 | :--- | :---: | :--- | :---: | :---: | :---: |
-| **Lite**（极速轻量） | 2 题 | 严格零冗余 JSON 推理、基础负向约束算法 | ~3,200 | ~35 s | **78%** |
-| **Standard**（标准推荐） | 4 题 | 严格 JSON、无 `OrderedDict`/`lru_cache` 的 O(1) TTL LRU、跨文件隐蔽 Bug 修复、沙盒工具链调用 | ~11,000 | ~110 s | **91%** |
-| **Deep**（深度高压） | 7 题 | Standard 全部 4 题 + 多模块状态机深层不变量定位 + 500 组固定种子 Unicode Fuzz + 多轮 `codex exec resume` 指令一致性校验 | ~29,000 | ~300 s | **97%** |
+| **Lite**（极速轻量） | 3 题 | 严格 JSON、负向约束算法与状态追踪微探针 | ~3,200 | ~35 s | **78%** |
+| **Standard**（标准推荐） | 5 题 | 严格 JSON、O(1) TTL LRU、跨文件修复、沙盒工具链和状态追踪 | ~11,000 | ~110 s | **91%** |
+| **Deep**（深度高压） | 9 题 | Standard 核心题、多模块状态机、Unicode Fuzz、多轮解析器与视觉路由探针 | ~29,000 | ~300 s | **97%** |
+| **Ultra**（极限高压） | 5 题 | 动态账本、并发取消、增量 DAG、跨模块审计与三轮查询演化 | ~48,000 | ~480 s | **99%** |
+
+Ultra 的参数化题默认使用随机种子。填写固定种子可在不同模型或节点复现题面和断言，结果页支持一键复用。表中置信度为题库配置值。
 
 - **四大确定性判分器**：
   - `ast_check`：静态 AST 检查禁用 import / 调用 / 装饰器 / 语法结构（`Global`、`Nonlocal`、`BareExcept`、`Recursion`、`EvalExec` 等）与必需符号；
@@ -56,7 +58,14 @@
   - `sandbox_state`：基于执行前 SHA-256 快照审计文件存在性、受保护契约文件防篡改与修改文件数上限。
 - **自定义题库管理**：前端抽屉支持一键下载 YAML / JSON 标准模板、拖拽上传导入（最大 2 MiB、20 题，内置路径穿越与 YAML 别名炸弹防护）、手风琴展开预览每题 Fixture 与判分规则。
 
-### 4. 0–100 满血指数（Sanity Score）与根因归因
+### 4. 评判画像、混合裁判与横向对比
+
+- 选择「自动匹配」或手动指定旗舰深度推理、均衡编程主力、轻量极速。画像分别应用达标线、快答降智与延迟阈值。
+- 模型裁判默认关闭。在设置中配置独立的 OpenAI 兼容、Anthropic 或 Gemini 裁判模型与密钥，保存后可测试连通性。开启后，题目指定的沙盒代码及允许的模型回复会发送给裁判提供商。
+- 裁判按 Rubric 逐项返回 0–2 分和证据。确定性必过项失败或确定性总分低于 40 时，单题仍判负并封顶 40。裁判异常时保留确定性分，报告会提示明显分歧和可识别的同源评审。
+- 在历史列表勾选 2–4 条记录，通过「对比已选」查看分组指标图和按题目对齐的分数矩阵。
+
+### 5. 0–100 满血指数（Sanity Score）与根因归因
 综合 **算力过测分**、**IP 纯净度分**、**历史耗时基线偏差**（可识别“耗时骤降 `<0.45x` 且得分下滑”的疑似秒答降智特征）与可选嗅探异常，输出 `S / A / B / C / D` 评级及明确归因：
 - `HEALTHY_FULL_POWER`：节点纯净，Codex 处于满血算力状态
 - `IP_RISK_SILENT_DEGRADATION`：IPPure 风险过高触发静默降级
@@ -65,7 +74,7 @@
 - `PROXY_MISCONFIGURED`：代理出口配置异常（未生效/同 IP 泄漏）
 - `GATEWAY_THROTTLED_OR_BLOCKED`：OpenAI 网关受限、风控拦截或不可达
 
-### 5. 可选轻量级本地代理嗅探器
+### 6. 可选轻量级本地代理嗅探器
 - 仅监听 `127.0.0.1` 回环地址，**无需安装 MITM 根证书**，基于原生 `asyncio` + `httpx` 逐块透传 SSE 流。
 - 实时记录真实工作流中的 **TTFT（首字延迟）**、**思考阶段耗时（Thinking Duration）**、`cf-ray` 与异常标记（`MODEL_MISMATCH`、`ZERO_REASONING_ANOMALY`、`HIGH_TTFT_SPIKE`、`RATE_LIMIT_429`）。
 - 严格隐私边界：日志、事件流与 SQLite **绝不落盘任何 API Key、Prompt 或模型回复正文**。
@@ -76,7 +85,7 @@
 
 ### 环境准备
 - **Python 3.11+**
-- 本地已安装并登录 **Codex CLI**（可通过 `codex --version` 检查，或直接在页面「设置」中指定可执行文件路径）
+- 使用本地 CLI 时，安装并登录所选的 Codex、Claude Code 或 Gemini CLI。使用兼容 API 时，在页面「设置」中配置 Base URL 和密钥。
 
 ### macOS (Apple Silicon)
 
@@ -185,7 +194,7 @@ SanityCheck/
 │   ├── schema.json             # 自定义题库 Draft 2020-12 JSON Schema
 │   └── builtin/                # lite / standard / deep / template 内置题库
 ├── static/                     # 零构建前端面板（index.html / app.js / styles.css）
-└── tests/                      # 146 项离线自动化测试（零真实 API 消耗）
+└── tests/                      # 离线自动化测试（零真实 API 消耗）
 ```
 
 ---

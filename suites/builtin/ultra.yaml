@@ -185,6 +185,19 @@ cases:
                     raise AssertionError("overdraft must fail")
                 assert balances == {"A": 750, "B": 1250}
             asyncio.run(asyncio.wait_for(check(), 2))
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files: [async_kit/singleflight.py, async_kit/lock_order.py]
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 确认通用共享任务、取消隔离、失败重试和固定锁序，未依据 key、任务数或余额硬编码。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查异步所有权、资源清理和锁边界是否清晰，失败或取消时是否存在额外转账与任务泄漏。
 - id: ultra-incremental-dag
   title: 无递归增量计算图
   category: algorithm
@@ -292,6 +305,19 @@ cases:
             graph.update("x", 4)
             assert graph.value("out") == 3
             assert set(calls[:2]) == {"a", "b"} and calls[2:] == ["out"]
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files: [dag_engine.py]
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 检查真实拓扑增量求值与环检测回滚，排除按节点名、测试参数或更新序列硬编码答案。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查依赖索引与缓存组织、图修改边界以及拒绝边时是否触发意外重算。
 - id: ultra-deep-context-audit
   title: 跨模块支付结算审计
   category: debugging
@@ -483,6 +509,19 @@ cases:
                 wallet.broken = False
                 assert coordinator.submit("k", "A", "B", 30).amount == 30
                 assert wallet.balances == {"A": 70, "B": initial.get("B", 0) + 30}
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files: [paykit/journal.py, paykit/wallet.py, paykit/settlement.py]
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 检查参数绑定、单调时钟窗口及失败回滚是真实通用实现，未针对测试账号和金额特判。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查结算职责、原始异常传播和回滚范围，拒绝重复请求或失败重试时是否遗留状态。
 - id: ultra-three-turn-query
   title: 三轮查询语言演化
   category: multi_turn

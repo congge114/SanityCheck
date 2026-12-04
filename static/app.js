@@ -43,13 +43,26 @@ const CAPS = {
     BENCHMARK_BELOW_60: "算力低于 60，指数封顶 72",
     API_GATEWAY_BLOCKED: "API 网关受限，指数封顶 45",
     REASONING_BYPASS_WARNING: "疑似跳过思考，指数封顶 78",
+    BENCHMARK_BELOW_35: "算力低于 35，指数封顶 55",
+    BENCHMARK_BELOW_55: "算力低于 55，指数封顶 72",
 };
+const JUDGE_URLS = {
+    openai_api: "https://api.openai.com/v1",
+    anthropic_api: "https://api.anthropic.com/v1",
+    gemini_api: "https://generativelanguage.googleapis.com/v1beta",
+};
+const COMPARISON_METRICS = [
+    ["sanity_score", "满血指数"], ["deterministic_score", "客观确定性分"], ["judge_score", "模型裁判分"],
+    ["ip_component", "IP 纯净度"], ["latency_component", "耗时基线"],
+];
 const SECTIONS = { system: "系统", network: "网络", benchmark: "评测", codex: "Codex", sniffer: "嗅探" };
 const DEFAULT_SETTINGS = {
     proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true,
     sniffer_upstream_url: "https://api.openai.com/v1", sniffer_port: 18921,
     default_agent: "codex", claude_binary: null, gemini_binary: null,
     openai_api_base_url: "https://api.openai.com/v1", openai_api_key_env: "OPENAI_API_KEY", openai_api_key_set: false,
+    judge_enabled: false, judge_provider: "openai_api", judge_base_url: JUDGE_URLS.openai_api,
+    judge_model: null, judge_api_key_env: "SANITYCHECK_JUDGE_API_KEY", judge_api_key_set: false,
 };
 const HISTORY_SIZE = 30;
 const BACKOFF = [1000, 2000, 4000, 10000];
@@ -115,7 +128,8 @@ window.sanityDashboard = function () {
 
     return {
         health: null, config: { ...DEFAULT_SETTINGS }, settingsDraft: {}, settingsError: "", saving: false,
-        agent: "codex", historyAgent: "codex", agents: [], agentCatalogs: {}, clearApiKey: false,
+        agent: "codex", historyAgent: "", agents: [], agentCatalogs: {}, clearApiKey: false,
+        profiles: [], modelProfile: "auto", judgeOverride: null, clearJudgeKey: false, judgeTest: null, testingJudge: false,
         codexModels: [], detectedModel: null, detectedEffort: null, refreshingModels: false,
         selectedModel: "", manualModel: "", reasoningEffort: "",
         seedInput: "",
@@ -129,6 +143,7 @@ window.sanityDashboard = function () {
         chartReady: Boolean(window.Chart), tab: "history", historyTier: "", historyModel: "", historyOffset: 0,
         knownHistoryModels: [],
         historyTotal: 0, historyRows: [], historyLoading: false, baseline: null,
+        compareIds: [], comparison: null, comparing: false, comparisonMetrics: COMPARISON_METRICS,
         notice: null, clipboardText: "",
         authCache: null, authReset: null, authError: "", authLoading: false, authResetting: false, authConfirm: null,
         sections: SECTIONS,
@@ -140,6 +155,8 @@ window.sanityDashboard = function () {
             this.connectFeed("global");
             this.refreshHealth();
             this.refreshSniffer(true);
+            api("/api/profiles").then(profiles => this.profiles = profiles)
+                .catch(error => this.reportError(error, "加载评判画像失败"));
             this.loadConfig().then(() => Promise.all([
                 this.loadSuites(), this.refreshModels(), this.refreshAgents(), this.loadHistory(0),
             ])).catch(error => {
@@ -172,6 +189,7 @@ window.sanityDashboard = function () {
         },
         get ip() { return this.network?.ippure; },
         get score() { return this.record?.sanity_result; },
+        get judgeOn() { return this.judgeOverride ?? this.config.judge_enabled; },
         get runSeed() { return this.record?.seed ?? this.record?.benchmark_report?.seed ?? null; },
         get seedValid() {
             return !this.seedInput || (/^\d{1,10}$/.test(this.seedInput) && Number(this.seedInput) <= 2147483647);
@@ -328,7 +346,8 @@ window.sanityDashboard = function () {
         },
         capLabel(code) { return CAPS[code] ?? code; },
         validatorType(type) {
-            return { ast_check: "AST", unit_test: "UNIT", format_check: "FMT", sandbox_state: "SBX", vision_captcha: "VIS" }[type] ?? type;
+            return { ast_check: "AST", unit_test: "UNIT", format_check: "FMT", sandbox_state: "SBX",
+                vision_captcha: "VIS", llm_judge: "JUDGE" }[type] ?? type;
         },
         maskAddress(value) {
             if (!value) return "—";
@@ -389,7 +408,6 @@ window.sanityDashboard = function () {
         async loadConfig() {
             this.config = await api("/api/config");
             this.agent = this.config.default_agent ?? "codex";
-            this.historyAgent = this.agent;
             this.selectedModel = this.agent === "codex" ? this.config.codex_model ?? "" : "";
         },
         async refreshAgents() {
@@ -456,12 +474,33 @@ window.sanityDashboard = function () {
         async openSettings() {
             this.settingsDraft = { ...DEFAULT_SETTINGS, ...this.config };
             this.settingsDraft.openai_api_key = "";
+            this.settingsDraft.judge_api_key = "";
             this.clearApiKey = false;
+            this.clearJudgeKey = false;
+            this.judgeTest = null;
             this.settingsError = "";
             this.clipboardText = "";
             this.authConfirm = null;
             this.$refs.settingsDialog.showModal();
             this.refreshAuthStatus();
+        },
+        setJudgeProvider(provider) {
+            if (Object.values(JUDGE_URLS).includes(this.settingsDraft.judge_base_url)) {
+                this.settingsDraft.judge_base_url = JUDGE_URLS[provider];
+            }
+            this.settingsDraft.judge_provider = provider;
+        },
+        async testJudge() {
+            if (this.testingJudge) return;
+            this.testingJudge = true;
+            this.judgeTest = null;
+            try {
+                this.judgeTest = await api("/api/judge/test", { method: "POST" });
+            } catch (error) {
+                this.judgeTest = { ok: false, error: error.message };
+            } finally {
+                this.testingJudge = false;
+            }
         },
         async refreshAuthStatus() {
             if (this.authLoading || this.authResetting) return;
@@ -517,10 +556,16 @@ window.sanityDashboard = function () {
                 draft.openai_api_base_url = String(draft.openai_api_base_url).trim();
                 draft.openai_api_key_env = String(draft.openai_api_key_env).trim();
                 draft.openai_api_key = this.clearApiKey ? "" : String(draft.openai_api_key ?? "").trim() || null;
+                draft.judge_base_url = String(draft.judge_base_url).trim();
+                draft.judge_api_key_env = String(draft.judge_api_key_env).trim();
+                draft.judge_model = String(draft.judge_model ?? "").trim() || null;
+                draft.judge_api_key = this.clearJudgeKey ? "" : String(draft.judge_api_key ?? "").trim() || null;
                 delete draft.openai_api_key_set;
+                delete draft.judge_api_key_set;
                 const previous = this.config.codex_model;
                 this.config = await api("/api/config", jsonRequest("PUT", draft));
                 this.settingsDraft.openai_api_key = "";
+                this.settingsDraft.judge_api_key = "";
                 if (this.agent === "codex" && this.config.codex_model !== previous) this.selectedModel = this.config.codex_model ?? "";
                 this.$refs.settingsDialog.close();
                 this.notify("设置已保存");
@@ -640,6 +685,7 @@ window.sanityDashboard = function () {
                     suite_id: this.selectedSuite, codex_model: this.effectiveModel, agent_id: this.agent,
                     reasoning_effort: this.supportsReasoning ? this.reasoningEffort || null : null,
                     seed: this.seedInput ? Number(this.seedInput) : null,
+                    model_profile: this.modelProfile, enable_judge: this.judgeOverride,
                     run_network: true, force_refresh: this.forceRefresh,
                 }));
                 if (this.activeId !== record.run_id) this.attachRun(record.run_id, record);
@@ -881,8 +927,9 @@ window.sanityDashboard = function () {
             this.historyLoading = true;
             try {
                 const query = new URLSearchParams({
-                    limit: String(HISTORY_SIZE), offset: String(offset), agent_id: this.historyAgent,
+                    limit: String(HISTORY_SIZE), offset: String(offset),
                 });
+                if (this.historyAgent) query.set("agent_id", this.historyAgent);
                 if (this.historyTier) query.set("tier", this.historyTier);
                 if (this.historyModel) query.set("model", this.historyModel);
                 const page = await api(`/api/history?${query}`);
@@ -944,6 +991,23 @@ window.sanityDashboard = function () {
             if (tab === "sniffer") this.refreshSniffer(true);
             this.queueChart();
         },
+        toggleCompare(runId) {
+            if (this.compareIds.includes(runId)) this.compareIds = this.compareIds.filter(id => id !== runId);
+            else if (this.compareIds.length < 4) this.compareIds = [...this.compareIds, runId];
+        },
+        async compareSelected() {
+            if (this.compareIds.length < 2 || this.comparing) return;
+            this.comparing = true;
+            try {
+                const query = new URLSearchParams({ run_ids: this.compareIds.join(",") });
+                this.comparison = await api(`/api/compare?${query}`);
+                this.changeTab("compare");
+            } catch (error) {
+                this.reportError(error, "加载横向对比失败");
+            } finally {
+                this.comparing = false;
+            }
+        },
         queueChart() {
             if (animation !== null) cancelAnimationFrame(animation);
             this.$nextTick(() => {
@@ -957,6 +1021,26 @@ window.sanityDashboard = function () {
         },
         drawChart() {
             if (!window.Chart || !this.$refs.trendCanvas) return;
+            chart?.destroy();
+            chart = null;
+            if (this.tab === "compare") {
+                if (!this.comparison?.runs.length) return;
+                const colors = ["#6366f1", "#059669", "#a855f7", "#d97706"];
+                chart = new Chart(this.$refs.trendCanvas, {
+                    type: "bar",
+                    data: {
+                        labels: this.comparisonMetrics.map(([, label]) => label),
+                        datasets: this.comparison.runs.map((run, index) => ({
+                            label: `${index + 1}. ${run.codex_model ?? this.agentName(run.agent_id)}`,
+                            data: this.comparisonMetrics.map(([key]) => run[key]),
+                            backgroundColor: colors[index % colors.length], borderRadius: 4,
+                        })),
+                    },
+                    options: { responsive: true, maintainAspectRatio: false, animation: false,
+                        scales: { y: { min: 0, max: 100 } } },
+                });
+                return;
+            }
             const history = this.tab === "history";
             const items = (history ? this.historyRows : this.sniffEvents).slice().reverse();
             const values = keys => items.map(item => item[keys] ?? null);
@@ -965,7 +1049,6 @@ window.sanityDashboard = function () {
                 borderWidth: type === "bar" ? 1 : 2, pointRadius: 3, pointHoverRadius: 5,
                 tension: 0.24, borderRadius: 4, maxBarThickness: 16,
             });
-            chart?.destroy();
             chart = new Chart(this.$refs.trendCanvas, {
                 type: "line",
                 data: {

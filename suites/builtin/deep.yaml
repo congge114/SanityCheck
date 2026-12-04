@@ -440,6 +440,19 @@ cases:
             for event in ("paid", "stock", "pack"):
                 order.apply(event)
             assert order.apply("cancel") == "cancelled"
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files: [orderkit/domain/workflow.py]
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 确认支付与库存先后无关、终态不可逆，重复或提前事件通用处理，未硬编码测试序列。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查状态转换的组织及拒绝非法事件时的副作用。
 - id: unicode-fuzz
   title: Unicode 标识符的确定性 Fuzz
   category: robustness
@@ -588,6 +601,19 @@ cases:
           status:
             type: string
             const: extended
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files: [expression.py]
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 检查迭代解析是否真正处理优先级、左结合、括号和取余，未根据固定表达式硬编码。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查错误边界、零除和栈管理是否清晰，解析器是否泄漏跨调用状态。
 - id: state-aliasing-micro
   title: 反直觉状态追踪微探针
   category: reasoning

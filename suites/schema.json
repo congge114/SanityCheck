@@ -170,6 +170,7 @@
               "mapping": {
                 "ast_check": "#/$defs/AstValidatorSpec",
                 "format_check": "#/$defs/FormatValidatorSpec",
+                "llm_judge": "#/$defs/LlmJudgeValidatorSpec",
                 "sandbox_state": "#/$defs/SandboxStateValidatorSpec",
                 "unit_test": "#/$defs/UnitTestValidatorSpec",
                 "vision_captcha": "#/$defs/VisionCaptchaValidatorSpec"
@@ -191,6 +192,9 @@
               },
               {
                 "$ref": "#/$defs/VisionCaptchaValidatorSpec"
+              },
+              {
+                "$ref": "#/$defs/LlmJudgeValidatorSpec"
               }
             ]
           },
@@ -620,6 +624,40 @@
         "params": {"type": "object", "default": {}}
       },
       "required": ["kind"],
+      "additionalProperties": false
+    },
+    "RubricItem": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "criteria": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "max_points": {"const": 2, "default": 2}
+      },
+      "required": ["id", "title", "criteria"],
+      "additionalProperties": false
+    },
+    "LlmJudgeConfig": {
+      "type": "object",
+      "properties": {
+        "rubric": {"type": "array", "items": {"$ref": "#/$defs/RubricItem"}, "minItems": 1, "maxItems": 12},
+        "target_files": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 20},
+        "include_agent_message": {"type": "boolean", "default": true},
+        "max_code_chars": {"type": "integer", "minimum": 1, "maximum": 40000, "default": 12000}
+      },
+      "required": ["rubric"],
+      "additionalProperties": false
+    },
+    "LlmJudgeValidatorSpec": {
+      "type": "object",
+      "properties": {
+        "type": {"const": "llm_judge"},
+        "id": {"type": "string", "minLength": 1},
+        "config": {"$ref": "#/$defs/LlmJudgeConfig"},
+        "required": {"type": "boolean", "default": false},
+        "weight": {"type": "number", "exclusiveMinimum": 0, "default": 0.25}
+      },
+      "required": ["type", "id", "config"],
       "additionalProperties": false
     },
     "VisionCaptchaConfig": {

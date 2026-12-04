@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
@@ -26,8 +26,14 @@ class AppSettings(BaseModel):
     openai_api_base_url: str = "https://api.openai.com/v1"
     openai_api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     openai_api_key: str | None = Field(default=None, repr=False)
+    judge_enabled: bool = False
+    judge_provider: Literal["openai_api", "anthropic_api", "gemini_api"] = "openai_api"
+    judge_base_url: str = "https://api.openai.com/v1"
+    judge_model: str | None = None
+    judge_api_key_env: str = Field(default="SANITYCHECK_JUDGE_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    judge_api_key: str | None = Field(default=None, repr=False)
 
-    @field_validator("openai_api_base_url")
+    @field_validator("openai_api_base_url", "judge_base_url")
     @classmethod
     def validate_compatible_base(cls, value: str) -> str:
         parsed = urlsplit(value.strip())
@@ -37,7 +43,7 @@ class AppSettings(BaseModel):
         _ = parsed.port
         return value.rstrip("/")
 
-    @field_validator("openai_api_key")
+    @field_validator("openai_api_key", "judge_api_key")
     @classmethod
     def validate_compatible_key(cls, value: str | None) -> str | None:
         if value and (not value.isascii() or not value.isprintable() or any(char.isspace() for char in value)):
@@ -77,11 +83,14 @@ class ConfigManager:
 
     def update(self, patch: dict[str, Any]) -> AppSettings:
         with self._lock:
-            if patch.get("openai_api_key") is None:
-                patch = {key: value for key, value in patch.items() if key != "openai_api_key"}
+            patch = {key: value for key, value in patch.items()
+                     if key not in {"openai_api_key", "judge_api_key"} or value is not None}
             merged = self.load().model_dump() | patch
             return self.save(AppSettings.model_validate(merged))
 
     @staticmethod
     def public_dump(settings: AppSettings) -> dict[str, Any]:
-        return settings.model_dump(exclude={"openai_api_key"}) | {"openai_api_key_set": bool(settings.openai_api_key)}
+        return settings.model_dump(exclude={"openai_api_key", "judge_api_key"}) | {
+            "openai_api_key_set": bool(settings.openai_api_key),
+            "judge_api_key_set": bool(settings.judge_api_key or os.environ.get(settings.judge_api_key_env)),
+        }

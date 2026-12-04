@@ -13,6 +13,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -21,6 +22,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from core.models import (
+    LlmJudgeValidatorSpec, weighted_validator_score,
     AstValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec,
     UnitTestValidatorSpec, ValidatorResult, ValidatorSpec, VisionCaptchaValidatorSpec,
 )
@@ -28,6 +30,7 @@ from core.platform import build_augmented_env, get_subprocess_creation_kwargs, i
 from probe.codex_runner import (
     child_job, file_sha256, finish_child, safe_resolve_under_sandbox, sandbox_path_parts, snapshot_hashes,
 )
+from probe.llm_judge import JudgeUnavailable, LLMJudgeEvaluator
 
 _UNIT_REPORT = "SANITYCHECK_TEST_REPORT:"
 _FENCED_PYTHON = re.compile(r"\s*```(?:python|py)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*\s*", re.DOTALL | re.IGNORECASE)
@@ -40,6 +43,8 @@ class ValidationContext:
     agent_message: str
     raw_stdout: str
     dynamic_secrets: dict[str, str] = field(default_factory=dict, repr=False)
+    judge_evaluator: LLMJudgeEvaluator | None = None
+    judge_deadline: float | None = None
 
 
 def _regular_file(ctx: ValidationContext, target: str) -> Path:
@@ -532,12 +537,34 @@ class SandboxStateValidator(BaseValidator):
         return self.checks_result(violations, "Sandbox state checks passed")
 
 
+class LlmJudgeValidator(BaseValidator):
+    spec: LlmJudgeValidatorSpec
+
+    async def evaluate(self, ctx: ValidationContext) -> ValidatorResult:
+        try:
+            remaining = ctx.judge_deadline - perf_counter() - 0.1 if ctx.judge_deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                raise JudgeUnavailable("本题剩余时间不足，已跳过裁判")
+            assert ctx.judge_evaluator is not None
+            answer = await ctx.judge_evaluator.evaluate(
+                self.spec.config, ctx.sandbox_dir, "" if ctx.dynamic_secrets else ctx.agent_message,
+                timeout_sec=remaining,
+            )
+            score = answer["score"]
+            summary = "模型裁判提示疑似绕过测试，请复核证据" if answer["cheating_suspected"] else "模型裁判已按 Rubric 评估"
+            return self.result(score >= 50.0 and not answer["cheating_suspected"], summary, score=score,
+                               items=answer["items"], cheating_suspected=answer["cheating_suspected"])
+        except JudgeUnavailable as exc:
+            return self.result(False, str(exc), skipped=True, error=str(exc))
+
+
 VALIDATOR_REGISTRY: dict[str, type[BaseValidator]] = {
     "ast_check": AstCheckValidator,
     "unit_test": UnitTestValidator,
     "format_check": FormatCheckValidator,
     "sandbox_state": SandboxStateValidator,
     "vision_captcha": VisionCaptchaValidator,
+    "llm_judge": LlmJudgeValidator,
 }
 
 
@@ -549,7 +576,10 @@ async def evaluate_case_validators(
         isinstance(spec, FormatValidatorSpec) and spec.config.target == "agent_message"
         and spec.config.forbid_markdown_fences for spec in specs
     )
-    for spec in specs:
+    # Complete local checks before spending any remaining case budget on reviews.
+    local_specs = [spec for spec in specs if spec.type != "llm_judge"]
+    judge_specs = [spec for spec in specs if spec.type == "llm_judge"] if ctx.judge_evaluator is not None else []
+    for spec in [*local_specs, *judge_specs]:
         validator = VALIDATOR_REGISTRY[spec.type](spec)
         try:
             if isinstance(validator, AstCheckValidator):
@@ -559,12 +589,14 @@ async def evaluate_case_validators(
         except (OSError, ValueError, SchemaError, Unresolvable, re.error, RecursionError) as exc:
             result = validator.result(False, str(exc), error=type(exc).__name__)
         results.append(result)
-    weights = [max(0.0, result.weight) for result in results]
-    weight = sum(weights)
-    score = sum(w * result.score for w, result in zip(weights, results)) / weight if weight else 0.0
-    required_failed = any(result.required and not result.passed for result in results)
-    passed = bool(results) and not required_failed and any(result.passed for result in results)
-    return round(min(score, 40.0) if required_failed else score, 1), passed, results
+    deterministic = [result for result in results if result.validator_type != "llm_judge"]
+    effective = [result for result in results if not result.details.get("skipped")]
+    score = weighted_validator_score(effective)
+    required_failed = any(result.required and not result.passed for result in effective)
+    floor_failed = (weighted_validator_score(deterministic) < 40.0
+                    or any(result.required and not result.passed for result in deterministic))
+    passed = not (required_failed or floor_failed) and any(result.passed for result in deterministic)
+    return round(min(score, 40.0) if floor_failed or required_failed else score, 1), passed, results
 
 
 _WINDOWS_LAUNCHER = r"""

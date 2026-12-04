@@ -150,6 +150,19 @@ cases:
           status:
             type: string
             const: ready
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files: [ttl_cache.py]
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 检查过期顺序与 LRU 是否独立维护，覆盖写入和淘汰是否真正保持均摊常数时间。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查索引、访问顺序、过期清理职责是否清晰，时间边界及重复写入是否稳健。
 - id: reservation-cache
   title: 跨文件预约状态修复
   category: debugging
@@ -235,6 +248,19 @@ cases:
             new = Reservation("same", start + timedelta(minutes=1))
             assert service.active(new, start) is True
             assert service.active(new, new.expires_at) is False
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files: [pkg/cache.py, pkg/service.py]
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 检查隔离默认可变状态、处理真实时区边界和按当前记录查询，而非特判样例。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查时间比较与缓存身份的职责划分，以及缓存更新是否隐式改变别的实例或历史记录。
 - id: pipeline-tool
   title: 故障诊断与管线产物
   category: tool_use
