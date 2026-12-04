@@ -50,6 +50,20 @@ class GatewayStatus(StrEnum):
     HTTP_ERROR = "http_error"
 
 
+AgentId = Literal["codex", "claude_code", "gemini_cli", "openai_api"]
+
+
+class AgentStatusItem(BaseModel):
+    agent_id: AgentId
+    display_name: str
+    available: bool
+    binary_path: str | None = None
+    version: str | None = None
+    supports_multi_turn: bool = True
+    supports_reasoning_effort: bool = False
+    error: str | None = None
+
+
 class RoutingConsistencyStatus(StrEnum):
     CONSISTENT = "consistent"
     SPLIT_ROUTING_HIGH_RISK = "split_routing_high_risk"
@@ -152,6 +166,13 @@ class NetworkProbeReport(BaseModel):
     ip_composite_score: Score = 0.0
     auth_gateway: GatewayProbeResult | None = None
     domain_routing: DomainRoutingConsistency | None = None
+    target_agent: AgentId = "codex"
+    vendor_gateway: GatewayProbeResult | None = None
+    vendor_web_gateway: GatewayProbeResult | None = None
+
+    @property
+    def scoring_gateway(self) -> GatewayProbeResult:
+        return self.vendor_gateway or self.api_gateway
 
 
 class AstCheckConfig(BaseModel):
@@ -342,6 +363,7 @@ class BenchmarkReport(BaseModel):
     total_reasoning_tokens: Count = 0
     median_reasoning_duration_ms: Milliseconds = 0.0
     reasoning_bypass_cases: list[str] = Field(default_factory=list)
+    agent_id: AgentId = "codex"
 
 
 class SnifferMetricEvent(BaseModel):
@@ -412,6 +434,7 @@ class DiagnosticRunRecord(BaseModel):
     benchmark_report: BenchmarkReport | None = None
     sanity_result: SanityScoreResult | None = None
     error_message: str | None = None
+    agent_id: AgentId = "codex"
 
 
 class CodexAuthFileInfo(BaseModel):

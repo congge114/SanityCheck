@@ -68,6 +68,10 @@ def build_augmented_env(extra_env: dict[str, str] | None = None) -> dict[str, st
 
 
 def find_codex_binary(override: str | None = None) -> Path | None:
+    return find_cli_binary(("codex",), override)
+
+
+def find_cli_binary(names: tuple[str, ...], override: str | None = None) -> Path | None:
     path = build_augmented_env()["PATH"]
     if override:
         candidate = Path(os.path.expandvars(override)).expanduser()
@@ -78,7 +82,10 @@ def find_codex_binary(override: str | None = None) -> Path | None:
             if found:
                 return Path(found).absolute()
 
-    names = ("codex", "codex.exe", "codex.cmd") if is_windows() else ("codex",)
+    if is_windows():
+        names = tuple(dict.fromkeys(variant for name in names for variant in (
+            (name,) if Path(name).suffix else (name, f"{name}.exe", f"{name}.cmd", f"{name}.bat")
+        )))
     for name in names:
         found = shutil.which(name, path=path)
         if found:

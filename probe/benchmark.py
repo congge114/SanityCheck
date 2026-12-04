@@ -11,8 +11,9 @@ from core.events import EventBus
 from core.models import BenchmarkCase, BenchmarkReport, BenchmarkSuite, CaseResult, VisionCaptchaValidatorSpec
 from probe.captcha_gen import write_captcha_png
 from probe.codex_runner import (
-    CodexRunner, CodexTurnOutput, SandboxContext, case_path_parts, file_sha256, safe_resolve_under_sandbox,
+    CodexTurnOutput, SandboxContext, case_path_parts, file_sha256, safe_resolve_under_sandbox,
 )
+from probe.runners.base import BaseAgentRunner, redact_secrets
 from probe.suite_loader import SuiteLoader
 from probe.validators import ValidationContext, evaluate_case_validators
 
@@ -29,7 +30,8 @@ def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
     error = event.get("error")
     error_message = error.get("message") if isinstance(error, dict) else error
     for value in (item.get("text"), item.get("command"), item.get("message"),
-                  item.get("aggregated_output"), event.get("message"), error_message):
+                  item.get("aggregated_output"), item.get("name"), event.get("message"),
+                  event.get("content"), event.get("tool_name"), error_message):
         if isinstance(value, str) and (preview := value.strip()):
             return item_type, preview[:200]
     return item_type, item_type[:200]
@@ -48,11 +50,13 @@ def _redact_captcha_codes(value: Any, pattern: re.Pattern[str]) -> Any:
 
 class BenchmarkEngine:
     def __init__(
-        self, codex_runner: CodexRunner, suite_loader: SuiteLoader, event_bus: EventBus,
+        self, codex_runner: BaseAgentRunner, suite_loader: SuiteLoader, event_bus: EventBus,
+        *, secrets: tuple[str, ...] = (),
     ) -> None:
         self.codex_runner = codex_runner
         self.suite_loader = suite_loader
         self.event_bus = event_bus
+        self.secrets = secrets
 
     async def run_suite(
         self, suite: BenchmarkSuite, run_id: str, codex_model: str | None = None,
@@ -61,11 +65,14 @@ class BenchmarkEngine:
         started = perf_counter()
         cli = self.codex_runner.cli_info or await self.codex_runner.detect_cli()
         if not cli.available:
-            await self.event_bus.log("error", "benchmark", cli.error or "Codex CLI unavailable", run_id)
+            await self.event_bus.log("error", "benchmark", redact_secrets(
+                cli.error or f"{self.codex_runner.display_name} unavailable", self.secrets,
+            ), run_id)
             return BenchmarkReport(
                 suite_id=suite.id, suite_name=suite.name, tier=suite.tier, codex_model=codex_model,
                 codex_version=cli.version, total_duration_ms=(perf_counter() - started) * 1000,
                 reasoning_effort=reasoning_effort,
+                agent_id=self.codex_runner.agent_id,
             )
 
         results: list[CaseResult] = []
@@ -101,6 +108,7 @@ class BenchmarkEngine:
             total_reasoning_tokens=sum(result.reasoning_tokens for result in results),
             median_reasoning_duration_ms=median(result.reasoning_duration_ms for result in results)
             if results else 0.0,
+            agent_id=self.codex_runner.agent_id,
         )
 
     async def _run_case(
@@ -113,6 +121,7 @@ class BenchmarkEngine:
         secret_pattern: re.Pattern[str] | None = None
 
         def redact(value: Any) -> Any:
+            value = redact_secrets(value, self.secrets)
             return _redact_captcha_codes(value, secret_pattern) if secret_pattern is not None else value
 
         async def run() -> None:
@@ -182,7 +191,7 @@ class BenchmarkEngine:
                     dynamic_secrets=dynamic_secrets,
                 )
                 result.score, passed, result.validator_results = await evaluate_case_validators(case.validators, ctx)
-                if secret_pattern is not None:
+                if secret_pattern is not None or self.secrets:
                     for validation in result.validator_results:
                         validation.summary = redact(validation.summary)
                         validation.details = redact(validation.details)
@@ -211,5 +220,7 @@ class BenchmarkEngine:
                     pending.cancel()
             await asyncio.gather(*(entry for entry in (task, cancel) if entry), return_exceptions=True)
             result.duration_ms = (perf_counter() - started) * 1000
+            if result.codex_thread_id is not None:
+                self.codex_runner.close_session(result.codex_thread_id)
             result.codex_thread_id = redact(result.codex_thread_id)
         return result

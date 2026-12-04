@@ -5,9 +5,11 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from core.models import AgentId
 from core.paths import get_settings_path
 
 
@@ -18,6 +20,29 @@ class AppSettings(BaseModel):
     notifications_enabled: bool = True
     sniffer_upstream_url: str = "https://api.openai.com/v1"
     sniffer_port: int = Field(default=18921, ge=1, le=65535)
+    default_agent: AgentId = "codex"
+    claude_binary: str | None = None
+    gemini_binary: str | None = None
+    openai_api_base_url: str = "https://api.openai.com/v1"
+    openai_api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    openai_api_key: str | None = Field(default=None, repr=False)
+
+    @field_validator("openai_api_base_url")
+    @classmethod
+    def validate_compatible_base(cls, value: str) -> str:
+        parsed = urlsplit(value.strip())
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
+                or parsed.query or parsed.fragment or any(char.isspace() for char in value)):
+            raise ValueError("Expected an HTTP(S) API base URL without credentials, query, or fragment")
+        _ = parsed.port
+        return value.rstrip("/")
+
+    @field_validator("openai_api_key")
+    @classmethod
+    def validate_compatible_key(cls, value: str | None) -> str | None:
+        if value and (not value.isascii() or not value.isprintable() or any(char.isspace() for char in value)):
+            raise ValueError("Invalid API key format")
+        return value or None
 
 
 class ConfigManager:
@@ -52,5 +77,11 @@ class ConfigManager:
 
     def update(self, patch: dict[str, Any]) -> AppSettings:
         with self._lock:
+            if patch.get("openai_api_key") is None:
+                patch = {key: value for key, value in patch.items() if key != "openai_api_key"}
             merged = self.load().model_dump() | patch
             return self.save(AppSettings.model_validate(merged))
+
+    @staticmethod
+    def public_dump(settings: AppSettings) -> dict[str, Any]:
+        return settings.model_dump(exclude={"openai_api_key"}) | {"openai_api_key_set": bool(settings.openai_api_key)}

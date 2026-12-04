@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import asyncio
+import os
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from pathlib import Path
+from time import perf_counter
+from typing import TYPE_CHECKING, Any
+
+from core.models import AgentId
+from core.platform import find_cli_binary
+
+if TYPE_CHECKING:
+    from core.config import AppSettings
+    from probe.codex_runner import CodexCLIInfo, CodexTurnOutput, EventCallback, SandboxMode
+
+
+class BaseAgentRunner(ABC):
+    agent_id: AgentId
+    display_name: str
+    supports_reasoning_effort = False
+    supports_multi_turn = True
+    cli_info: CodexCLIInfo | None = None
+
+    @abstractmethod
+    async def detect_cli(self, override: str | None = None) -> CodexCLIInfo: ...
+
+    @abstractmethod
+    async def execute_turn(
+        self, prompt: str, sandbox_dir: Path, sandbox_mode: SandboxMode = "workspace-write",
+        *, codex_model: str | None = None, thread_id: str | None = None,
+        reasoning_effort: str | None = None, timeout_sec: float = 90,
+        cancel_event: asyncio.Event | None = None, on_event: EventCallback | None = None,
+        image_paths: list[Path] | None = None,
+    ) -> CodexTurnOutput: ...
+
+    def close_session(self, thread_id: str) -> None:
+        """Release adapter-owned conversation state after a benchmark case."""
+
+
+def redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
+    if not secrets:
+        return value
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, "[redacted]")
+        return value
+    if isinstance(value, dict):
+        return {redact_secrets(key, secrets): redact_secrets(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_secrets(item, secrets) for item in value]
+    return value
+
+
+class JSONLCLIRunner(BaseAgentRunner):
+    executable: str
+    required_flags: frozenset[str]
+
+    def __init__(self, override: str | None = None, *, secret_env: str = "OPENAI_API_KEY") -> None:
+        self.override = override
+        self.cli_info = None
+        self.secret_env = secret_env
+
+    async def detect_cli(self, override: str | None = None) -> CodexCLIInfo:
+        from probe.codex_runner import CodexCLIInfo, SandboxContext, _flags, _inspect_cli
+
+        binary = find_cli_binary((self.executable,), override if override is not None else self.override)
+        if binary is None:
+            self.cli_info = CodexCLIInfo(error=f"{self.display_name} CLI was not found")
+            return self.cli_info
+        try:
+            async with SandboxContext() as sandbox:
+                inspected = await asyncio.gather(*(
+                    _inspect_cli(binary, [flag], sandbox.sandbox_dir) for flag in ("--version", "--help")
+                ), return_exceptions=True)
+            if any(isinstance(entry, BaseException) for entry in inspected):
+                raise ValueError("CLI inspection failed")
+            (version_code, version), (help_code, help_text) = inspected
+            flags = _flags(help_text)
+            missing = self.required_flags - flags
+            if version_code or help_code or missing:
+                message = f"Missing CLI flags: {', '.join(sorted(missing))}" if missing else "CLI inspection failed"
+                self.cli_info = CodexCLIInfo(binary=binary, error=message)
+            else:
+                secrets = self._secrets()
+                self.cli_info = CodexCLIInfo(
+                    binary=binary, version=redact_secrets(version.strip()[:200], secrets),
+                    supported_flags=flags,
+                )
+                self.supports_multi_turn = "--resume" in flags
+        except (OSError, ValueError):
+            self.cli_info = CodexCLIInfo(binary=binary, error=f"Could not inspect {self.display_name}")
+        return self.cli_info
+
+    def _secrets(self) -> tuple[str, ...]:
+        names = ("OPENAI_API_KEY", self.secret_env, "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                 "GEMINI_API_KEY", "GOOGLE_API_KEY")
+        return tuple(sorted({value for name in names if (value := os.environ.get(name))}, key=len, reverse=True))
+
+    @abstractmethod
+    def arguments(self, flags: frozenset[str], mode: SandboxMode) -> list[str]: ...
+
+    @abstractmethod
+    def consume_event(self, event: dict[str, Any], result: CodexTurnOutput) -> None: ...
+
+    async def execute_turn(
+        self, prompt: str, sandbox_dir: Path, sandbox_mode: SandboxMode = "workspace-write",
+        *, codex_model: str | None = None, thread_id: str | None = None,
+        reasoning_effort: str | None = None, timeout_sec: float = 90,
+        cancel_event: asyncio.Event | None = None, on_event: EventCallback | None = None,
+        image_paths: list[Path] | None = None,
+    ) -> CodexTurnOutput:
+        from probe.codex_models import MODEL_ID_PATTERN
+        from probe.codex_runner import CodexTurnOutput, SandboxContext, run_cli_turn
+
+        started = perf_counter()
+        result = CodexTurnOutput(thread_id=thread_id)
+        if cancel_event is not None and cancel_event.is_set():
+            result.cancelled = True
+            return result
+        cli = self.cli_info or await self.detect_cli()
+        if not cli.available or cli.binary is None:
+            result.stderr = cli.error or f"{self.display_name} unavailable"
+            return result
+        if sandbox_mode not in {"read-only", "workspace-write"}:
+            raise ValueError("Unsupported sandbox mode")
+        if codex_model is not None and not MODEL_ID_PATTERN.fullmatch(codex_model):
+            raise ValueError("Invalid model ID")
+        if thread_id is not None and (not MODEL_ID_PATTERN.fullmatch(thread_id) or "--resume" not in cli.supported_flags):
+            raise ValueError("Unsupported session ID or resume option")
+        args = self.arguments(cli.supported_flags, sandbox_mode)
+        if codex_model is not None:
+            if "--model" not in cli.supported_flags:
+                raise ValueError("CLI lacks --model")
+            args.extend(["--model", codex_model])
+        if thread_id is not None:
+            args.extend(["--resume", thread_id])
+        async with SandboxContext() as controls:
+            self.configure(args, cli.supported_flags, controls.sandbox_dir)
+            return await run_cli_turn(
+                cli.binary, args, prompt, sandbox_dir.resolve(strict=True), result,
+                started, timeout_sec, cancel_event, on_event, self.consume_event, secrets=self._secrets(),
+            )
+
+    def configure(self, args: list[str], flags: frozenset[str], directory: Path) -> None:
+        """Add optional vendor policy flags and files in a separate temporary directory."""
+
+
+def _codex(settings: AppSettings) -> BaseAgentRunner:
+    from probe.codex_runner import CodexRunner
+    return CodexRunner(settings.codex_binary)
+
+
+def _claude(settings: AppSettings) -> BaseAgentRunner:
+    from probe.runners.claude_code import ClaudeCodeRunner
+    return ClaudeCodeRunner(settings.claude_binary, secret_env=settings.openai_api_key_env)
+
+
+def _gemini(settings: AppSettings) -> BaseAgentRunner:
+    from probe.runners.gemini_cli import GeminiCLIRunner
+    return GeminiCLIRunner(settings.gemini_binary, secret_env=settings.openai_api_key_env)
+
+
+def _compatible(settings: AppSettings) -> BaseAgentRunner:
+    from probe.runners.openai_api import OpenAIAPIRunner
+    return OpenAIAPIRunner(settings)
+
+
+RUNNER_REGISTRY: dict[AgentId, Callable[[AppSettings], BaseAgentRunner]] = {
+    "codex": _codex, "claude_code": _claude, "gemini_cli": _gemini, "openai_api": _compatible,
+}
+
+
+def create_runner(agent_id: AgentId, settings: AppSettings) -> BaseAgentRunner:
+    return RUNNER_REGISTRY[agent_id](settings)

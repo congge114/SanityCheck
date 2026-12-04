@@ -24,7 +24,7 @@ with warnings.catch_warnings():
 from api import routes as api_routes, ws as ws_routes
 from app import create_app
 from core.models import (
-    DataSourceType, DualChannelComparison, GatewayProbeResult, GatewayStatus, IPPureInfo,
+    AgentId, DataSourceType, DualChannelComparison, GatewayProbeResult, GatewayStatus, IPPureInfo,
     IPType, NetworkProbeReport, ProxyDetectResult, RoutingMode,
 )
 from probe.codex_runner import CodexCLIInfo, CodexRunner, CodexTurnOutput, EventCallback, SandboxMode
@@ -39,6 +39,7 @@ class FakeNetworkProbe(NetworkProbe):
 
     async def run_full_probe(
         self, proxy_override: str | None = None, force_refresh: bool = False, run_id: str | None = None,
+        target_agent: AgentId = "codex", custom_base_url: str | None = None,
     ) -> NetworkProbeReport:
         self.calls.append((proxy_override, force_refresh, run_id))
         gateway = GatewayProbeResult(
@@ -53,6 +54,7 @@ class FakeNetworkProbe(NetworkProbe):
             ),
             dual_channel=DualChannelComparison(direct_ip="203.0.113.10"),
             api_gateway=gateway, chatgpt_gateway=gateway, ip_composite_score=100,
+            target_agent=target_agent, vendor_gateway=gateway,
         )
         assert self.event_bus is not None
         await self.event_bus.publish("network.progress", {"stage": "probe"}, run_id)
@@ -159,13 +161,84 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
 def test_dashboard_static_files(api_client) -> None:
     client, _, _ = api_client
     for url, markers in (
-        ("/", ("SanityCheck", "多域名分流一致性", "认证缓存体检", "疑似跳过思考")),
-        ("/static/app.js", ("/ws/events", "/api/codex/auth/status", "/api/codex/auth/reset", 'vision_captcha: "VIS"')),
-        ("/static/styles.css", (".app-shell", ".domain-routing", ".auth-cache-card")),
+        ("/", ("SanityCheck", "多域名分流一致性", "认证缓存体检", "疑似跳过思考", "筛选历史软件")),
+        ("/static/app.js", ("/ws/events", "/api/codex/auth/status", "/api/codex/auth/reset", 'vision_captcha: "VIS"', "/api/agents")),
+        ("/static/styles.css", (".app-shell", ".domain-routing", ".auth-cache-card", ".agent-switch")),
     ):
         response = client.get(url)
         assert response.status_code == 200
         assert all(marker in response.text for marker in markers)
+
+
+def test_multi_agent_routes_and_config_never_return_key(api_client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, network, _ = api_client
+    actual_factory = api_routes.create_runner
+
+    class FakeClaude(FakeCodexRunner):
+        agent_id = "claude_code"
+        display_name = "Claude Code"
+        supports_reasoning_effort = False
+
+    claude = FakeClaude()
+
+    def factory(agent_id, settings):
+        if agent_id == "claude_code":
+            return claude
+        if agent_id == "gemini_cli":
+            runner = actual_factory(agent_id, settings)
+            runner.cli_info = CodexCLIInfo(error="Fixture: Gemini is unavailable")
+            return runner
+        return actual_factory(agent_id, settings)
+
+    monkeypatch.setattr(api_routes, "create_runner", factory)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    directory = tmp_path / ".claude"
+    directory.mkdir()
+    (directory / "settings.json").write_text('{"model":"test-claude","apiKey":"fake-other-secret"}', encoding="utf-8")
+    monkeypatch.delenv("SANITYCHECK_API_FIXTURE", raising=False)
+    assert client.put("/api/config", json={"openai_api_key_env": "SANITYCHECK_API_FIXTURE"}).status_code == 200
+    rows = {row["agent_id"]: row for row in client.get("/api/agents").json()}
+    assert list(rows) == ["codex", "claude_code", "gemini_cli", "openai_api"]
+    assert rows["claude_code"]["available"] and not rows["claude_code"]["supports_reasoning_effort"]
+    assert not rows["gemini_cli"]["available"] and not rows["openai_api"]["available"]
+
+    key = "fake-configuration-api-key"
+    for patch, expected in [
+        ({"openai_api_key": key}, True), ({"openai_api_key": None}, True), ({"openai_api_key": ""}, False),
+    ]:
+        for response in (client.put("/api/config", json=patch), client.get("/api/config")):
+            assert response.status_code == 200
+            assert "openai_api_key" not in response.json() and key not in response.text
+            assert response.json()["openai_api_key_set"] is expected
+        api_status = next(item for item in client.get("/api/agents").json() if item["agent_id"] == "openai_api")
+        assert api_status["available"] is expected and api_status["binary_path"] is None
+    invalid = client.put("/api/config", json={"openai_api_key": "invalid private key"})
+    assert invalid.status_code == 422 and "invalid private key" not in invalid.text
+    found = client.get("/api/agents/claude_code/models")
+    assert found.json()["current_model"] == "test-claude" and "fake-other-secret" not in found.text
+    assert client.get("/api/agents/codex/models").json() == client.get("/api/codex/models").json()
+
+    assert client.portal is not None
+    client.portal.call(network.release.set)
+    response = client.post("/api/diagnostics/run", json={"suite_id": "lite", "agent_id": "claude_code"})
+    assert response.status_code == 202
+    record = response.json()
+    assert record["agent_id"] == "claude_code" and record["codex_model"] == "test-claude"
+    with client.websocket_connect(f"/ws/events?run_id={record['run_id']}") as ws:
+        for _ in range(16):
+            event = ws.receive_json()
+            if event["event"] == "run.completed":
+                break
+        else:
+            pytest.fail("Claude diagnostic did not complete")
+    completed = event["payload"]
+    assert completed["status"] == "completed" and completed["network_report"]["target_agent"] == "claude_code"
+    assert completed["benchmark_report"]["agent_id"] == "claude_code"
+    assert completed["benchmark_report"]["passed_cases"] == 3
+    assert client.get("/api/history").json()["total"] == 0
+    assert client.get("/api/history?agent_id=claude_code").json()["runs"][0]["agent_id"] == "claude_code"
+    assert client.get("/api/baseline?tier=lite&agent_id=claude_code").json()["sample_count"] == 1
+    assert client.get("/api/baseline?tier=lite").json()["sample_count"] == 0
 
 
 def test_local_auth_cache_status_and_reset(api_client, codex_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

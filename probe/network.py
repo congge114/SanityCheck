@@ -13,6 +13,7 @@ import httpx
 
 from core.events import EventBus
 from core.models import (
+    AgentId,
     DataSourceType, DomainRouteObservation, DomainRoutingConsistency, DualChannelComparison,
     GatewayProbeResult, GatewayStatus, IPPureInfo, IPType, NetworkProbeReport, ProxyDetectResult,
     RoutingConsistencyStatus, RoutingMode,
@@ -31,6 +32,9 @@ IPIFY_URL = "https://api.ipify.org?format=json"
 AUTH_OPENAI_URL = "https://auth.openai.com/"
 OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
 CHATGPT_URL = "https://chatgpt.com/"
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+CLAUDE_WEB_URL = "https://claude.ai/"
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _IPPURE_TIMEOUT = httpx.Timeout(10.0, connect=6.0)
 _IPPURE_HEADERS = {
@@ -138,7 +142,7 @@ def _risk_level(fraud_score: float) -> Literal["safe", "low", "medium", "high"]:
 
 def compute_ip_composite_score(
     ippure: IPPureInfo, dual_channel: DualChannelComparison, api_gateway: GatewayProbeResult,
-    domain_routing: DomainRoutingConsistency | None = None,
+    domain_routing: DomainRoutingConsistency | None = None, vendor_gateway: GatewayProbeResult | None = None,
 ) -> float:
     """Score the observed exit, route consistency, and API gateway availability."""
     if ippure.ip is None:
@@ -153,7 +157,7 @@ def compute_ip_composite_score(
         score -= 8.0
     if dual_channel.proxy_effective is False:
         score -= 25.0
-    score -= _GATEWAY_SCORE_PENALTIES.get(api_gateway.status, 0.0)
+    score -= _GATEWAY_SCORE_PENALTIES.get((vendor_gateway or api_gateway).status, 0.0)
     score = min(100.0, score)
     if domain_routing is not None and domain_routing.status is RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK:
         score -= 20.0
@@ -385,14 +389,25 @@ def _report_route(route: ProxyDetectResult) -> ProxyDetectResult:
     return route
 
 
-def _gateway_status(response: httpx.Response, total_ms: float) -> GatewayStatus:
+def _gateway_status(
+    response: httpx.Response, total_ms: float, expected_statuses: frozenset[int] = frozenset({401}),
+) -> GatewayStatus:
     if "cf-mitigated" in response.headers or _challenge_marker(response):
         return GatewayStatus.CF_CHALLENGED
-    if "unsupported_country_region_territory" in response.text.casefold():
+    body = response.text.casefold()
+    if "unsupported_country_region_territory" in body or (
+        response.status_code in {400, 401, 403, 451}
+        and any(phrase in body for phrase in (
+            "user location is not supported", "location is not supported", "unsupported_region",
+            "country is not supported", "not available in your country", "not available in your region",
+            "not available in this location", "region is not supported", "unsupported country",
+            "not supported in your country", "not supported in your region",
+        ))
+    ):
         return GatewayStatus.GEO_RESTRICTED
     if response.status_code == 429:
         return GatewayStatus.RATE_LIMITED
-    if response.status_code == 401 or 200 <= response.status_code < 400:
+    if response.status_code in expected_statuses or 200 <= response.status_code < 400:
         return GatewayStatus.HIGH_LATENCY if total_ms > 1200 else GatewayStatus.CLEAN
     return GatewayStatus.HTTP_ERROR
 
@@ -505,6 +520,7 @@ class NetworkProbe:
     @staticmethod
     async def _probe_gateway(
         method: Literal["GET", "HEAD"], url: str, proxy_url: str | None,
+        *, expected_statuses: frozenset[int] = frozenset({401}),
     ) -> GatewayProbeResult:
         started = perf_counter()
         result = GatewayProbeResult(url=url, method=method, status=GatewayStatus.UNREACHABLE)
@@ -523,7 +539,7 @@ class NetworkProbe:
                     if result.cf_mitigated is None:
                         await response.aread()
                     result.total_ms = (perf_counter() - started) * 1000
-                    result.status = _gateway_status(response, result.total_ms)
+                    result.status = _gateway_status(response, result.total_ms, expected_statuses)
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
             result.total_ms = (perf_counter() - started) * 1000
             result.error = type(exc).__name__
@@ -538,6 +554,36 @@ class NetworkProbe:
             NetworkProbe._probe_gateway("HEAD", CHATGPT_URL, proxy_url),
         )
         return api, chatgpt
+
+    async def _probe_vendor_gateways(
+        self, agent: AgentId, custom_base_url: str | None, proxy_url: str | None,
+    ) -> tuple[GatewayProbeResult | None, GatewayProbeResult | None]:
+        if agent == "claude_code":
+            primary, web = await asyncio.gather(
+                self._probe_gateway("GET", ANTHROPIC_URL, proxy_url, expected_statuses=frozenset({400, 401})),
+                self._probe_gateway("HEAD", CLAUDE_WEB_URL, proxy_url),
+            )
+            return primary, web
+        if agent == "gemini_cli":
+            return await self._probe_gateway(
+                "GET", GEMINI_MODELS_URL, proxy_url, expected_statuses=frozenset({400, 401}),
+            ), None
+        if agent == "openai_api":
+            url = custom_base_url.rstrip("/") + "/models" if custom_base_url else OPENAI_MODELS_URL
+            if url != OPENAI_MODELS_URL:
+                try:
+                    endpoint = urlsplit(url)
+                    if (endpoint.scheme not in {"http", "https"} or not endpoint.hostname
+                            or endpoint.username is not None or endpoint.query or endpoint.fragment):
+                        raise ValueError
+                except ValueError:
+                    return GatewayProbeResult(
+                        url="", status=GatewayStatus.UNREACHABLE, error="Invalid compatible API URL",
+                    ), None
+                if endpoint.hostname in {"localhost", "127.0.0.1", "::1"}:
+                    proxy_url = None
+                return await self._probe_gateway("GET", url, proxy_url), None
+        return None, None
 
     @staticmethod
     async def probe_domain_routing_consistency(
@@ -584,7 +630,7 @@ class NetworkProbe:
 
     async def run_full_probe(
         self, proxy_override: str | None = None, force_refresh: bool = False,
-        run_id: str | None = None,
+        run_id: str | None = None, target_agent: AgentId = "codex", custom_base_url: str | None = None,
     ) -> NetworkProbeReport:
         if self.event_bus is not None:
             await self.event_bus.publish("network.progress", {"stage": "detect_routing"}, run_id)
@@ -594,10 +640,15 @@ class NetworkProbe:
                 "network.progress",
                 {"stage": "probe_ip_and_gateways", "routing_mode": route.routing_mode.value}, run_id,
             )
-        ippure, (api_gateway, chatgpt_gateway), auth_gateway = await asyncio.gather(
+        async def probe_auth() -> GatewayProbeResult | None:
+            if target_agent == "codex":
+                return await self._probe_gateway("HEAD", AUTH_OPENAI_URL, route.proxy_url)
+            return None
+
+        ippure, (api_gateway, chatgpt_gateway), auth_gateway, (vendor, vendor_web) = await asyncio.gather(
             self.probe_ippure(route.proxy_url, force_refresh),
             self.probe_openai_gateways(route.proxy_url),
-            self._probe_gateway("HEAD", AUTH_OPENAI_URL, route.proxy_url),
+            probe_auth(), self._probe_vendor_gateways(target_agent, custom_base_url, route.proxy_url),
         )
         if self.event_bus is not None:
             await self.event_bus.publish(
@@ -605,17 +656,23 @@ class NetworkProbe:
                 {"stage": "compare_exits", "data_source": ippure.data_source.value,
                  "fallback_reason": ippure.fallback_reason}, run_id,
             )
+        async def compare_domains() -> DomainRoutingConsistency | None:
+            if auth_gateway is not None:
+                return await self.probe_domain_routing_consistency(
+                    route.proxy_url, ippure, auth_gateway, api_gateway, chatgpt_gateway,
+                )
+            return None
+
         channels, domain_routing = await asyncio.gather(
-            self.probe_dual_channel(route, ippure.ip, ippure.country_code),
-            self.probe_domain_routing_consistency(
-                route.proxy_url, ippure, auth_gateway, api_gateway, chatgpt_gateway,
-            ),
+            self.probe_dual_channel(route, ippure.ip, ippure.country_code), compare_domains(),
         )
+        vendor = vendor or api_gateway
         report = NetworkProbeReport(
             proxy_info=_report_route(route), ippure=ippure, dual_channel=channels,
             api_gateway=api_gateway, chatgpt_gateway=chatgpt_gateway, auth_gateway=auth_gateway,
             domain_routing=domain_routing,
-            ip_composite_score=compute_ip_composite_score(ippure, channels, api_gateway, domain_routing),
+            target_agent=target_agent, vendor_gateway=vendor, vendor_web_gateway=vendor_web,
+            ip_composite_score=compute_ip_composite_score(ippure, channels, api_gateway, domain_routing, vendor),
         )
         if self.event_bus is not None:
             await self.event_bus.publish("network.completed", report.model_dump(mode="json"), run_id)

@@ -20,6 +20,12 @@ const DOMAIN_ROUTING = {
     split_routing_high_risk: ["分流分裂高危", "bad"],
     partial_unknown: ["部分未知", "dim"],
 };
+const AGENTS = {
+    codex: { name: "Codex", gateway: "OpenAI API", reasoning: true },
+    claude_code: { name: "Claude Code", gateway: "Anthropic API" },
+    gemini_cli: { name: "Gemini CLI", gateway: "Gemini API" },
+    openai_api: { name: "OpenAI API", gateway: "OpenAI 兼容 API", reasoning: true },
+};
 const STATES = {
     passed: ["通过", "good"], failed: ["失败", "bad"], timeout: ["超时", "warn"],
     error: ["错误", "bad"], cancelled: ["已中止", "warn"], completed: ["已完成", "good"], running: ["运行中", "info"],
@@ -41,6 +47,8 @@ const SECTIONS = { system: "系统", network: "网络", benchmark: "评测", cod
 const DEFAULT_SETTINGS = {
     proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true,
     sniffer_upstream_url: "https://api.openai.com/v1", sniffer_port: 18921,
+    default_agent: "codex", claude_binary: null, gemini_binary: null,
+    openai_api_base_url: "https://api.openai.com/v1", openai_api_key_env: "OPENAI_API_KEY", openai_api_key_set: false,
 };
 const HISTORY_SIZE = 30;
 const BACKOFF = [1000, 2000, 4000, 10000];
@@ -90,12 +98,14 @@ window.sanityDashboard = function () {
         run: { socket: null, timer: null, retry: 0, seq: 0, seen: 0 },
     };
     const reportCache = new Map();
+    const modelSelections = new Map();
     let poll = null;
     let healthRequest = null;
     let snifferRequest = null;
     let snifferEpoch = 0;
     let historyEpoch = 0;
     let baselineEpoch = 0;
+    let modelEpoch = 0;
     let selectionEpoch = 0;
     let chart = null;
     let animation = null;
@@ -104,6 +114,7 @@ window.sanityDashboard = function () {
 
     return {
         health: null, config: { ...DEFAULT_SETTINGS }, settingsDraft: {}, settingsError: "", saving: false,
+        agent: "codex", historyAgent: "codex", agents: [], agentCatalogs: {}, clearApiKey: false,
         codexModels: [], detectedModel: null, detectedEffort: null, refreshingModels: false,
         selectedModel: "", manualModel: "", reasoningEffort: "",
         suites: [], selectedSuite: "standard", suiteDetails: Object.create(null), suiteError: "", suiteNotice: "",
@@ -127,8 +138,9 @@ window.sanityDashboard = function () {
             this.connectFeed("global");
             this.refreshHealth();
             this.refreshSniffer(true);
-            this.loadHistory();
-            this.loadConfig().then(() => Promise.all([this.loadSuites(), this.refreshModels()])).catch(error => {
+            this.loadConfig().then(() => Promise.all([
+                this.loadSuites(), this.refreshModels(), this.refreshAgents(), this.loadHistory(0),
+            ])).catch(error => {
                 this.reportError(error, "加载配置或题库失败");
             });
             poll = window.setInterval(() => {
@@ -168,17 +180,37 @@ window.sanityDashboard = function () {
         },
         get currentSuite() { return this.suites.find(suite => suite.id === this.selectedSuite); },
         get choosingManualModel() { return this.selectedModel === MANUAL_MODEL; },
+        get agentOptions() {
+            return Object.entries(AGENTS).map(([id, agent]) => ({
+                id, name: agent.name, available: this.agents.find(item => item.agent_id === id)?.available,
+            }));
+        },
+        get selectedAgentStatus() {
+            if (this.agent === "codex" && this.health) {
+                return { available: this.health.codex_found, version: this.health.codex_version, binary_path: this.health.codex_path };
+            }
+            return this.agents.find(item => item.agent_id === this.agent);
+        },
+        get agentStatusLabel() {
+            const status = this.selectedAgentStatus;
+            if (!status) return "软件检测中";
+            return status.available ? (status.version || `${this.agentName(this.agent)} 就绪`) : `${this.agentName(this.agent)} 不可用`;
+        },
+        get supportsReasoning() {
+            return this.agents.find(item => item.agent_id === this.agent)?.supports_reasoning_effort ?? Boolean(AGENTS[this.agent]?.reasoning);
+        },
         get effectiveModel() {
             if (this.choosingManualModel) return this.manualModel.trim();
-            return this.selectedModel || this.detectedModel || this.config.codex_model || null;
+            return this.selectedModel || this.detectedModel || (this.agent === "codex" ? this.config.codex_model : null);
         },
         get modelValid() {
             const model = this.effectiveModel;
-            return model === null || MODEL_ID.test(model);
+            return model === null || (this.agent === "openai_api"
+                ? /^[^\u0000-\u001f\u007f]{1,256}$/u.test(model) : MODEL_ID.test(model));
         },
         get modelOptions() {
             const options = new Map(this.codexModels.map(model => [model.slug, model]));
-            for (const slug of [this.detectedModel, this.config.codex_model]) {
+            for (const slug of [this.detectedModel, this.agent === "codex" ? this.config.codex_model : null]) {
                 if (slug && !options.has(slug)) options.set(slug, { slug, display_name: slug });
             }
             const current = options.get(this.detectedModel);
@@ -191,6 +223,7 @@ window.sanityDashboard = function () {
             return `当前检测：${model?.display_name ?? this.detectedModel}`;
         },
         get automaticModelLabel() {
+            if (this.agent === "openai_api") return this.detectedModel ? `API 默认模型（${this.detectedModel}）` : "API 默认模型";
             return this.detectedModel ? `自动跟随当前模型（${this.detectedModel}）` : "CLI 默认模型";
         },
         get effectiveModelOption() { return this.modelOptions.find(model => model.slug === this.effectiveModel); },
@@ -204,7 +237,8 @@ window.sanityDashboard = function () {
             return levels?.length ? levels : COMMON_EFFORTS;
         },
         get historyModelOptions() {
-            return [...new Set([...this.modelOptions.map(model => model.slug), ...this.knownHistoryModels])]
+            const models = this.historyAgent === this.agent ? this.modelOptions : this.agentCatalogs[this.historyAgent] ?? [];
+            return [...new Set([...models.map(model => model.slug), ...this.knownHistoryModels])]
                 .sort((left, right) => left.localeCompare(right));
         },
         get filteredLogs() { return this.logs.filter(row => this.logFilter === "all" || row.module === this.logFilter); },
@@ -218,11 +252,23 @@ window.sanityDashboard = function () {
                 .join(" · ") || "—";
         },
         get gatewayRows() {
+            const agent = this.viewMode === "history" || this.activeId
+                ? this.record?.agent_id ?? this.agent : this.agent;
+            const result = (this.network?.target_agent ?? "codex") === agent ? this.network : null;
+            if (agent !== "codex") {
+                const rows = [{ id: "vendor", title: AGENTS[agent].gateway, data: result?.vendor_gateway }];
+                if (agent === "claude_code") rows.push({ id: "vendor-web", title: "claude.ai", data: result?.vendor_web_gateway });
+                return rows;
+            }
             return [
-                { id: "auth", title: "auth.openai.com", data: this.network?.auth_gateway },
-                { id: "api", title: "OpenAI API", data: this.network?.api_gateway },
-                { id: "chatgpt", title: "ChatGPT", data: this.network?.chatgpt_gateway },
+                { id: "auth", title: "auth.openai.com", data: result?.auth_gateway },
+                { id: "api", title: "OpenAI API", data: result?.vendor_gateway ?? result?.api_gateway },
+                { id: "chatgpt", title: "ChatGPT", data: result?.chatgpt_gateway },
             ];
+        },
+        get showDomainRouting() {
+            return Boolean(this.network && this.gatewayRows[0].id === "auth"
+                && (this.network.target_agent ?? "codex") === "codex");
         },
         get domainRoutingStatus() {
             return this.network?.domain_routing?.status?.toLowerCase() ?? "partial_unknown";
@@ -262,6 +308,7 @@ window.sanityDashboard = function () {
         tierName(tier) { return TIERS[tier]?.[0] ?? (tier === "network" ? "纯网络" : "自定义"); },
         suiteHint(suite) { return suite.is_builtin ? TIERS[suite.tier]?.[1] : suite.description; },
         routeLabel(mode) { return ROUTES[mode] ?? "待检测"; },
+        agentName(agentId) { return AGENTS[agentId ?? "codex"]?.name ?? agentId; },
         statusLabel(status) { return STATES[status]?.[0] ?? "待测量"; },
         statusTone(status) { return STATES[status]?.[1] ?? "dim"; },
         gatewayLabel(status) { return GATEWAYS[status]?.[0] ?? "待探测"; },
@@ -317,7 +364,7 @@ window.sanityDashboard = function () {
                     const health = await api("/api/health");
                     if (disposed) return;
                     this.health = health;
-                    this.updateDetectedModel(health.current_model, health.current_reasoning_effort);
+                    if (this.agent === "codex") this.updateDetectedModel(health.current_model, health.current_reasoning_effort);
                     if (health.active_run_id && health.active_run_id !== this.activeId) {
                         this.attachRun(health.active_run_id);
                     } else if (!health.active_run_id && this.activeId) {
@@ -335,7 +382,37 @@ window.sanityDashboard = function () {
 
         async loadConfig() {
             this.config = await api("/api/config");
-            this.selectedModel = this.config.codex_model ?? "";
+            this.agent = this.config.default_agent ?? "codex";
+            this.historyAgent = this.agent;
+            this.selectedModel = this.agent === "codex" ? this.config.codex_model ?? "" : "";
+        },
+        async refreshAgents() {
+            try { this.agents = await api("/api/agents"); } catch (error) {
+                this.reportError(error, "加载软件状态失败");
+            }
+        },
+        switchAgent(id) {
+            if (id === this.agent || !AGENTS[id]) return;
+            modelSelections.set(this.agent, {
+                selectedModel: this.selectedModel, manualModel: this.manualModel, reasoningEffort: this.reasoningEffort,
+            });
+            this.agent = id;
+            if (this.viewMode === "history") this.returnLive();
+            Object.assign(this, modelSelections.get(id) ?? {
+                selectedModel: id === "codex" ? this.config.codex_model ?? "" : "", manualModel: "", reasoningEffort: "",
+            });
+            this.codexModels = this.agentCatalogs[id] ?? [];
+            this.detectedModel = this.detectedEffort = null;
+            this.modelChanged();
+            this.refreshModels();
+            this.refreshAgents();
+            this.setHistoryAgent(id);
+        },
+        setHistoryAgent(id) {
+            this.historyAgent = id;
+            this.historyModel = "";
+            this.knownHistoryModels = [];
+            this.loadHistory(0);
         },
         updateDetectedModel(model, effort) {
             const previous = this.effectiveModel;
@@ -344,12 +421,16 @@ window.sanityDashboard = function () {
             if (this.effectiveModel !== previous) this.modelChanged();
         },
         async refreshModels() {
-            if (this.refreshingModels) return;
+            const epoch = ++modelEpoch;
+            const agent = this.agent;
             this.refreshingModels = true;
             try {
-                const catalog = await api("/api/codex/models");
+                const catalog = await api(`/api/agents/${agent}/models`);
+                if (epoch !== modelEpoch) return;
                 this.codexModels = catalog.models;
-                this.updateDetectedModel(catalog.current_model, catalog.current_reasoning_effort);
+                this.agentCatalogs[agent] = catalog.models;
+                this.updateDetectedModel(catalog.current_model ?? (agent === "openai_api" ? catalog.models[0]?.slug : null),
+                    catalog.current_reasoning_effort);
                 if (this.selectedModel && !this.choosingManualModel
                     && !this.modelOptions.some(model => model.slug === this.selectedModel)) {
                     this.manualModel = this.selectedModel;
@@ -357,17 +438,19 @@ window.sanityDashboard = function () {
                 }
                 this.modelChanged();
             } catch (error) {
-                this.reportError(error, "加载 Codex 模型列表失败");
+                if (epoch === modelEpoch) this.reportError(error, "加载模型列表失败");
             } finally {
-                this.refreshingModels = false;
+                if (epoch === modelEpoch) this.refreshingModels = false;
             }
         },
         modelChanged() {
-            if (this.reasoningEffort && !this.effortOptions.includes(this.reasoningEffort)) this.reasoningEffort = "";
+            if (this.reasoningEffort && (!this.supportsReasoning || !this.effortOptions.includes(this.reasoningEffort))) this.reasoningEffort = "";
             this.loadBaseline();
         },
         async openSettings() {
             this.settingsDraft = { ...DEFAULT_SETTINGS, ...this.config };
+            this.settingsDraft.openai_api_key = "";
+            this.clearApiKey = false;
             this.settingsError = "";
             this.clipboardText = "";
             this.authConfirm = null;
@@ -420,17 +503,22 @@ window.sanityDashboard = function () {
             this.settingsError = "";
             try {
                 const draft = { ...this.settingsDraft };
-                for (const name of ["proxy_override", "codex_binary", "codex_model"]) {
+                for (const name of ["proxy_override", "codex_binary", "codex_model", "claude_binary", "gemini_binary"]) {
                     draft[name] = String(draft[name] ?? "").trim() || null;
                 }
                 draft.sniffer_upstream_url = String(draft.sniffer_upstream_url).trim();
                 draft.sniffer_port = Number(draft.sniffer_port);
+                draft.openai_api_base_url = String(draft.openai_api_base_url).trim();
+                draft.openai_api_key_env = String(draft.openai_api_key_env).trim();
+                draft.openai_api_key = this.clearApiKey ? "" : String(draft.openai_api_key ?? "").trim() || null;
+                delete draft.openai_api_key_set;
                 const previous = this.config.codex_model;
                 this.config = await api("/api/config", jsonRequest("PUT", draft));
-                if (this.config.codex_model !== previous) this.selectedModel = this.config.codex_model ?? "";
+                this.settingsDraft.openai_api_key = "";
+                if (this.agent === "codex" && this.config.codex_model !== previous) this.selectedModel = this.config.codex_model ?? "";
                 this.$refs.settingsDialog.close();
                 this.notify("设置已保存");
-                await Promise.all([this.refreshHealth(), this.refreshModels()]);
+                await Promise.all([this.refreshHealth(), this.refreshModels(), this.refreshAgents()]);
             } catch (error) {
                 this.settingsError = error.fields?.map(item => `${item.loc?.join(" / ") ?? ""} ${item.msg}`).join("；") || error.message;
             } finally {
@@ -452,7 +540,7 @@ window.sanityDashboard = function () {
             const tier = this.currentSuite?.tier;
             this.baseline = null;
             if (!tier || !this.modelValid) return;
-            const query = new URLSearchParams({ tier });
+            const query = new URLSearchParams({ tier, agent_id: this.agent });
             if (this.effectiveModel) query.set("model", this.effectiveModel);
             try {
                 const data = await api(`/api/baseline?${query}`);
@@ -522,9 +610,11 @@ window.sanityDashboard = function () {
             this.probing = true;
             this.returnLive();
             this.notice = null;
-            this.addLog("network", "正在测量出口与 OpenAI 网关");
+            this.addLog("network", `正在测量出口与 ${AGENTS[this.agent].gateway} 网关`);
             try {
-                this.liveNetwork = await api("/api/probe/network", jsonRequest("POST", { force_refresh: this.forceRefresh }));
+                this.liveNetwork = await api("/api/probe/network", jsonRequest("POST", {
+                    force_refresh: this.forceRefresh, agent_id: this.agent,
+                }));
                 this.notify("网络测量完成");
             } catch (error) {
                 this.reportError(error, "网络测量失败");
@@ -541,8 +631,8 @@ window.sanityDashboard = function () {
             this.notice = null;
             try {
                 const record = await api("/api/diagnostics/run", jsonRequest("POST", {
-                    suite_id: this.selectedSuite, codex_model: this.effectiveModel,
-                    reasoning_effort: this.reasoningEffort || null,
+                    suite_id: this.selectedSuite, codex_model: this.effectiveModel, agent_id: this.agent,
+                    reasoning_effort: this.supportsReasoning ? this.reasoningEffort || null : null,
                     run_network: true, force_refresh: this.forceRefresh,
                 }));
                 if (this.activeId !== record.run_id) this.attachRun(record.run_id, record);
@@ -778,7 +868,9 @@ window.sanityDashboard = function () {
             const epoch = ++historyEpoch;
             this.historyLoading = true;
             try {
-                const query = new URLSearchParams({ limit: String(HISTORY_SIZE), offset: String(offset) });
+                const query = new URLSearchParams({
+                    limit: String(HISTORY_SIZE), offset: String(offset), agent_id: this.historyAgent,
+                });
                 if (this.historyTier) query.set("tier", this.historyTier);
                 if (this.historyModel) query.set("model", this.historyModel);
                 const page = await api(`/api/history?${query}`);

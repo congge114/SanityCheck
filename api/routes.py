@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 from core.config import AppSettings, ConfigManager
 from core.events import EventBus
 from core.models import (
-    BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus, CodexAuthResetResult, CodexModelsResponse,
+    AgentId, AgentStatusItem, BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus, CodexAuthResetResult, CodexModelsResponse,
     DiagnosticRunRecord, NetworkProbeReport, SnifferMetricEvent, SnifferStatus, utc_now,
 )
 from core.notifier import send_notification
@@ -22,12 +22,16 @@ from core.paths import get_data_dir
 from core.proxy_detect import ProxyDetector
 from core.scorer import SanityScorer
 from core.storage import StorageManager
+from probe.agent_models import discover_agent_models
 from probe.benchmark import BenchmarkEngine
 from probe.codex_auth import inspect_codex_auth_cache, reset_codex_auth_cache
 from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN, discover_codex_models, read_codex_config
 from probe.codex_runner import CodexCLIInfo, CodexRunner
 from probe.network import NetworkProbe
 from probe.proxy_sniffer import LocalProxySniffer, SnifferMode
+from probe.runners import BaseAgentRunner, RUNNER_REGISTRY, create_runner
+from probe.runners.base import redact_secrets
+from probe.runners.openai_api import api_secrets, valid_api_model
 from probe.suite_loader import SuiteLoader, SuiteValidationError
 
 router = APIRouter(prefix="/api")
@@ -37,6 +41,7 @@ _MAX_UPLOAD = 2 * 1024 * 1024
 class NetworkRequest(BaseModel):
     proxy_override: str | None = None
     force_refresh: bool = False
+    agent_id: AgentId = "codex"
 
 
 class DiagnosticRequest(NetworkRequest):
@@ -81,9 +86,12 @@ class AppServices:
         self._health_lock = asyncio.Lock()
         self._health_cli: tuple[str | None, CodexCLIInfo] | None = None
         self._health_route: tuple[str | None, float, str] | None = None
+        self._agents_lock = asyncio.Lock()
+        self._agents_cache: tuple[float, list[AgentStatusItem]] | None = None
 
     async def health_snapshot(self) -> dict[str, Any]:
         settings = await asyncio.to_thread(self.config.load)
+        secrets = api_secrets(settings)
         config = await asyncio.to_thread(read_codex_config)
         async with self._health_lock:
             if self.codex_runner is not None:
@@ -104,9 +112,9 @@ class AppServices:
         active = self._active
         return {
             "status": "ok", "version": "0.1.0", "os": platform.system(), "arch": platform.machine(),
-            "codex_found": cli.available, "codex_path": str(cli.binary) if cli.binary is not None else None,
-            "codex_version": cli.version, "routing_mode": routing_mode,
-            "current_model": config.model if config is not None else None,
+            "codex_found": cli.available, "codex_path": redact_secrets(str(cli.binary), secrets) if cli.binary is not None else None,
+            "codex_version": redact_secrets(cli.version, secrets), "routing_mode": routing_mode,
+            "current_model": redact_secrets(config.model, secrets) if config is not None else None,
             "current_reasoning_effort": config.reasoning_effort if config is not None else None,
             "active_run_id": active.record.run_id if active and active.record.status == "running" else None,
             "sniffer_running": self.sniffer.get_status().running,
@@ -115,6 +123,49 @@ class AppServices:
     async def invalidate_health_cache(self) -> None:
         async with self._health_lock:
             self._health_cli = self._health_route = None
+        async with self._agents_lock:
+            self._agents_cache = None
+
+    def runner_for(self, agent_id: AgentId, settings: AppSettings) -> BaseAgentRunner:
+        if agent_id == "codex" and self.codex_runner is not None:
+            return self.codex_runner
+        return create_runner(agent_id, settings)
+
+    async def agents_snapshot(self) -> list[AgentStatusItem]:
+        async with self._agents_lock:
+            cached = self._agents_cache
+            if cached is not None and monotonic() < cached[0]:
+                return cached[1]
+            settings = await asyncio.to_thread(self.config.load)
+            secrets = api_secrets(settings)
+
+            async def status(agent_id: AgentId) -> AgentStatusItem:
+                runner = self.runner_for(agent_id, settings)
+                info = runner.cli_info or await runner.detect_cli()
+                return AgentStatusItem(
+                    agent_id=agent_id, display_name=runner.display_name, available=info.available,
+                    binary_path=redact_secrets(str(info.binary), secrets) if info.binary else None,
+                    version=redact_secrets(info.version, secrets), error=redact_secrets(info.error, secrets),
+                    supports_multi_turn=runner.supports_multi_turn,
+                    supports_reasoning_effort=runner.supports_reasoning_effort,
+                )
+
+            items = await asyncio.gather(*(status(agent_id) for agent_id in RUNNER_REGISTRY))
+            self._agents_cache = (monotonic() + 10, items)
+            return items
+
+    async def run_network_probe(
+        self, args: NetworkRequest, settings: AppSettings, agent_id: AgentId, run_id: str | None = None,
+    ) -> NetworkProbeReport:
+        options: dict[str, Any] = {"run_id": run_id} if run_id is not None else {}
+        if agent_id != "codex":
+            options["target_agent"] = agent_id
+            if agent_id == "openai_api":
+                options["custom_base_url"] = settings.openai_api_base_url
+        return await self.network.run_full_probe(
+            proxy_override=args.proxy_override if args.proxy_override is not None else settings.proxy_override,
+            force_refresh=args.force_refresh, **options,
+        )
 
     async def reset_codex_auth(self) -> CodexAuthResetResult:
         async with self._run_lock:
@@ -158,11 +209,22 @@ class AppServices:
                 raise HTTPException(422, "Enable the network probe or select a benchmark suite")
             suite = await _get_suite(self, args.suite_id) if args.suite_id is not None else None
             settings = await asyncio.to_thread(self.config.load)
-            config = await asyncio.to_thread(read_codex_config)
+            agent_id = args.agent_id if "agent_id" in args.model_fields_set else settings.default_agent
+            config = await asyncio.to_thread(read_codex_config) if agent_id == "codex" else None
             current_model = config.model if config is not None else None
-            model = args.codex_model if args.codex_model is not None else settings.codex_model or current_model
-            if model is not None and not MODEL_ID_PATTERN.fullmatch(model):
-                raise HTTPException(422, "Invalid Codex model ID")
+            model = args.codex_model
+            if model is None and agent_id == "codex":
+                model = settings.codex_model or current_model
+            elif model is None and suite is not None:
+                catalog = await discover_agent_models(agent_id, settings)
+                model = catalog.current_model
+                if agent_id == "openai_api":
+                    model = (catalog.models[0].slug if catalog.models else "gpt-4o")
+            valid_model = valid_api_model if agent_id == "openai_api" else MODEL_ID_PATTERN.fullmatch
+            if model is not None and not valid_model(model):
+                raise HTTPException(422, "Invalid Codex model ID" if agent_id == "codex" else "Invalid model ID")
+            if model is not None and any(secret in model for secret in api_secrets(settings)):
+                raise HTTPException(422, "Invalid model ID")
             effort = args.reasoning_effort or None
             if effort is not None and not REASONING_EFFORT_PATTERN.fullmatch(effort):
                 raise HTTPException(422, "Invalid Codex reasoning effort")
@@ -170,10 +232,12 @@ class AppServices:
                 detected_effort = config.reasoning_effort
                 if detected_effort and REASONING_EFFORT_PATTERN.fullmatch(detected_effort):
                     effort = detected_effort
+            if agent_id not in {"codex", "openai_api"}:
+                effort = None
             record = DiagnosticRunRecord(
                 run_id=str(uuid4()), status="running", tier=suite.tier if suite else "network",
                 suite_id=suite.id if suite else None,
-                codex_model=model,
+                codex_model=model, agent_id=agent_id,
             )
             await self.storage.save_run(record)
             active = _ActiveRun(record=record, cancel=asyncio.Event(), reasoning_effort=effort)
@@ -202,10 +266,7 @@ class AppServices:
             }, run_id)
 
             if args.run_network and not cancel.is_set():
-                probe = asyncio.create_task(self.network.run_full_probe(
-                    proxy_override=args.proxy_override if args.proxy_override is not None else settings.proxy_override,
-                    force_refresh=args.force_refresh, run_id=run_id,
-                ))
+                probe = asyncio.create_task(self.run_network_probe(args, settings, record.agent_id, run_id))
                 stopper = asyncio.create_task(cancel.wait())
                 try:
                     await asyncio.wait({probe, stopper}, return_when=asyncio.FIRST_COMPLETED)
@@ -219,8 +280,9 @@ class AppServices:
                     await asyncio.gather(probe, stopper, return_exceptions=True)
 
             if suite is not None and not cancel.is_set():
-                runner = self.codex_runner if self.codex_runner is not None else CodexRunner(settings.codex_binary)
-                engine = BenchmarkEngine(runner, self.suites, self.event_bus)
+                runner = self.runner_for(record.agent_id, settings)
+                secrets = api_secrets(settings)
+                engine = BenchmarkEngine(runner, self.suites, self.event_bus, secrets=secrets)
                 record.benchmark_report = await engine.run_suite(
                     suite, run_id, codex_model=record.codex_model, cancel_event=cancel,
                     reasoning_effort=active.reasoning_effort,
@@ -230,7 +292,10 @@ class AppServices:
                     all(case.status == "error" for case in record.benchmark_report.case_results)
                 ):
                     cli = runner.cli_info
-                    record.error_message = cli.error if cli is not None and cli.error else "Codex benchmark could not run"
+                    record.error_message = redact_secrets(
+                        cli.error if cli is not None and cli.error else f"{runner.display_name} benchmark could not run",
+                        secrets,
+                    )
                     record.status = "failed"
 
             if cancel.is_set():
@@ -238,11 +303,12 @@ class AppServices:
             elif record.status == "running":
                 samples, recent_runs, auth_cache = [], [], None
                 if suite is not None:
-                    samples, recent_runs, auth_cache = await asyncio.gather(
-                        self.storage.get_baseline_samples(record.tier, record.codex_model),
-                        self.storage.get_recent_completed_runs(codex_model=record.codex_model),
-                        asyncio.to_thread(inspect_codex_auth_cache),
+                    samples, recent_runs = await asyncio.gather(
+                        self.storage.get_baseline_samples(record.tier, record.codex_model, agent_id=record.agent_id),
+                        self.storage.get_recent_completed_runs(codex_model=record.codex_model, agent_id=record.agent_id),
                     )
+                    if record.agent_id == "codex":
+                        auth_cache = await asyncio.to_thread(inspect_codex_auth_cache)
                 if cancel.is_set():
                     record.status = "cancelled"
                 else:
@@ -303,6 +369,17 @@ async def codex_models(request: Request) -> CodexModelsResponse:
     return await asyncio.to_thread(discover_codex_models, settings.codex_model)
 
 
+@router.get("/agents")
+async def agents(request: Request) -> list[AgentStatusItem]:
+    return await _services(request).agents_snapshot()
+
+
+@router.get("/agents/{agent_id}/models")
+async def agent_models(agent_id: AgentId, request: Request) -> CodexModelsResponse:
+    settings = await asyncio.to_thread(_services(request).config.load)
+    return await discover_agent_models(agent_id, settings)
+
+
 @router.get("/codex/auth/status")
 async def codex_auth_status(response: Response) -> CodexAuthCacheStatus:
     response.headers["Cache-Control"] = "no-store"
@@ -321,19 +398,21 @@ async def reset_auth_cache(request: Request, response: Response) -> CodexAuthRes
 
 
 @router.get("/config")
-async def get_config(request: Request) -> AppSettings:
-    return await asyncio.to_thread(_services(request).config.load)
+async def get_config(request: Request, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return ConfigManager.public_dump(await asyncio.to_thread(_services(request).config.load))
 
 
 @router.put("/config")
-async def update_config(request: Request, patch: dict[str, Any]) -> AppSettings:
+async def update_config(request: Request, response: Response, patch: dict[str, Any]) -> dict[str, Any]:
     services = _services(request)
     try:
         settings = await asyncio.to_thread(services.config.update, patch)
     except ValidationError as exc:
         raise HTTPException(422, exc.errors(include_url=False, include_input=False, include_context=False)) from None
     await services.invalidate_health_cache()
-    return settings
+    response.headers["Cache-Control"] = "no-store"
+    return ConfigManager.public_dump(settings)
 
 
 @router.post("/probe/network")
@@ -342,10 +421,8 @@ async def probe_network(
 ) -> NetworkProbeReport:
     services = _services(request)
     settings = await asyncio.to_thread(services.config.load)
-    report = await services.network.run_full_probe(
-        proxy_override=args.proxy_override if args.proxy_override is not None else settings.proxy_override,
-        force_refresh=args.force_refresh,
-    )
+    agent_id = args.agent_id if "agent_id" in args.model_fields_set else settings.default_agent
+    report = await services.run_network_probe(args, settings, agent_id)
     await services.storage.save_ip_probe(report)
     return report
 
@@ -433,19 +510,19 @@ async def get_diagnostics(request: Request, run_id: str) -> DiagnosticRunRecord:
 @router.get("/history")
 async def history(
     request: Request, tier: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 30,
-    offset: Annotated[int, Query(ge=0)] = 0, model: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0, model: str | None = None, agent_id: AgentId = "codex",
 ) -> dict[str, Any]:
-    runs, total = await _services(request).storage.list_runs(tier, limit, offset, codex_model=model or None)
+    runs, total = await _services(request).storage.list_runs(tier, limit, offset, model or None, agent_id)
     return {"runs": runs, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/baseline")
 async def baseline(
-    request: Request, tier: BenchmarkTier = "standard", model: str | None = None,
+    request: Request, tier: BenchmarkTier = "standard", model: str | None = None, agent_id: AgentId = "codex",
 ) -> dict[str, Any]:
-    samples = await _services(request).storage.get_baseline_samples(tier, model or None)
+    samples = await _services(request).storage.get_baseline_samples(tier, model or None, agent_id=agent_id)
     summary = SanityScorer.summarize_baseline(samples)
-    return {"tier": tier, "model": model or None, "samples": samples, **summary.model_dump(mode="json")}
+    return {"tier": tier, "model": model or None, "agent_id": agent_id, "samples": samples, **summary.model_dump(mode="json")}
 
 
 @router.get("/sniffer/status")

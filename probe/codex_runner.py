@@ -21,6 +21,7 @@ from core.platform import (
     get_subprocess_creation_kwargs, is_windows, terminate_process_tree,
 )
 from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN
+from probe.runners.base import BaseAgentRunner, redact_secrets
 
 SandboxMode = Literal["read-only", "workspace-write"]
 EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
@@ -50,7 +51,7 @@ def sandbox_path_parts(rel_path: str) -> tuple[str, ...]:
 
 def case_path_parts(rel_path: str) -> tuple[str, ...]:
     parts = sandbox_path_parts(rel_path)
-    if any(part.casefold() in {".git", ".codex", ".agents"} or
+    if any(part.casefold() in {".git", ".codex", ".agents", ".claude", ".gemini"} or
            part.casefold().startswith("_sanitycheck_") for part in parts):
         raise ValueError(f"Reserved sandbox path: {rel_path!r}")
     return parts
@@ -154,10 +155,11 @@ class CodexCLIInfo:
     resume_flags: frozenset[str] = field(default_factory=frozenset)
     approval_on_root: bool = False
     error: str | None = None
+    usable_without_binary: bool = False
 
     @property
     def available(self) -> bool:
-        return self.binary is not None and self.error is None
+        return (self.binary is not None or self.usable_without_binary) and self.error is None
 
 
 @dataclass(slots=True)
@@ -250,7 +252,7 @@ async def finish_child(
 
 
 def _flags(help_text: str) -> frozenset[str]:
-    return frozenset(re.findall(r"(?<![\w-])(?:--[a-z][a-z-]+|-[a-zA-Z])(?![\w-])", help_text))
+    return frozenset(re.findall(r"(?<![\w-])(?:--[a-zA-Z][a-zA-Z-]+|-[a-zA-Z])(?![\w-])", help_text))
 
 
 def _process_command(binary: Path, args: list[str]) -> list[str]:
@@ -291,7 +293,11 @@ async def _inspect_cli(binary: Path, args: list[str], cwd: Path) -> tuple[int | 
                 await asyncio.gather(io, return_exceptions=True)
 
 
-class CodexRunner:
+class CodexRunner(BaseAgentRunner):
+    agent_id = "codex"
+    display_name = "Codex CLI"
+    supports_reasoning_effort = True
+
     def __init__(self, override: str | None = None) -> None:
         self.override = override
         self.cli_info: CodexCLIInfo | None = None
@@ -402,105 +408,121 @@ class CodexRunner:
 
         root = sandbox_dir.resolve(strict=True)
         args = self._arguments(cli, root, sandbox_mode, codex_model, thread_id, reasoning_effort, image_paths)
-        turn_started = perf_counter()
-        proc = await asyncio.create_subprocess_exec(
-            *_process_command(cli.binary, args), cwd=root, env=build_augmented_env(),
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=4 * 1024 * 1024,
-            **get_subprocess_creation_kwargs(),
+        return await run_cli_turn(
+            cli.binary, args, prompt, root, result, started, timeout_sec,
+            cancel_event, on_event, _consume_event,
         )
-        close_job = lambda: None
-        raw, errors, fallback = [], [], []
 
-        async def write_prompt() -> None:
-            assert proc.stdin is not None
-            try:
-                proc.stdin.write(prompt.encode("utf-8"))
-                await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                proc.stdin.close()
 
-        async def read_stdout() -> None:
-            assert proc.stdout is not None
-            previous_event_at = turn_started
-            reasoning_started_at: dict[str | None, float] = {}
-            async for line in proc.stdout:
-                received_at = perf_counter()
-                text = line.decode("utf-8", errors="replace")
-                raw.append(text)
-                try:
-                    event = json.loads(text)
-                except (ValueError, RecursionError):
-                    fallback.append(text)
-                    continue
-                if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                    fallback.append(text)
-                    continue
-                item = event.get("item")
-                if isinstance(item, dict) and item.get("type") == "reasoning":
-                    item_id = item.get("id")
-                    key = item_id if isinstance(item_id, str) else None
-                    if event["type"] in {"item.started", "item.updated"}:
-                        reasoning_started_at.setdefault(key, received_at)
-                    elif event["type"] == "item.completed":
-                        began = reasoning_started_at.pop(key, previous_event_at)
-                        result.reasoning_duration_ms += (received_at - began) * 1000
-                previous_event_at = received_at
-                _consume_event(event, result)
-                if on_event is not None:
-                    pending = on_event(event)
-                    if inspect.isawaitable(pending):
-                        await pending
-
-        async def read_stderr() -> None:
-            assert proc.stderr is not None
-            while chunk := await proc.stderr.read(65536):
-                errors.append(chunk)
-
-        async def interact() -> None:
-            async with asyncio.TaskGroup() as group:
-                group.create_task(write_prompt())
-                group.create_task(read_stdout())
-                group.create_task(read_stderr())
-                await proc.wait()
-
-        task: asyncio.Task[None] | None = None
-        cancel: asyncio.Task[bool] | None = None
-        completed = False
-        try:
-            close_job = child_job(proc)
-            task = asyncio.create_task(interact())
-            if cancel_event is not None:
-                cancel = asyncio.create_task(cancel_event.wait())
-            watched = {task, cancel} if cancel is not None else {task}
-            remaining = max(0, timeout_sec - (perf_counter() - started))
-            done, _ = await asyncio.wait(watched, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-            if task in done:
-                await task
-                completed = True
-            elif cancel is not None and cancel in done:
-                result.cancelled = True
-            else:
-                result.timed_out = True
-        finally:
-            if cancel is not None:
-                cancel.cancel()
-            try:
-                await finish_child(proc, close_job, stop=not completed)
-            finally:
-                if task is not None and not task.done():
-                    task.cancel()
-                await asyncio.gather(*(entry for entry in (task, cancel) if entry), return_exceptions=True)
-
-        result.exit_code = proc.returncode
-        result.raw_stdout = "".join(raw)
-        result.stderr = b"".join(errors).decode("utf-8", errors="replace")
-        if not result.agent_message:
-            result.agent_message = "".join(fallback)
-        result.duration_ms = (perf_counter() - started) * 1000
+async def run_cli_turn(
+    binary: Path, args: list[str], prompt: str, root: Path, result: CodexTurnOutput,
+    started: float, timeout_sec: float, cancel_event: asyncio.Event | None,
+    on_event: EventCallback | None, consume: Callable[[dict[str, Any], CodexTurnOutput], None],
+    *, secrets: tuple[str, ...] = (),
+) -> CodexTurnOutput:
+    if cancel_event is not None and cancel_event.is_set():
+        result.cancelled = True
         return result
+    turn_started = perf_counter()
+    proc = await asyncio.create_subprocess_exec(
+        *_process_command(binary, args), cwd=root, env=build_augmented_env(),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, limit=4 * 1024 * 1024,
+        **get_subprocess_creation_kwargs(),
+    )
+    close_job = lambda: None
+    raw, errors, fallback = [], [], []
+
+    async def write_prompt() -> None:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(prompt.encode("utf-8"))
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proc.stdin.close()
+
+    async def read_stdout() -> None:
+        assert proc.stdout is not None
+        previous_event_at = turn_started
+        reasoning_started_at: dict[str | None, float] = {}
+        async for line in proc.stdout:
+            received_at = perf_counter()
+            text = line.decode("utf-8", errors="replace")
+            raw.append(redact_secrets(text, secrets))
+            try:
+                event = json.loads(text)
+            except (ValueError, RecursionError):
+                fallback.append(redact_secrets(text, secrets))
+                continue
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                fallback.append(redact_secrets(text, secrets))
+                continue
+            event = redact_secrets(event, secrets)
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "reasoning":
+                item_id = item.get("id")
+                key = item_id if isinstance(item_id, str) else None
+                if event["type"] in {"item.started", "item.updated"}:
+                    reasoning_started_at.setdefault(key, received_at)
+                elif event["type"] == "item.completed":
+                    began = reasoning_started_at.pop(key, previous_event_at)
+                    result.reasoning_duration_ms += (received_at - began) * 1000
+            previous_event_at = received_at
+            consume(event, result)
+            if on_event is not None:
+                pending = on_event(event)
+                if inspect.isawaitable(pending):
+                    await pending
+
+    async def read_stderr() -> None:
+        assert proc.stderr is not None
+        while chunk := await proc.stderr.read(65536):
+            errors.append(chunk)
+
+    async def interact() -> None:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(write_prompt())
+            group.create_task(read_stdout())
+            group.create_task(read_stderr())
+            await proc.wait()
+
+    task: asyncio.Task[None] | None = None
+    cancel: asyncio.Task[bool] | None = None
+    completed = False
+    try:
+        close_job = child_job(proc)
+        task = asyncio.create_task(interact())
+        if cancel_event is not None:
+            cancel = asyncio.create_task(cancel_event.wait())
+        watched = {task, cancel} if cancel is not None else {task}
+        remaining = max(0, timeout_sec - (perf_counter() - started))
+        done, _ = await asyncio.wait(watched, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            await task
+            completed = True
+        elif cancel is not None and cancel in done:
+            result.cancelled = True
+        else:
+            result.timed_out = True
+    finally:
+        if cancel is not None:
+            cancel.cancel()
+        try:
+            await finish_child(proc, close_job, stop=not completed)
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+            await asyncio.gather(*(entry for entry in (task, cancel) if entry), return_exceptions=True)
+
+    result.exit_code = proc.returncode
+    result.raw_stdout = "".join(raw)
+    result.stderr = redact_secrets(b"".join(errors).decode("utf-8", errors="replace"), secrets)
+    if not result.agent_message:
+        result.agent_message = "".join(fallback)
+    result.duration_ms = (perf_counter() - started) * 1000
+    return result
 
 
 def _reasoning_length(value: Any) -> int:

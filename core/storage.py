@@ -10,6 +10,7 @@ from typing import Any
 import aiosqlite
 
 from core.models import (
+    AgentId,
     DataSourceType, DiagnosticRunRecord, IPType, NetworkProbeReport, SnifferMetricEvent,
     SuiteMetadata, utc_now,
 )
@@ -82,6 +83,7 @@ class StorageManager:
                 "routing_consistency_status": "TEXT", "auth_gateway_status": "TEXT",
             },
             "diagnostic_runs": {
+                "agent_id": "TEXT DEFAULT 'codex'",
                 "reasoning_effort": "TEXT", "total_reasoning_tokens": "INTEGER DEFAULT 0",
                 "median_reasoning_duration_ms": "REAL", "reasoning_bypass_count": "INTEGER DEFAULT 0",
             },
@@ -102,6 +104,7 @@ class StorageManager:
         scores = record.sanity_result
         values = {
             "run_id": record.run_id,
+            "agent_id": record.agent_id,
             "status": record.status,
             "started_at": _timestamp(record.started_at),
             "completed_at": _timestamp(record.completed_at),
@@ -139,12 +142,12 @@ class StorageManager:
                     run_id, status, started_at, completed_at, suite_id, tier, codex_model,
                     sanity_score, ip_score, bench_score, latency_score, median_case_duration_ms,
                     attribution_code, payload_json, reasoning_effort, total_reasoning_tokens,
-                    median_reasoning_duration_ms, reasoning_bypass_count
+                    median_reasoning_duration_ms, reasoning_bypass_count, agent_id
                 ) VALUES (
                     :run_id, :status, :started_at, :completed_at, :suite_id, :tier, :codex_model,
                     :sanity_score, :ip_score, :bench_score, :latency_score, :median_case_duration_ms,
                     :attribution_code, :payload_json, :reasoning_effort, :total_reasoning_tokens,
-                    :median_reasoning_duration_ms, :reasoning_bypass_count
+                    :median_reasoning_duration_ms, :reasoning_bypass_count, :agent_id
                 )
                 ON CONFLICT(run_id) DO UPDATE SET
                     status=excluded.status, started_at=excluded.started_at,
@@ -156,7 +159,7 @@ class StorageManager:
                     attribution_code=excluded.attribution_code, payload_json=excluded.payload_json,
                     reasoning_effort=excluded.reasoning_effort, total_reasoning_tokens=excluded.total_reasoning_tokens,
                     median_reasoning_duration_ms=excluded.median_reasoning_duration_ms,
-                    reasoning_bypass_count=excluded.reasoning_bypass_count
+                    reasoning_bypass_count=excluded.reasoning_bypass_count, agent_id=excluded.agent_id
             """, values)
             await db.execute("DELETE FROM case_results WHERE run_id = ?", (record.run_id,))
             await db.executemany("""
@@ -200,10 +203,12 @@ class StorageManager:
         return DiagnosticRunRecord.model_validate(payload)
 
     async def list_runs(
-        self, tier: str | None = None, limit: int = 30, offset: int = 0, *,
-        codex_model: str | None = None,
+        self, tier: str | None = None, limit: int = 30, offset: int = 0, model: str | None = None,
+        agent_id: AgentId | None = None, *, codex_model: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        filters = [(column, value) for column, value in (("tier", tier), ("codex_model", codex_model))
+        filters = [(column, value) for column, value in (
+            ("tier", tier), ("codex_model", model if model is not None else codex_model), ("agent_id", agent_id),
+        )
                    if value is not None]
         where = "WHERE " + " AND ".join(f"{column} = ?" for column, _ in filters) if filters else ""
         params = tuple(value for _, value in filters)
@@ -214,36 +219,36 @@ class StorageManager:
             rows = await db.execute_fetchall(f"""
                 SELECT run_id, status, started_at, completed_at, suite_id, tier, codex_model,
                        sanity_score, ip_score, bench_score, latency_score, median_case_duration_ms,
-                       attribution_code
+                       attribution_code, agent_id
                 FROM diagnostic_runs {where}
                 ORDER BY started_at DESC, run_id DESC LIMIT ? OFFSET ?
             """, (*params, max(0, limit), max(0, offset)))
         return [dict(row) for row in rows], total
 
     async def get_baseline_samples(
-        self, tier: str, codex_model: str | None = None, limit: int = 10
+        self, tier: str, codex_model: str | None = None, limit: int = 10, agent_id: AgentId = "codex",
     ) -> list[dict[str, float]]:
         model_filter = "AND codex_model = ?" if codex_model is not None else ""
-        params = (tier, codex_model) if codex_model is not None else (tier,)
+        params = (tier, agent_id, codex_model) if codex_model is not None else (tier, agent_id)
         async with self._connect() as db:
             rows = await db.execute_fetchall(f"""
                 SELECT bench_score, median_case_duration_ms, median_reasoning_duration_ms
                 FROM diagnostic_runs
-                WHERE tier = ? AND status = 'completed' AND bench_score >= 50 {model_filter}
+                WHERE tier = ? AND agent_id = ? AND status = 'completed' AND bench_score >= 50 {model_filter}
                 ORDER BY COALESCE(completed_at, started_at) DESC, run_id DESC LIMIT ?
             """, (*params, max(0, limit)))
         return [{key: float(value) for key, value in dict(row).items() if value is not None}
                 for row in rows]
 
     async def get_recent_completed_runs(
-        self, limit: int = 5, codex_model: str | None = None,
+        self, limit: int = 5, codex_model: str | None = None, agent_id: AgentId = "codex",
     ) -> list[dict[str, Any]]:
         model_filter = "AND codex_model = ?" if codex_model is not None else ""
-        params = (codex_model,) if codex_model is not None else ()
+        params = (agent_id, codex_model) if codex_model is not None else (agent_id,)
         async with self._connect() as db:
             rows = await db.execute_fetchall(f"""
                 SELECT bench_score, ip_score, completed_at FROM diagnostic_runs
-                WHERE status = 'completed' {model_filter}
+                WHERE status = 'completed' AND agent_id = ? {model_filter}
                 ORDER BY COALESCE(completed_at, started_at) DESC, run_id DESC LIMIT ?
             """, (*params, max(0, limit)))
         return [dict(row) for row in rows]
@@ -261,7 +266,7 @@ class StorageManager:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (_timestamp(report.probed_at), ip.ip, ip.purity_score, ip.fraud_score,
                   ip.data_source.value, report.dual_channel.proxy_effective,
-                  report.api_gateway.status.value, report.model_dump_json(), routing_status, auth_status))
+                  report.scoring_gateway.status.value, report.model_dump_json(), routing_status, auth_status))
             await db.commit()
 
     async def save_sniffer_event(self, event: SnifferMetricEvent) -> None:

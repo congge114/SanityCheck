@@ -87,9 +87,10 @@
                         <i class="status-dot"></i>
                         <span x-text="wsStatus === 'connected' ? '实时通道已连接' : '通道重连中…'"></span>
                     </div>
-                    <div class="status-item" :class="health ? (health.codex_found ? 'good' : 'bad') : 'dim'" :title="health?.codex_path ?? ''">
+                    <div class="status-item" :class="selectedAgentStatus ? (selectedAgentStatus.available ? 'good' : 'bad') : 'dim'"
+                         :title="selectedAgentStatus?.binary_path ?? selectedAgentStatus?.error ?? ''">
                         <i class="status-dot"></i>
-                        <span x-text="health ? (health.codex_found ? (health.codex_version || 'Codex CLI 就绪') : '未检测到 Codex CLI') : 'CLI 检测中'"></span>
+                        <span x-text="agentStatusLabel"></span>
                     </div>
                     <div class="status-item dim">
                         <svg class="icon"><use href="#i-network"/></svg>
@@ -108,6 +109,17 @@
                     </button>
                 </div>
                 <div class="side-controls">
+                    <div class="agent-switch" role="group" aria-label="评测软件">
+                        <template x-for="option in agentOptions" :key="option.id">
+                            <button class="btn btn-xs agent-option" type="button" :class="agent === option.id && 'current'"
+                                    :aria-pressed="agent === option.id" :disabled="!!activeId || starting || probing"
+                                    @click="switchAgent(option.id)">
+                                <i class="status-dot" :class="option.available == null ? 'dim' : option.available ? 'good' : 'bad'"
+                                   :title="option.available == null ? '待检测' : option.available ? '可用' : '不可用'"></i>
+                                <span x-text="option.name"></span>
+                            </button>
+                        </template>
+                    </div>
                     <label class="side-field">
                         <span class="side-field-head">
                             <span>评测模型</span>
@@ -125,22 +137,22 @@
 
                     <label class="side-field" x-show="choosingManualModel">
                         <span>自定义模型 ID</span>
-                        <input class="control mono" maxlength="128" x-model.trim="manualModel"
+                        <input class="control mono" :maxlength="agent === 'openai_api' ? 256 : 128" x-model.trim="manualModel"
                                placeholder="例如 gpt-5.3-codex" spellcheck="false" autocomplete="off"
                                :aria-invalid="!modelValid" @input.debounce.250ms="modelChanged()">
                     </label>
 
                     <label class="side-field">
                         <span>推理强度</span>
-                        <select class="control select-control" x-model="reasoningEffort">
-                            <option value="" x-text="defaultEffortLabel"></option>
+                        <select class="control select-control" x-model="reasoningEffort" :disabled="!supportsReasoning">
+                            <option value="" x-text="supportsReasoning ? defaultEffortLabel : '由软件管理'"></option>
                             <template x-for="effort in effortOptions" :key="effort">
                                 <option :value="effort" x-text="effort"></option>
                             </template>
                         </select>
                     </label>
 
-                    <p class="bad" style="font-size: 11px;" x-show="choosingManualModel && manualModel && !modelValid">
+                    <p class="bad" style="font-size: 11px;" x-show="agent !== 'openai_api' && choosingManualModel && manualModel && !modelValid">
                         模型 ID 须以字母或数字开头
                     </p>
                 </div>
@@ -437,7 +449,7 @@
                                 </template>
                             </div>
 
-                            <section class="domain-routing" x-show="network" aria-label="多域名分流一致性">
+                            <section class="domain-routing" x-show="showDomainRouting" aria-label="多域名分流一致性">
                                 <div class="domain-routing-head">
                                     <strong>多域名分流一致性</strong>
                                     <span class="chip" :class="domainRoutingTone[1]" x-text="domainRoutingTone[0]"></span>
@@ -562,6 +574,12 @@
                                 <span id="trend-heading">趋势监控</span>
                             </div>
                             <div class="panel-tools" x-show="tab === 'history'">
+                                <select class="control select-control control-inline" aria-label="筛选历史软件"
+                                        :value="historyAgent" @change="setHistoryAgent($event.target.value)">
+                                    <template x-for="option in agentOptions" :key="option.id">
+                                        <option :value="option.id" :selected="historyAgent === option.id" x-text="option.name"></option>
+                                    </template>
+                                </select>
                                 <select class="control select-control control-inline" aria-label="筛选历史档位"
                                         x-model="historyTier" @change="loadHistory(0)">
                                     <option value="">全部档位</option>
@@ -608,6 +626,7 @@
                                     <span x-text="tierName(row.tier)"></span>
                                     <span class="muted" x-text="statusLabel(row.status)"></span>
                                     <span class="history-model-slot">
+                                        <span class="chip info history-agent" x-text="agentName(row.agent_id)"></span>
                                         <span class="chip dim mono history-model" x-show="row.codex_model" :title="row.codex_model ?? ''" x-text="row.codex_model"></span>
                                     </span>
                                     <b class="mono" x-text="fmt(row.sanity_score, 1)"></b>
@@ -653,14 +672,30 @@
                 </button>
             </header>
             <form @submit.prevent="saveSettings()" class="settings-form">
+                <label>默认评测软件
+                    <select class="control select-control" x-model="settingsDraft.default_agent">
+                        <template x-for="option in agentOptions" :key="option.id">
+                            <option :value="option.id" x-text="option.name"></option>
+                        </template>
+                    </select>
+                </label>
                 <label>代理覆盖地址<input class="control" x-model="settingsDraft.proxy_override" placeholder="留空则自动检测" spellcheck="false" autocomplete="off"></label>
                 <label>Codex CLI 路径<input class="control" x-model="settingsDraft.codex_binary" placeholder="留空则在 PATH 中查找" spellcheck="false"></label>
                 <label>Codex 模型<input class="control" x-model="settingsDraft.codex_model" list="codex-model-options" placeholder="留空则自动跟随本地模型" spellcheck="false" autocomplete="off"></label>
                 <datalist id="codex-model-options">
-                    <template x-for="model in modelOptions" :key="model.slug">
+                    <template x-for="model in (agentCatalogs.codex ?? [])" :key="model.slug">
                         <option :value="model.slug"></option>
                     </template>
                 </datalist>
+                <label>Claude CLI 路径<input class="control" x-model="settingsDraft.claude_binary" placeholder="留空则在 PATH 中查找" spellcheck="false"></label>
+                <label>Gemini CLI 路径<input class="control" x-model="settingsDraft.gemini_binary" placeholder="留空则在 PATH 中查找" spellcheck="false"></label>
+                <label>OpenAI 兼容 API Base URL<input class="control" type="url" required x-model="settingsDraft.openai_api_base_url" spellcheck="false"></label>
+                <label>API Key 环境变量名<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.openai_api_key_env" spellcheck="false"></label>
+                <label>OpenAI 兼容 API Key<input class="control" type="password" x-model="settingsDraft.openai_api_key"
+                           :disabled="clearApiKey" placeholder="留空保持不变" autocomplete="new-password"></label>
+                <label class="check-inline" x-show="config.openai_api_key_set">
+                    <input type="checkbox" x-model="clearApiKey">清除已保存的 API Key
+                </label>
                 <label>嗅探代理上游地址<input class="control" type="url" required x-model="settingsDraft.sniffer_upstream_url" spellcheck="false"></label>
                 <label>嗅探代理监听端口<input class="control" type="number" min="1" max="65535" required x-model.number="settingsDraft.sniffer_port"></label>
                 <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>

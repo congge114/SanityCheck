@@ -62,9 +62,10 @@ class SanityScorer:
             messages.append("缺少网络探针结果，IP 子分按 75 分估算。可运行网络探针补齐测量。")
         else:
             ippure = network_report.ippure
-            gateway = network_report.api_gateway.status
+            gateway = network_report.scoring_gateway.status
             ip = compute_ip_composite_score(
-                ippure, network_report.dual_channel, network_report.api_gateway, network_report.domain_routing,
+                ippure, network_report.dual_channel, network_report.api_gateway,
+                network_report.domain_routing, network_report.vendor_gateway,
             )
             source_confidence = ippure.source_confidence
 
@@ -133,7 +134,9 @@ def _reasoning_samples(samples: list[dict[str, float]]) -> list[float]:
 
 def _check_reasoning_bypass(report: BenchmarkReport, threshold_ms: float) -> bool:
     effort = (report.reasoning_effort or "").lower()
-    enabled = effort in {"high", "xhigh"} or (report.tier == "deep" and effort not in {"low", "minimal"})
+    enabled = report.agent_id in {"codex", "openai_api"} and (
+        effort in {"high", "xhigh"} or (report.tier == "deep" and effort not in {"low", "minimal"})
+    )
     warnings = []
     for case in report.case_results:
         # Older reports omit the measurement fields. Their default zeros are not observations.
@@ -184,9 +187,10 @@ def _attribute(
         return (AttributionCode.PROXY_MISCONFIGURED, "代理出口配置异常",
                 "直连与代理通道使用同一出口 IP，当前代理未改变出口。",
                 "检查系统代理、环境变量或手动覆盖地址，确认代理通道出口后复测。")
-    if network is not None and network.api_gateway.status in _GATEWAY_BLOCKED:
-        return (AttributionCode.GATEWAY_THROTTLED_OR_BLOCKED, "OpenAI 网关受限或不可达",
-                f"API 网关探针状态为 {network.api_gateway.status.value}。",
+    if network is not None and network.scoring_gateway.status in _GATEWAY_BLOCKED:
+        title = "OpenAI 网关受限或不可达" if network.target_agent == "codex" else "API 网关受限或不可达"
+        return (AttributionCode.GATEWAY_THROTTLED_OR_BLOCKED, title,
+                f"API 网关探针状态为 {network.scoring_gateway.status.value}。",
                 "核对出口所在地区和代理连通性，恢复网关访问后重跑诊断。")
     routing = network.domain_routing if network is not None else None
     if routing is not None and routing.status is RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK:
