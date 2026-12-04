@@ -13,8 +13,9 @@ import httpx
 
 from core.events import EventBus
 from core.models import (
-    DataSourceType, DualChannelComparison, GatewayProbeResult, GatewayStatus, IPPureInfo,
-    IPType, NetworkProbeReport, ProxyDetectResult, RoutingMode,
+    DataSourceType, DomainRouteObservation, DomainRoutingConsistency, DualChannelComparison,
+    GatewayProbeResult, GatewayStatus, IPPureInfo, IPType, NetworkProbeReport, ProxyDetectResult,
+    RoutingConsistencyStatus, RoutingMode,
 )
 from core.proxy_detect import ProxyDetector, normalize_proxy_url
 
@@ -27,6 +28,7 @@ IP_API_URL = (
 IPINFO_URL = "https://ipinfo.io/json"
 TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
 IPIFY_URL = "https://api.ipify.org?format=json"
+AUTH_OPENAI_URL = "https://auth.openai.com/"
 OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
 CHATGPT_URL = "https://chatgpt.com/"
 
@@ -135,9 +137,10 @@ def _risk_level(fraud_score: float) -> Literal["safe", "low", "medium", "high"]:
 
 
 def compute_ip_composite_score(
-    ippure: IPPureInfo, dual_channel: DualChannelComparison, api_gateway: GatewayProbeResult
+    ippure: IPPureInfo, dual_channel: DualChannelComparison, api_gateway: GatewayProbeResult,
+    domain_routing: DomainRoutingConsistency | None = None,
 ) -> float:
-    """Score the observed exit, its proxy route, and API gateway availability."""
+    """Score the observed exit, route consistency, and API gateway availability."""
     if ippure.ip is None:
         return 0.0
 
@@ -151,7 +154,10 @@ def compute_ip_composite_score(
     if dual_channel.proxy_effective is False:
         score -= 25.0
     score -= _GATEWAY_SCORE_PENALTIES.get(api_gateway.status, 0.0)
-    return round(min(100.0, max(0.0, score)), 1)
+    score = min(100.0, score)
+    if domain_routing is not None and domain_routing.status is RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK:
+        score -= 20.0
+    return round(max(0.0, score), 1)
 
 
 def _parse_ippure(data: Mapping[str, Any]) -> IPPureInfo:
@@ -218,8 +224,91 @@ async def _get_trace(client: httpx.AsyncClient) -> tuple[str | None, str | None]
         response.raise_for_status()
     except (httpx.HTTPError, ValueError):
         return None, None
-    fields = dict(line.split("=", 1) for line in response.text.splitlines() if "=" in line)
+    fields = _trace_fields(response.text)
     return _ip(fields.get("ip")), _country_code(fields.get("loc"))
+
+
+def _trace_fields(body: str) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+
+
+async def _observe_domain(
+    client: httpx.AsyncClient, domain: str, gateway: GatewayProbeResult,
+) -> DomainRouteObservation:
+    observation = DomainRouteObservation(
+        domain=domain, gateway_status=gateway.status, edge_pop=gateway.edge_pop,
+        cf_ray=gateway.cf_ray, cf_mitigated=gateway.cf_mitigated,
+    )
+    try:
+        response = await client.get(f"https://{domain}/cdn-cgi/trace")
+        response.raise_for_status()
+        if _challenge_marker(response):
+            observation.error = "Cloudflare challenge on trace"
+            return observation
+    except httpx.HTTPStatusError as exc:
+        observation.error = f"Trace HTTP {exc.response.status_code}"
+        return observation
+    except (httpx.HTTPError, ValueError) as exc:
+        observation.error = f"Trace request failed ({type(exc).__name__})"
+        return observation
+
+    fields = _trace_fields(response.text)
+    observation.egress_ip = _ip(fields.get("ip"))
+    observation.country_code = _country_code(fields.get("loc"))
+    colo = _text(fields.get("colo"))
+    if colo and re.fullmatch(r"[A-Za-z]{3}", colo):
+        observation.edge_pop = colo.upper()
+    if observation.egress_ip is None:
+        observation.error = "Trace did not return a valid IP"
+    return observation
+
+
+async def _lookup_route_ip(
+    client: httpx.AsyncClient, ip: str,
+) -> tuple[int | None, str | None, str | None]:
+    data = await _get_json(client, f"{IPAPI_IS_URL}?q={ip}")
+    asn, as_org, country_code = None, None, None
+    if not data.get("error") and ("ip" not in data or _ip(data["ip"]) == ip):
+        network = _object(data.get("asn"))
+        asn = _asn(network.get("asn", data.get("asn")))
+        as_org = _text(network.get("org"), network.get("descr"), _object(data.get("company")).get("name"))
+        country_code = _country_code(_object(data.get("location")).get("country_code"))
+    if asn is not None and country_code is not None:
+        return asn, as_org, country_code
+
+    fallback = await _get_json(client, f"http://ip-api.com/json/{ip}")
+    if fallback.get("status") == "success" and ("query" not in fallback or _ip(fallback["query"]) == ip):
+        if asn is None:
+            asn = _asn(fallback.get("as"))
+            as_org = _text(fallback.get("org"), fallback.get("isp"), as_org)
+        country_code = country_code or _country_code(fallback.get("countryCode"))
+    return asn, as_org, country_code
+
+
+def _summarize_domain_routes(observations: list[DomainRouteObservation]) -> DomainRoutingConsistency:
+    ips = sorted({item.egress_ip for item in observations if item.egress_ip is not None})
+    countries = sorted({item.country_code for item in observations if item.country_code is not None})
+    asns = sorted({item.asn for item in observations if item.asn is not None})
+    reasons = []
+    if len(countries) > 1:
+        reasons.append(f"Exit country codes differ: {', '.join(countries)}")
+    if len(asns) > 1:
+        reasons.append(f"Exit ASNs differ: {', '.join(f'AS{asn}' for asn in asns)}")
+    if not asns and len(ips) > 1:
+        reasons.append(f"Exit IPs differ with no ASN data: {', '.join(ips)}")
+
+    status = RoutingConsistencyStatus.PARTIAL_UNKNOWN
+    if reasons:
+        status = RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK
+    elif all(item.egress_ip is not None for item in observations) and (
+        len(ips) == 1 or all(item.asn is not None and item.country_code for item in observations)
+    ):
+        status = RoutingConsistencyStatus.CONSISTENT
+    return DomainRoutingConsistency(
+        status=status, observations=observations, distinct_ips=ips, distinct_countries=countries,
+        distinct_asns=asns, mismatch_reasons=reasons,
+        warning_code="SPLIT_ROUTING_HIGH_RISK" if reasons else None,
+    )
 
 
 def _fallback_ipapi_is(data: Mapping[str, Any], reason: str) -> IPPureInfo | None:
@@ -414,39 +503,84 @@ class NetworkProbe:
         )
 
     @staticmethod
+    async def _probe_gateway(
+        method: Literal["GET", "HEAD"], url: str, proxy_url: str | None,
+    ) -> GatewayProbeResult:
+        started = perf_counter()
+        result = GatewayProbeResult(url=url, method=method, status=GatewayStatus.UNREACHABLE)
+        try:
+            async with httpx.AsyncClient(
+                trust_env=False, proxy=_proxy_for_httpx(proxy_url), timeout=_IPPURE_TIMEOUT,
+            ) as client:
+                started = perf_counter()
+                async with client.stream(method, url) as response:
+                    result.ttfb_ms = (perf_counter() - started) * 1000
+                    result.http_status = response.status_code
+                    result.cf_ray = response.headers.get("cf-ray")
+                    result.cf_mitigated = response.headers.get("cf-mitigated")
+                    if pop := re.search(r"-([A-Za-z]{3})$", result.cf_ray or ""):
+                        result.edge_pop = pop[1].upper()
+                    if result.cf_mitigated is None:
+                        await response.aread()
+                    result.total_ms = (perf_counter() - started) * 1000
+                    result.status = _gateway_status(response, result.total_ms)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+            result.total_ms = (perf_counter() - started) * 1000
+            result.error = type(exc).__name__
+        return result
+
+    @staticmethod
     async def probe_openai_gateways(
         proxy_url: str | None
     ) -> tuple[GatewayProbeResult, GatewayProbeResult]:
-        async def probe(method: Literal["GET", "HEAD"], url: str) -> GatewayProbeResult:
-            started = perf_counter()
-            ttfb_ms = None
-            try:
-                async with httpx.AsyncClient(
-                    trust_env=False, proxy=_proxy_for_httpx(proxy_url), timeout=_IPPURE_TIMEOUT,
-                ) as client:
-                    started = perf_counter()
-                    async with client.stream(method, url) as response:
-                        ttfb_ms = (perf_counter() - started) * 1000
-                        await response.aread()
-                        total_ms = (perf_counter() - started) * 1000
-                        ray = response.headers.get("cf-ray")
-                        pop = re.search(r"-([A-Za-z]{3})$", ray or "")
-                        return GatewayProbeResult(
-                            url=url, method=method, status=_gateway_status(response, total_ms),
-                            http_status=response.status_code, total_ms=total_ms, ttfb_ms=ttfb_ms,
-                            cf_ray=ray, edge_pop=pop[1].upper() if pop else None,
-                        )
-            except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
-                return GatewayProbeResult(
-                    url=url, method=method, status=GatewayStatus.UNREACHABLE,
-                    total_ms=(perf_counter() - started) * 1000, ttfb_ms=ttfb_ms,
-                    error=type(exc).__name__,
-                )
-
         api, chatgpt = await asyncio.gather(
-            probe("GET", OPENAI_MODELS_URL), probe("HEAD", CHATGPT_URL),
+            NetworkProbe._probe_gateway("GET", OPENAI_MODELS_URL, proxy_url),
+            NetworkProbe._probe_gateway("HEAD", CHATGPT_URL, proxy_url),
         )
         return api, chatgpt
+
+    @staticmethod
+    async def probe_domain_routing_consistency(
+        proxy_url: str | None, ippure: IPPureInfo, auth_gw: GatewayProbeResult,
+        api_gw: GatewayProbeResult, chatgpt_gw: GatewayProbeResult,
+    ) -> DomainRoutingConsistency:
+        gateways = (("auth.openai.com", auth_gw), ("api.openai.com", api_gw), ("chatgpt.com", chatgpt_gw))
+        try:
+            client = httpx.AsyncClient(
+                trust_env=False, proxy=_proxy_for_httpx(proxy_url), timeout=_IPPURE_TIMEOUT,
+            )
+        except (httpx.InvalidURL, ValueError):
+            return _summarize_domain_routes([
+                DomainRouteObservation(
+                    domain=domain, gateway_status=gateway.status, edge_pop=gateway.edge_pop,
+                    cf_ray=gateway.cf_ray, cf_mitigated=gateway.cf_mitigated,
+                    error="Invalid proxy configuration",
+                ) for domain, gateway in gateways
+            ])
+
+        async with client:
+            observations = await asyncio.gather(*(
+                _observe_domain(client, domain, gateway) for domain, gateway in gateways
+            ))
+            ippure_ip = _ip(ippure.ip)
+            other_ips = dict.fromkeys(
+                item.egress_ip for item in observations
+                if item.egress_ip is not None and item.egress_ip != ippure_ip
+            )
+            metadata = dict(zip(other_ips, await asyncio.gather(*(
+                _lookup_route_ip(client, ip) for ip in other_ips
+            )), strict=True))
+
+        for item in observations:
+            if item.egress_ip is None:
+                continue
+            if item.egress_ip == ippure_ip:
+                item.asn, item.as_org = ippure.asn, ippure.as_org
+                item.country_code = _country_code(ippure.country_code) or item.country_code
+            else:
+                item.asn, item.as_org, lookup_country = metadata[item.egress_ip]
+                item.country_code = item.country_code or lookup_country
+        return _summarize_domain_routes(observations)
 
     async def run_full_probe(
         self, proxy_override: str | None = None, force_refresh: bool = False,
@@ -460,9 +594,10 @@ class NetworkProbe:
                 "network.progress",
                 {"stage": "probe_ip_and_gateways", "routing_mode": route.routing_mode.value}, run_id,
             )
-        ippure, gateways = await asyncio.gather(
+        ippure, (api_gateway, chatgpt_gateway), auth_gateway = await asyncio.gather(
             self.probe_ippure(route.proxy_url, force_refresh),
             self.probe_openai_gateways(route.proxy_url),
+            self._probe_gateway("HEAD", AUTH_OPENAI_URL, route.proxy_url),
         )
         if self.event_bus is not None:
             await self.event_bus.publish(
@@ -470,11 +605,17 @@ class NetworkProbe:
                 {"stage": "compare_exits", "data_source": ippure.data_source.value,
                  "fallback_reason": ippure.fallback_reason}, run_id,
             )
-        channels = await self.probe_dual_channel(route, ippure.ip, ippure.country_code)
+        channels, domain_routing = await asyncio.gather(
+            self.probe_dual_channel(route, ippure.ip, ippure.country_code),
+            self.probe_domain_routing_consistency(
+                route.proxy_url, ippure, auth_gateway, api_gateway, chatgpt_gateway,
+            ),
+        )
         report = NetworkProbeReport(
             proxy_info=_report_route(route), ippure=ippure, dual_channel=channels,
-            api_gateway=gateways[0], chatgpt_gateway=gateways[1],
-            ip_composite_score=compute_ip_composite_score(ippure, channels, gateways[0]),
+            api_gateway=api_gateway, chatgpt_gateway=chatgpt_gateway, auth_gateway=auth_gateway,
+            domain_routing=domain_routing,
+            ip_composite_score=compute_ip_composite_score(ippure, channels, api_gateway, domain_routing),
         )
         if self.event_bus is not None:
             await self.event_bus.publish("network.completed", report.model_dump(mode="json"), run_id)

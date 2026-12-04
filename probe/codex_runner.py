@@ -175,6 +175,9 @@ class CodexTurnOutput:
     output_tokens: int = 0
     reasoning_events_count: int = 0
     failed: bool = False
+    reasoning_tokens: int = 0
+    reasoning_duration_ms: float = 0.0
+    reasoning_chars: int = 0
 
 
 def child_job(proc: asyncio.subprocess.Process) -> Callable[[], None]:
@@ -322,6 +325,7 @@ class CodexRunner:
         self, cli: CodexCLIInfo, sandbox_dir: Path, sandbox_mode: SandboxMode,
         codex_model: str | None, thread_id: str | None,
         reasoning_effort: str | None = None,
+        image_paths: list[Path] | None = None,
     ) -> list[str]:
         if codex_model is not None and not MODEL_ID_PATTERN.fullmatch(codex_model):
             raise ValueError("Invalid Codex model ID")
@@ -369,6 +373,10 @@ class CodexRunner:
             args.extend(["--model", codex_model])
         if reasoning_effort:
             args.extend(["-c", f"model_reasoning_effort='{reasoning_effort}'"])
+        image_flag = next((flag for flag in ("--image", "-i") if flag in flags), None)
+        if image_flag:
+            for path in image_paths or ():
+                args.extend([image_flag, str(path)])
         return [*args, "-"]
 
     async def execute_turn(
@@ -376,6 +384,7 @@ class CodexRunner:
         *, codex_model: str | None = None, thread_id: str | None = None, timeout_sec: float = 90,
         cancel_event: asyncio.Event | None = None, on_event: EventCallback | None = None,
         reasoning_effort: str | None = None,
+        image_paths: list[Path] | None = None,
     ) -> CodexTurnOutput:
         started = perf_counter()
         result = CodexTurnOutput(thread_id=thread_id)
@@ -392,7 +401,8 @@ class CodexRunner:
             return result
 
         root = sandbox_dir.resolve(strict=True)
-        args = self._arguments(cli, root, sandbox_mode, codex_model, thread_id, reasoning_effort)
+        args = self._arguments(cli, root, sandbox_mode, codex_model, thread_id, reasoning_effort, image_paths)
+        turn_started = perf_counter()
         proc = await asyncio.create_subprocess_exec(
             *_process_command(cli.binary, args), cwd=root, env=build_augmented_env(),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -414,7 +424,10 @@ class CodexRunner:
 
         async def read_stdout() -> None:
             assert proc.stdout is not None
+            previous_event_at = turn_started
+            reasoning_started_at: dict[str | None, float] = {}
             async for line in proc.stdout:
+                received_at = perf_counter()
                 text = line.decode("utf-8", errors="replace")
                 raw.append(text)
                 try:
@@ -425,6 +438,16 @@ class CodexRunner:
                 if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                     fallback.append(text)
                     continue
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "reasoning":
+                    item_id = item.get("id")
+                    key = item_id if isinstance(item_id, str) else None
+                    if event["type"] in {"item.started", "item.updated"}:
+                        reasoning_started_at.setdefault(key, received_at)
+                    elif event["type"] == "item.completed":
+                        began = reasoning_started_at.pop(key, previous_event_at)
+                        result.reasoning_duration_ms += (received_at - began) * 1000
+                previous_event_at = received_at
                 _consume_event(event, result)
                 if on_event is not None:
                     pending = on_event(event)
@@ -480,6 +503,15 @@ class CodexRunner:
         return result
 
 
+def _reasoning_length(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        parts = (entry.get("text") if isinstance(entry, dict) else entry for entry in value)
+        return sum(len(text) for text in parts if isinstance(text, str))
+    return 0
+
+
 def _consume_event(event: dict[str, Any], result: CodexTurnOutput) -> None:
     match event.get("type"):
         case "thread.started":
@@ -493,6 +525,9 @@ def _consume_event(event: dict[str, Any], result: CodexTurnOutput) -> None:
                     result.agent_message = item["text"]
                 elif item.get("type") == "reasoning":
                     result.reasoning_events_count += 1
+                    result.reasoning_chars += (
+                        _reasoning_length(item.get("text")) or _reasoning_length(item.get("summary"))
+                    )
         case "turn.completed":
             usage = event.get("usage")
             if isinstance(usage, dict):
@@ -500,5 +535,13 @@ def _consume_event(event: dict[str, Any], result: CodexTurnOutput) -> None:
                     value = usage.get(token_type)
                     if type(value) is int and value >= 0:
                         setattr(result, token_type, getattr(result, token_type) + value)
+                candidates = [usage.get("reasoning_tokens")]
+                for key in ("output_tokens_details", "completion_tokens_details"):
+                    details = usage.get(key)
+                    if isinstance(details, dict):
+                        candidates.append(details.get("reasoning_tokens"))
+                result.reasoning_tokens += next(
+                    (value for value in candidates if type(value) is int and value >= 0), 0,
+                )
         case "turn.failed":
             result.failed = True

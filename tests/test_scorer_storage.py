@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import asyncio
+import json
+from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 
 import aiosqlite
 import pytest
 
 from core.models import (
     AttributionCode, BenchmarkReport, BenchmarkTier, CaseResult, DataSourceType,
-    DiagnosticRunRecord, DualChannelComparison, GatewayProbeResult, GatewayStatus, IPPureInfo,
-    IPType, NetworkProbeReport, ProxyDetectResult, RoutingMode, SnifferMetricEvent,
+    DiagnosticRunRecord, DomainRoutingConsistency, DualChannelComparison, GatewayProbeResult,
+    GatewayStatus, IPPureInfo, IPType, NetworkProbeReport, ProxyDetectResult,
+    RoutingConsistencyStatus, RoutingMode, SnifferMetricEvent,
 )
 from core.scorer import SanityScorer
-from core.storage import StorageManager
+from core.storage import StorageManager, _SCHEMA
 from probe.suite_loader import SuiteLoader
 
 
@@ -60,6 +65,26 @@ def test_six_attributions(
     assert score.attribution_code is code
     assert title in score.attribution_title
     assert score.attribution_detail and score.recommendations
+
+
+@pytest.mark.parametrize(("gateway", "effective", "ip_score", "attribution"), [
+    (GatewayStatus.CLEAN, True, 80, AttributionCode.SPLIT_ROUTING_HIGH_RISK),
+    (GatewayStatus.CF_CHALLENGED, True, 60, AttributionCode.GATEWAY_THROTTLED_OR_BLOCKED),
+    (GatewayStatus.CLEAN, False, 60, AttributionCode.PROXY_MISCONFIGURED),
+])
+def test_split_routing_score_and_attribution(
+    gateway: GatewayStatus, effective: bool, ip_score: float, attribution: AttributionCode,
+) -> None:
+    report = network_sample(gateway=gateway, effective=effective)
+    report.domain_routing = DomainRoutingConsistency(status=RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK)
+    score = SanityScorer.score(network_report=report, benchmark_report=benchmark(95))
+    assert score.ip_component == ip_score
+    assert score.attribution_code is attribution
+    if attribution is AttributionCode.SPLIT_ROUTING_HIGH_RISK:
+        assert "分流" in score.attribution_title
+        assert all(domain in score.recommendations[0] for domain in (
+            "Clash", "小火箭", "auth.openai.com", "api.openai.com", "chatgpt.com",
+        ))
 
 
 def test_caps_grades_and_lite_upgrade(tmp_data_dir: Path) -> None:
@@ -121,6 +146,64 @@ def test_cold_start_network_only_and_penalty() -> None:
     assert network_only.cap_applied is None
 
 
+@pytest.mark.parametrize(("effort", "tier", "case_ms", "history_ms", "warn"), [
+    ("high", "standard", 0, [], True),
+    ("xhigh", "standard", 800, [], False),
+    ("medium", "deep", 0, [], True),
+    ("low", "deep", 0, [], False),
+    ("minimal", "deep", 0, [], False),
+    ("high", "standard", 600, [1000, 1200], True),
+    ("high", "standard", 600, [1000, 1200, 1400], False),
+    ("high", "standard", 900, [2800, 3000, 3200], True),
+])
+def test_reasoning_bypass_threshold_and_cap(
+    effort: str, tier: BenchmarkTier, case_ms: float, history_ms: list[float], warn: bool,
+) -> None:
+    report = benchmark(100, tier=tier)
+    report.reasoning_effort = effort
+    case = report.case_results[0]
+    case.category = "reasoning"
+    case.reasoning_duration_ms = case_ms
+    samples = [{"bench_score": 100, "median_case_duration_ms": 1000, "median_reasoning_duration_ms": ms}
+               for ms in history_ms]
+    result = SanityScorer.score(network_report=network_sample(), benchmark_report=report, baseline_samples=samples)
+    assert result.baseline.reasoning_bypass_warning is case.reasoning_bypass_warning is warn
+    assert report.reasoning_bypass_cases == ([case.case_id] if warn else [])
+    assert result.reasoning_penalty == (12.0 if warn else 0.0)
+    assert result.cap_applied == ("REASONING_BYPASS_WARNING" if warn else None)
+    assert result.baseline.baseline_median_reasoning_ms == (median(history_ms) if history_ms else None)
+    if warn:
+        assert result.sanity_score == 78.0
+        assert any("高推理强度" in message for message in result.recommendations)
+        blocked = SanityScorer.score(
+            network_report=network_sample(gateway=GatewayStatus.UNREACHABLE),
+            benchmark_report=report, baseline_samples=samples,
+        )
+        assert blocked.cap_applied == "API_GATEWAY_BLOCKED" and blocked.sanity_score <= 45.0
+        report.weighted_score = 55
+        low_score = SanityScorer.score(network_report=network_sample(), benchmark_report=report)
+        if case_ms < 800:
+            assert low_score.reasoning_penalty == 12.0
+            assert low_score.cap_applied == "BENCHMARK_BELOW_60" and low_score.sanity_score <= 72.0
+    else:
+        assert result.sanity_score > 78.0
+
+
+def test_reasoning_bypass_requires_corroborating_case_signals() -> None:
+    report = benchmark(100, tier="deep")
+    base = report.case_results[0].model_copy(update={"category": "algorithm"})
+    report.case_results = [
+        base.model_copy(update={"case_id": "legacy"}),
+        base.model_copy(update={"case_id": "has_tokens", "reasoning_tokens": 6}),
+        base.model_copy(update={"case_id": "has_content", "reasoning_chars": 10, "reasoning_events_count": 1}),
+        base.model_copy(update={"case_id": "errored", "status": "error", "reasoning_tokens": 0}),
+        base.model_copy(update={"case_id": "cancelled", "status": "cancelled", "reasoning_tokens": 0}),
+        base.model_copy(update={"case_id": "other", "category": "tool_use", "reasoning_tokens": 0}),
+    ]
+    result = SanityScorer.score(network_report=network_sample(), benchmark_report=report)
+    assert result.reasoning_penalty == 0.0 and report.reasoning_bypass_cases == []
+
+
 @pytest.mark.asyncio
 async def test_storage_round_trip_and_baseline_filters(tmp_storage: StorageManager) -> None:
     probe = network_sample()
@@ -154,3 +237,107 @@ async def test_storage_round_trip_and_baseline_filters(tmp_storage: StorageManag
     async with aiosqlite.connect(tmp_storage.db_path) as db:
         assert await db.execute_fetchall("SELECT total_tokens FROM case_results WHERE run_id='sample'") == [(20,)]
         assert await db.execute_fetchall("SELECT ip FROM ip_probes") == [("203.0.113.8",)]
+
+
+@pytest.mark.asyncio
+async def test_legacy_ip_probe_schema_migrates_without_rewriting_rows(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    report = network_sample()
+    legacy_data = report.model_dump(mode="json", exclude={
+        "auth_gateway": True, "domain_routing": True,
+        "api_gateway": {"cf_mitigated"}, "chatgpt_gateway": {"cf_mitigated"},
+    })
+    legacy_payload = json.dumps(legacy_data)
+    async with aiosqlite.connect(path) as db:
+        await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute("""
+            CREATE TABLE ip_probes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, probed_at TEXT, ip TEXT, purity_score REAL,
+                fraud_score REAL, data_source TEXT, proxy_effective INTEGER, gateway_status TEXT,
+                payload_json TEXT
+            )
+        """)
+        await db.execute(
+            "INSERT INTO ip_probes (id, ip, payload_json) VALUES (?, ?, ?)",
+            (42, report.ippure.ip, legacy_payload),
+        )
+        await db.commit()
+
+    storage = StorageManager(path)
+    await asyncio.gather(storage.init_db(), StorageManager(path).init_db())
+    await storage.init_db()
+    report.auth_gateway = GatewayProbeResult(url="https://auth.openai.com/", status=GatewayStatus.CF_CHALLENGED)
+    report.domain_routing = DomainRoutingConsistency(status=RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK)
+    await storage.save_ip_probe(report)
+
+    async with aiosqlite.connect(path) as db:
+        columns = [(row[1], row[2]) for row in await db.execute_fetchall("PRAGMA table_info(ip_probes)")]
+        assert columns[-2:] == [("routing_consistency_status", "TEXT"), ("auth_gateway_status", "TEXT")]
+        rows = await db.execute_fetchall("""
+            SELECT id, ip, payload_json, routing_consistency_status, auth_gateway_status
+            FROM ip_probes ORDER BY id
+        """)
+    assert rows[0] == (42, report.ippure.ip, legacy_payload, None, None)
+    old = NetworkProbeReport.model_validate_json(rows[0][2])
+    assert old.auth_gateway is None and old.domain_routing is None and old.api_gateway.cf_mitigated is None
+    assert rows[1] == (43, report.ippure.ip, report.model_dump_json(), "split_routing_high_risk", "cf_challenged")
+
+
+@pytest.mark.asyncio
+async def test_reasoning_migration_preserves_legacy_runs_and_indexes_new_metrics(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-reasoning.db"
+    old_report = benchmark(95)
+    old_data = DiagnosticRunRecord(
+        run_id="legacy", status="completed", tier="standard",
+        started_at=datetime(2025, 1, 1, tzinfo=UTC), benchmark_report=old_report,
+    )
+    legacy_payload = old_data.model_dump_json(exclude_unset=True)
+    async with aiosqlite.connect(path) as db:
+        await db.executescript(_SCHEMA)
+        await db.execute("""
+            INSERT INTO diagnostic_runs (run_id, status, tier, bench_score, median_case_duration_ms, payload_json)
+            VALUES ('legacy', 'completed', 'standard', 95, 1000, ?)
+        """, (legacy_payload,))
+        await db.execute("INSERT INTO case_results (id, run_id, case_id) VALUES (11, 'legacy', 'test')")
+        await db.commit()
+
+    storage = StorageManager(path)
+    await storage.init_db()
+    await storage.init_db()
+    restored = await storage.get_run("legacy")
+    assert restored == old_data
+    assert restored.benchmark_report.reasoning_bypass_cases == []
+    assert restored.benchmark_report.case_results[0].reasoning_tokens == 0
+
+    report = benchmark(100)
+    report.reasoning_effort = "xhigh"
+    report.total_reasoning_tokens = 3
+    report.median_reasoning_duration_ms = 250
+    case = report.case_results[0]
+    case.category = "multi_turn"
+    case.reasoning_tokens = 3
+    case.reasoning_chars = 4
+    case.reasoning_duration_ms = 250
+    result = SanityScorer.score(network_report=network_sample(), benchmark_report=report)
+    record = DiagnosticRunRecord(
+        run_id="new", status="completed", tier="standard", benchmark_report=report, sanity_result=result,
+    )
+    await storage.save_run(record)
+    assert await storage.get_run("new") == record
+    async with aiosqlite.connect(path) as db:
+        assert await db.execute_fetchall("""
+            SELECT reasoning_effort, total_reasoning_tokens, median_reasoning_duration_ms, reasoning_bypass_count
+            FROM diagnostic_runs ORDER BY run_id
+        """) == [(None, 0, None, 0), ("xhigh", 3, 250, 1)]
+        assert await db.execute_fetchall("""
+            SELECT id, reasoning_tokens, reasoning_duration_ms, reasoning_chars, reasoning_bypass_warning
+            FROM case_results ORDER BY id
+        """) == [(11, 0, 0, 0, 0), (12, 3, 250, 4, 1)]
+        assert await db.execute_fetchall(
+            "SELECT payload_json FROM diagnostic_runs WHERE run_id = 'legacy'",
+        ) == [(legacy_payload,)]
+    samples = await storage.get_baseline_samples("standard")
+    assert samples == [
+        {"bench_score": 100, "median_case_duration_ms": 1000, "median_reasoning_duration_ms": 250},
+        {"bench_score": 95, "median_case_duration_ms": 1000},
+    ]

@@ -15,13 +15,13 @@ from core.events import EventBus
 from core.models import (
     AttributionCode, BaselineComparison, BenchmarkReport, BenchmarkSuite, CaseResult, DataSourceType,
     DiagnosticRunRecord, DualChannelComparison, GatewayProbeResult, GatewayStatus, IPPureInfo, IPType,
-    NetworkProbeReport, ProxyDetectResult, RoutingMode, SanityScoreResult, SnifferMetricEvent,
+    NetworkProbeReport, ProxyDetectResult, RoutingConsistencyStatus, RoutingMode, SanityScoreResult, SnifferMetricEvent,
     ValidatorResult,
 )
 from core.storage import StorageManager
 from probe import compute_ip_composite_score, network
 from probe.network import (
-    CHATGPT_URL, IP_API_URL, IPAPI_IS_URL, IPINFO_URL, IPIFY_URL, IPPURE_URL, OPENAI_MODELS_URL,
+    AUTH_OPENAI_URL, CHATGPT_URL, IP_API_URL, IPAPI_IS_URL, IPINFO_URL, IPIFY_URL, IPPURE_URL, OPENAI_MODELS_URL,
     TRACE_URL, NetworkProbe,
 )
 
@@ -300,8 +300,92 @@ async def test_gateway_status(
         assert 0 <= api.ttfb_ms <= api.total_ms
     if expected is GatewayStatus.UNREACHABLE:
         assert api.http_status is None and api.error == "ConnectTimeout"
+    if expected is GatewayStatus.CF_CHALLENGED:
+        assert api.cf_mitigated == "challenge"
     assert chatgpt.method == "HEAD" and chatgpt.status is GatewayStatus.CLEAN
     assert chatgpt.edge_pop == "SJC"
+
+
+@pytest.mark.parametrize(("case", "expected", "countries", "asns"), [
+    ("same", RoutingConsistencyStatus.CONSISTENT, ["US"], [64500]),
+    ("same_network", RoutingConsistencyStatus.CONSISTENT, ["US"], [64500]),
+    ("country", RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK, ["JP", "US"], [64500]),
+    ("asn", RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK, ["US"], [64500, 64501]),
+    ("ips_without_asn", RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK, ["US"], []),
+    ("partial", RoutingConsistencyStatus.PARTIAL_UNKNOWN, ["US"], [64500]),
+])
+@respx.mock
+async def test_domain_routing_consistency(
+    case: str, expected: RoutingConsistencyStatus, countries: list[str], asns: list[int],
+) -> None:
+    primary_ip, other_ip = "203.0.113.5", "198.51.100.6"
+    ippure = IPPureInfo(
+        ip=primary_ip, fraud_score=10, purity_score=90, risk_level="safe",
+        data_source=DataSourceType.IPPURE_API, country_code="US",
+        asn=None if case == "ips_without_asn" else 64500, as_org="Primary Network",
+    )
+    auth = GatewayProbeResult(
+        url=AUTH_OPENAI_URL, status=GatewayStatus.CF_CHALLENGED, method="HEAD",
+        cf_mitigated="challenge", cf_ray="123-SJC", edge_pop="SJC",
+    )
+    api = GatewayProbeResult(url=OPENAI_MODELS_URL, status=GatewayStatus.CLEAN)
+    chatgpt = GatewayProbeResult(url=CHATGPT_URL, status=GatewayStatus.CLEAN, method="HEAD")
+    respx.get(f"{AUTH_OPENAI_URL}cdn-cgi/trace").respond(text=f"ip={primary_ip}\nloc=US\ncolo=IAD\n")
+    api_trace = respx.get("https://api.openai.com/cdn-cgi/trace")
+    chat_trace = respx.get(f"{CHATGPT_URL}cdn-cgi/trace")
+    if case in {"same", "partial"}:
+        api_trace.respond(text=f"ip={primary_ip}\nloc=US\n")
+        if case == "partial":
+            chat_trace.mock(side_effect=httpx.ConnectTimeout)
+        else:
+            chat_trace.respond(text=f"ip={primary_ip}\nloc=US\n")
+    else:
+        cc = "JP" if case == "country" else "US"
+        api_trace.respond(text=f"ip={other_ip}\nloc={cc}\ncolo=NRT\n")
+        chat_trace.respond(text=f"ip={other_ip}\nloc={cc}\n")
+        lookup = respx.get(f"{IPAPI_IS_URL}?q={other_ip}")
+        if case in {"asn", "ips_without_asn"}:
+            lookup.respond(503)
+            fallback = respx.get(f"http://ip-api.com/json/{other_ip}")
+            if case == "asn":
+                fallback.respond(json={
+                    "status": "success", "query": other_ip, "countryCode": cc,
+                    "as": "AS64501 Secondary Network", "org": "Secondary Network",
+                })
+            else:
+                fallback.respond(503)
+        else:
+            lookup.respond(json={
+                "ip": other_ip, "location": {"country_code": cc},
+                "asn": {"asn": 64500, "org": "Secondary Network"},
+            })
+
+    report = await NetworkProbe().probe_domain_routing_consistency(None, ippure, auth, api, chatgpt)
+    assert report.status is expected
+    assert report.distinct_countries == countries
+    assert report.distinct_asns == asns
+    first, second, third = report.observations
+    assert [first.domain, second.domain, third.domain] == ["auth.openai.com", "api.openai.com", "chatgpt.com"]
+    assert (first.asn, first.as_org, first.country_code) == (ippure.asn, ippure.as_org, ippure.country_code)
+    assert (first.cf_ray, first.cf_mitigated, first.edge_pop) == ("123-SJC", "challenge", "IAD")
+    assert first.gateway_status is GatewayStatus.CF_CHALLENGED
+    if case in {"same", "partial"}:
+        assert report.distinct_ips == [primary_ip]
+        assert len(respx.calls) == 3
+    else:
+        assert report.distinct_ips == [other_ip, primary_ip]
+        assert lookup.call_count == 1
+        if case in {"asn", "ips_without_asn"}:
+            assert fallback.call_count == 1
+        if case != "ips_without_asn":
+            assert second.as_org == third.as_org == "Secondary Network"
+    if case == "partial":
+        assert third.egress_ip is None and "ConnectTimeout" in third.error
+    if expected is RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK:
+        assert report.warning_code == "SPLIT_ROUTING_HIGH_RISK"
+        assert len(report.mismatch_reasons) == 1
+    else:
+        assert report.warning_code is None and report.mismatch_reasons == []
 
 
 @respx.mock
@@ -317,9 +401,16 @@ async def test_full_probe_events_and_save_ip_probe(
     })
     respx.get(OPENAI_MODELS_URL).respond(401)
     respx.head(CHATGPT_URL).respond(200)
+    auth = respx.head(AUTH_OPENAI_URL).respond(403, headers={"cf-mitigated": "challenge"})
     respx.get(IPIFY_URL).respond(json={"ip": "198.51.100.4"})
+    for domain in ("auth.openai.com", "api.openai.com", "chatgpt.com"):
+        respx.get(f"https://{domain}/cdn-cgi/trace").respond(text="ip=203.0.113.5\nloc=US\n")
 
     report = await probe.run_full_probe(run_id="test-run")
+    assert auth.called and "authorization" not in auth.calls.last.request.headers
+    assert report.auth_gateway.status is GatewayStatus.CF_CHALLENGED
+    assert report.auth_gateway.cf_mitigated == "challenge"
+    assert report.domain_routing.status is RoutingConsistencyStatus.CONSISTENT
     assert report.ip_composite_score == 87
     assert report.proxy_info.proxy_url == "http://localhost:7890"
     assert report.dual_channel.proxy_effective is True
@@ -459,6 +550,9 @@ async def test_load_legacy_network_report(tmp_storage: StorageManager) -> None:
     assert record.network_report.ippure.ip_type is IPType.RESIDENTIAL_ISP
     assert record.network_report.ippure.data_source is DataSourceType.IPPURE_API
     assert record.network_report.ip_composite_score == 95
+    assert record.network_report.auth_gateway is None
+    assert record.network_report.domain_routing is None
+    assert record.network_report.api_gateway.cf_mitigated is None
 
 
 async def test_event_bus_replays_latest_and_drops_oldest_live(event_bus: EventBus) -> None:

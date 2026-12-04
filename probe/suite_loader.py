@@ -12,7 +12,8 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from core.models import (
-    AstValidatorSpec, BenchmarkSuite, FormatValidatorSpec, SandboxStateValidatorSpec, UnitTestValidatorSpec,
+    AstValidatorSpec, BenchmarkSuite, FormatValidatorSpec, SandboxStateValidatorSpec,
+    UnitTestValidatorSpec, VisionCaptchaValidatorSpec,
 )
 from core.paths import get_builtin_suites_dir, get_custom_suites_dir, get_suites_dir
 from probe.codex_runner import case_path_parts, safe_resolve_under_sandbox, sandbox_path_parts
@@ -106,6 +107,14 @@ def _check_cases(suite: BenchmarkSuite) -> None:
                             _safe_case_path(target, [*config_loc, key, pos], errors)
                     for pos, assertion in enumerate(spec.config.file_content_assertions):
                         _safe_case_path(assertion.path, [*config_loc, "file_content_assertions", pos, "path"], errors)
+                case VisionCaptchaValidatorSpec():
+                    image_loc = [*config_loc, "image_path"]
+                    if parts := _safe_case_path(spec.config.image_path, image_loc, errors):
+                        parents = {parts[:size] for size in range(1, len(parts))}
+                        if parts in fixture_files or parts in fixture_parents or fixture_files & parents:
+                            errors.append({"path": image_loc, "message": "Captcha image path overlaps a case file"})
+                        fixture_files.add(parts)
+                        fixture_parents.update(parents)
     if errors:
         raise SuiteValidationError(errors)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from itertools import cycle
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -12,16 +13,34 @@ import pytest
 import yaml
 
 from core.events import EventBus
+from core.models import SandboxStateConfig, SandboxStateValidatorSpec, VisionCaptchaValidatorSpec
+from probe import captcha_gen
 from probe.benchmark import BenchmarkEngine, _codex_event_preview
-from probe.codex_runner import CodexCLIInfo, CodexRunner, SandboxContext, snapshot_hashes
+from probe.codex_runner import (
+    CodexCLIInfo, CodexRunner, CodexTurnOutput, SandboxContext, _consume_event, snapshot_hashes,
+)
 from probe.suite_loader import SuiteLoader, SuiteValidationError
 
 
 def test_builtin_suites_and_template(tmp_data_dir: Path) -> None:
     loader = SuiteLoader()
-    assert [(suite.id, len(suite.cases), suite.metadata.detection_confidence) for suite in loader.list_all_suites()] == [
-        ("lite", 2, 0.78), ("standard", 4, 0.91), ("deep", 7, 0.97),
+    suites = loader.list_all_suites()
+    assert [(suite.id, len(suite.cases), suite.metadata.detection_confidence) for suite in suites] == [
+        ("lite", 3, 0.78), ("standard", 5, 0.91), ("deep", 9, 0.97),
     ]
+    for suite in suites:
+        case, = (case for case in suite.cases if case.id == "state-aliasing-micro")
+        assert (case.category, case.sandbox_mode, case.weight) == ("reasoning", "read-only", 0.8)
+        validator, = case.validators
+        assert validator.type == "format_check" and validator.required
+        assert validator.config.forbid_markdown_fences
+        assert validator.config.must_match_regex == [r"^\s*406\s*$"]
+        assert (validator.config.max_lines, validator.config.max_chars) == (1, 10)
+    vision = suites[-1].cases[-1]
+    assert (vision.id, vision.category, vision.sandbox_mode) == ("vision-captcha-probe", "multimodal", "read-only")
+    captcha, = vision.validators
+    assert isinstance(captcha, VisionCaptchaValidatorSpec)
+    assert captcha.required and captcha.id == "captcha-match" and captcha.config.image_path == "captcha.png"
     for fmt in ("yaml", "json"):
         filename, media, content = loader.export_template(fmt)
         assert filename == f"template.{fmt}"
@@ -96,6 +115,22 @@ def test_custom_suite_case_limit(tmp_data_dir: Path) -> None:
     assert any(issue["path"] == ["cases"] for issue in error.value.field_errors)
 
 
+@pytest.mark.parametrize("image_path", ["../escape.png", r"C:\escape.png", "_sanitycheck_secret.png", "solution.py"])
+def test_vision_captcha_config_rejects_unsafe_or_overlapping_paths(tmp_data_dir: Path, image_path: str) -> None:
+    loader = SuiteLoader()
+    data = custom_data(loader, "vision")
+    case = data["cases"][0]
+    case["fixtures"] = [{"path": "solution.py", "content": ""}]
+    case["validators"] = [{"type": "vision_captcha", "id": "captcha", "required": True,
+                           "config": {"image_path": image_path}}]
+    with pytest.raises(SuiteValidationError) as error:
+        loader.import_suite_bytes("vision.json", json.dumps(data).encode("utf-8"))
+    assert error.value.field_errors[0]["path"] == ["cases", 0, "validators", 0, "config", "image_path"]
+    del case["validators"][0]["config"]
+    suite = loader.import_suite_bytes("vision.json", json.dumps(data).encode("utf-8"))
+    assert suite.cases[0].validators[0].config.image_path == "captcha.png"
+
+
 @pytest.mark.asyncio
 async def test_missing_cli_stops_before_starting_cases(
     tmp_data_dir: Path, monkeypatch: pytest.MonkeyPatch, event_bus: EventBus,
@@ -133,9 +168,64 @@ def audit_calls(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+@pytest.fixture
+def micro_probe_cli(mock_codex_cli: Path) -> Path:
+    script = mock_codex_cli.with_name("codex.py")
+    source = script.read_text(encoding="utf-8")
+    source = source.replace(
+        'if "subtotal_cents" in prompt:',
+        'if "c.append(a.pop())" in prompt:\n    message = "406"\nelif "subtotal_cents" in prompt:',
+        1,
+    )
+    script.write_text(source, encoding="utf-8")
+    return mock_codex_cli
+
+
+@pytest.fixture
+def vision_probe_cli(micro_probe_cli: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    chars = cycle("AB27")
+    monkeypatch.setattr(captcha_gen.secrets, "choice", lambda _: next(chars))
+    script = micro_probe_cli.with_name("codex.py")
+    source = script.read_text(encoding="utf-8").replace("--ignore-rules", "--ignore-rules --image", 1)
+    vision_branch = '''if "captcha.png" in prompt:
+    import struct
+    import zlib
+
+    image = Path(args[args.index("--image") + 1])
+    assert image.is_absolute() and image == root / "captcha.png"
+    assert args[args.index("--sandbox") + 1] == "read-only"
+    png = image.read_bytes()
+    assert png[:8] == bytes.fromhex("89504e470d0a1a0a") and len(png) < 3000
+    length, kind = struct.unpack_from(">I4s", png, 33)
+    assert kind == b"IDAT"
+    rows = zlib.decompress(png[41:41 + length])
+    glyphs = {
+        (14, 17, 17, 31, 17, 17, 17): "A",
+        (30, 17, 17, 30, 17, 17, 30): "B",
+        (14, 17, 1, 2, 4, 8, 31): "2",
+        (31, 1, 2, 4, 8, 8, 8): "7",
+    }
+    def dark(x, y):
+        offset = y * 481
+        assert rows[offset] == 1
+        return sum(rows[offset + 1:offset + 2 + 3 * x:3]) % 256 < 100
+
+    message = "".join(glyphs[tuple(
+        sum(int(dark(22 + 30 * index + 5 * column, 14 + 5 * row)) << (4 - column)
+            for column in range(5))
+        for row in range(7)
+    )] for index in range(4))
+    assert list(root.iterdir()) == [image]
+    assert message.encode() not in png
+elif "c.append(a.pop())" in prompt:'''
+    source = source.replace('if "c.append(a.pop())" in prompt:', vision_branch, 1)
+    script.write_text(source, encoding="utf-8")
+    return micro_probe_cli
+
+
 @pytest.mark.asyncio
 async def test_deep_mock_run_aggregates_events_resume_and_preserves_cwd(
-    mock_codex_cli: Path, tmp_path: Path, tmp_data_dir: Path, monkeypatch: pytest.MonkeyPatch, event_bus: EventBus,
+    vision_probe_cli: Path, tmp_path: Path, tmp_data_dir: Path, monkeypatch: pytest.MonkeyPatch, event_bus: EventBus,
 ) -> None:
     audit = tmp_path / "audit.jsonl"
     monkeypatch.setenv("SANITYCHECK_MOCK_CODEX_AUDIT", str(audit))
@@ -146,30 +236,32 @@ async def test_deep_mock_run_aggregates_events_resume_and_preserves_cwd(
     before = snapshot_hashes(project)
     monkeypatch.chdir(project)
     loader = SuiteLoader()
-    runner = CodexRunner(str(mock_codex_cli))
+    runner = CodexRunner(str(vision_probe_cli))
     suite = loader.get_suite("deep")
     report = await BenchmarkEngine(runner, loader, event_bus).run_suite(
         suite, "deep-run", codex_model="mock-model",
     )
-    assert (report.total_cases, report.passed_cases, report.pass_rate, report.weighted_score) == (7, 7, 1, 100), (
+    assert (report.total_cases, report.passed_cases, report.pass_rate, report.weighted_score) == (9, 9, 1, 100), (
         [(result.case_id, result.error_message, result.validator_results) for result in report.case_results]
     )
-    assert report.total_tokens == 8 * (12 + 6)
+    assert report.total_tokens == 10 * (12 + 6)
     assert report.codex_version == "codex-cli mock-1.0"
     assert report.codex_model == "mock-model"
     assert 0 < report.median_case_duration_ms <= report.total_duration_ms
-    assert (report.case_results[-1].input_tokens, report.case_results[-1].cached_input_tokens,
-            report.case_results[-1].output_tokens, report.case_results[-1].reasoning_events_count) == (24, 8, 12, 2)
+    multi_turn = report.case_results[-3]
+    assert (multi_turn.input_tokens, multi_turn.cached_input_tokens,
+            multi_turn.output_tokens, multi_turn.reasoning_events_count, multi_turn.reasoning_chars) == (24, 8, 12, 2, 8)
     calls = audit_calls(audit)
-    assert len(calls) == 8 and sum(call["resume"] for call in calls) == 1
-    assert calls[-1]["cwd"] == calls[-2]["cwd"] and "第 2 轮" in calls[-1]["prompt"]
-    assert len({call["cwd"] for call in calls}) == 7
+    assert len(calls) == 10 and sum(call["resume"] for call in calls) == 1
+    assert calls[-3]["cwd"] == calls[-4]["cwd"] and "第 2 轮" in calls[-3]["prompt"]
+    assert "--image" in calls[-1]["args"] and all("--image" not in call["args"] for call in calls[:-1])
+    assert len({call["cwd"] for call in calls}) == 9
     assert all(not Path(call["cwd"]).exists() for call in calls)
     assert snapshot_hashes(project) == before
     async with asyncio.timeout(2):
         stream = event_bus.subscribe("deep-run")
         try:
-            events = [await anext(stream) for _ in range(2 * 7 + 4 * 8)]
+            events = [await anext(stream) for _ in range(2 * 9 + 4 * 10)]
         finally:
             await stream.aclose()
     assert [event.payload for event in events if event.event == "benchmark.case_started"] == [
@@ -184,22 +276,109 @@ async def test_deep_mock_run_aggregates_events_resume_and_preserves_cwd(
     assert any(event.event == "benchmark.codex_event" and event.payload["item_type"] == "reasoning"
                and event.payload["preview"] == "mock"
                and event.payload["event"]["item"]["type"] == "reasoning" for event in events)
+    assert "AB27" not in report.model_dump_json()
+    assert all("AB27" not in event.model_dump_json() for event in events)
+    assert report.case_results[-1].validator_results[0].details == {
+        "expected": "[redacted]", "actual": "[redacted]", "matched": True,
+    }
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "failed_case"), [("ast_violation", 1), ("bad_format", 0)])
+async def test_vision_captcha_is_part_of_initial_sandbox_state(
+    vision_probe_cli: Path, tmp_data_dir: Path, event_bus: EventBus,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("deep")
+    suite.cases = [suite.cases[-1]]
+    case = suite.cases[0]
+    case.sandbox_mode = "workspace-write"
+    case.validators.append(SandboxStateValidatorSpec(
+        type="sandbox_state", id="untouched", required=True,
+        config=SandboxStateConfig(files_must_be_unchanged=["captcha.png"], max_modified_files=0),
+    ))
+    report = await BenchmarkEngine(CodexRunner(str(vision_probe_cli)), loader, event_bus).run_suite(suite, "vision")
+    result, = report.case_results
+    assert result.status == "passed"
+    assert all(validation.passed for validation in result.validator_results)
+
+
+@pytest.mark.parametrize("flag", ["--image", "-i", None])
+def test_captcha_cli_image_parameter_depends_on_supported_flags(tmp_path: Path, flag: str | None) -> None:
+    image = tmp_path / "captcha image.png"
+    flags = {"--json", "--cd", "--sandbox", "--skip-git-repo-check"}
+    if flag:
+        flags.add(flag)
+    cli = CodexCLIInfo(supported_flags=frozenset(flags))
+    args = CodexRunner()._arguments(cli, tmp_path, "read-only", None, None, image_paths=[image])
+    assert args[-1] == "-"
+    if flag:
+        assert args[-3:-1] == [flag, str(image)]
+    else:
+        assert str(image) not in args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "failed_case", "passed"), [("ast_violation", 1, 2), ("bad_format", 0, 1)])
 async def test_mock_required_failures(
-    mode: str, failed_case: int, mock_codex_cli: Path, tmp_data_dir: Path,
+    mode: str, failed_case: int, passed: int, micro_probe_cli: Path, tmp_data_dir: Path,
     monkeypatch: pytest.MonkeyPatch, event_bus: EventBus,
 ) -> None:
     monkeypatch.setenv("SANITYCHECK_MOCK_CODEX_MODE", mode)
     loader = SuiteLoader()
-    report = await BenchmarkEngine(CodexRunner(str(mock_codex_cli)), loader, event_bus).run_suite(
+    report = await BenchmarkEngine(CodexRunner(str(micro_probe_cli)), loader, event_bus).run_suite(
         loader.get_suite("lite"), mode,
     )
-    assert report.total_cases == 2 and report.passed_cases == 1
+    assert report.total_cases == 3 and report.passed_cases == passed
     assert report.case_results[failed_case].status == "failed"
     assert report.case_results[failed_case].score <= 40
+
+
+@pytest.mark.parametrize(("usage", "expected"), [
+    ({"reasoning_tokens": 0, "output_tokens_details": {"reasoning_tokens": 9}}, 0),
+    ({"reasoning_tokens": True, "output_tokens_details": {"reasoning_tokens": 9}}, 9),
+    ({"output_tokens_details": {"reasoning_tokens": -1},
+      "completion_tokens_details": {"reasoning_tokens": 7}}, 7),
+    ({"output_tokens_details": []}, 0),
+])
+def test_reasoning_usage_precedence(usage: dict[str, Any], expected: int) -> None:
+    output = CodexTurnOutput()
+    _consume_event({"type": "turn.completed", "usage": usage}, output)
+    assert output.reasoning_tokens == expected
+
+
+@pytest.mark.asyncio
+async def test_reasoning_telemetry_reaches_case_and_report(
+    micro_probe_cli: Path, tmp_data_dir: Path, event_bus: EventBus,
+) -> None:
+    script = micro_probe_cli.with_name("codex.py")
+    source = script.read_text(encoding="utf-8").replace(
+        '    event("item.completed", item={"type": "reasoning", "text": "mock"})',
+        '''    event("item.started", item={"type": "reasoning", "id": "a"})
+    time.sleep(0.03)
+    event("item.updated", item={"type": "reasoning", "id": "a"})
+    event("item.completed", item={"type": "reasoning", "id": "a",
+                                  "summary": [{"text": "推理"}, "more"]})
+    event("item.updated", item={"type": "reasoning", "id": "b"})
+    time.sleep(0.03)
+    event("item.completed", item={"type": "reasoning", "id": "b", "text": "second"})
+    time.sleep(0.03)
+    event("item.completed", item={"type": "reasoning", "id": "c", "summary": "fallback"})''',
+        1,
+    ).replace('"output_tokens": 6})', '"output_tokens": 6, "output_tokens_details": {"reasoning_tokens": 4}})')
+    script.write_text(source, encoding="utf-8")
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = [suite.cases[-1]]
+    report = await BenchmarkEngine(CodexRunner(str(micro_probe_cli)), loader, event_bus).run_suite(
+        suite, "reasoning", reasoning_effort="high",
+    )
+    result, = report.case_results
+    assert result.status == "passed"
+    assert (result.reasoning_tokens, result.reasoning_events_count, result.reasoning_chars) == (4, 3, 20)
+    assert result.reasoning_duration_ms >= 60
+    assert report.reasoning_effort == "high" and report.total_reasoning_tokens == 4
+    assert report.median_reasoning_duration_ms == result.reasoning_duration_ms
+    assert report.total_tokens == 18
 
 
 @pytest.mark.asyncio

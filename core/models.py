@@ -50,6 +50,12 @@ class GatewayStatus(StrEnum):
     HTTP_ERROR = "http_error"
 
 
+class RoutingConsistencyStatus(StrEnum):
+    CONSISTENT = "consistent"
+    SPLIT_ROUTING_HIGH_RISK = "split_routing_high_risk"
+    PARTIAL_UNKNOWN = "partial_unknown"
+
+
 class AttributionCode(StrEnum):
     HEALTHY_FULL_POWER = "HEALTHY_FULL_POWER"
     IP_RISK_SILENT_DEGRADATION = "IP_RISK_SILENT_DEGRADATION"
@@ -57,6 +63,8 @@ class AttributionCode(StrEnum):
     IP_RISK_LATENT_WARNING = "IP_RISK_LATENT_WARNING"
     PROXY_MISCONFIGURED = "PROXY_MISCONFIGURED"
     GATEWAY_THROTTLED_OR_BLOCKED = "GATEWAY_THROTTLED_OR_BLOCKED"
+    SPLIT_ROUTING_HIGH_RISK = "SPLIT_ROUTING_HIGH_RISK"
+    SESSION_POISONING_SUSPECTED = "SESSION_POISONING_SUSPECTED"
     CODEX_RUNTIME_ERROR = "CODEX_RUNTIME_ERROR"
 
 
@@ -106,8 +114,32 @@ class GatewayProbeResult(BaseModel):
     total_ms: Milliseconds | None = None
     ttfb_ms: Milliseconds | None = None
     cf_ray: str | None = None
+    cf_mitigated: str | None = None
     edge_pop: str | None = None
     error: str | None = None
+
+
+class DomainRouteObservation(BaseModel):
+    domain: str = ""
+    egress_ip: str | None = None
+    country_code: str | None = None
+    asn: int | None = Field(default=None, ge=0)
+    as_org: str | None = None
+    edge_pop: str | None = None
+    cf_ray: str | None = None
+    cf_mitigated: str | None = None
+    gateway_status: GatewayStatus = GatewayStatus.UNREACHABLE
+    error: str | None = None
+
+
+class DomainRoutingConsistency(BaseModel):
+    status: RoutingConsistencyStatus = RoutingConsistencyStatus.PARTIAL_UNKNOWN
+    observations: list[DomainRouteObservation] = Field(default_factory=list)
+    distinct_ips: list[str] = Field(default_factory=list)
+    distinct_countries: list[str] = Field(default_factory=list)
+    distinct_asns: list[int] = Field(default_factory=list)
+    mismatch_reasons: list[str] = Field(default_factory=list)
+    warning_code: str | None = None
 
 
 class NetworkProbeReport(BaseModel):
@@ -118,6 +150,8 @@ class NetworkProbeReport(BaseModel):
     api_gateway: GatewayProbeResult
     chatgpt_gateway: GatewayProbeResult
     ip_composite_score: Score = 0.0
+    auth_gateway: GatewayProbeResult | None = None
+    domain_routing: DomainRoutingConsistency | None = None
 
 
 class AstCheckConfig(BaseModel):
@@ -165,6 +199,13 @@ class SandboxStateConfig(BaseModel):
     file_content_assertions: list[FileContentAssertion] = Field(default_factory=list)
 
 
+class VisionCaptchaConfig(BaseModel):
+    image_path: str = "captcha.png"
+    length: Annotated[int, Field(ge=4, le=8)] = 4
+    case_sensitive: bool = False
+    noise_lines: Annotated[int, Field(ge=0, le=8)] = 3
+
+
 class AstValidatorSpec(BaseModel):
     type: Literal["ast_check"]
     id: str
@@ -197,8 +238,17 @@ class SandboxStateValidatorSpec(BaseModel):
     required: bool
 
 
+class VisionCaptchaValidatorSpec(BaseModel):
+    type: Literal["vision_captcha"]
+    id: str
+    config: VisionCaptchaConfig = Field(default_factory=VisionCaptchaConfig)
+    weight: float = 1.0
+    required: bool
+
+
 ValidatorSpec = Annotated[
-    Union[AstValidatorSpec, UnitTestValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec],
+    Union[AstValidatorSpec, UnitTestValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec,
+          VisionCaptchaValidatorSpec],
     Field(discriminator="type"),
 ]
 BenchmarkTier = Literal["lite", "standard", "deep", "custom"]
@@ -244,7 +294,7 @@ class BenchmarkSuite(BaseModel):
 
 class ValidatorResult(BaseModel):
     validator_id: str
-    validator_type: Literal["ast_check", "unit_test", "format_check", "sandbox_state"]
+    validator_type: Literal["ast_check", "unit_test", "format_check", "sandbox_state", "vision_captcha"]
     passed: bool
     score: Score
     weight: float = 1.0
@@ -264,6 +314,10 @@ class CaseResult(BaseModel):
     cached_input_tokens: Count = 0
     output_tokens: Count = 0
     reasoning_events_count: Count = 0
+    reasoning_tokens: Count = 0
+    reasoning_duration_ms: Milliseconds = 0.0
+    reasoning_chars: Count = 0
+    reasoning_bypass_warning: bool = False
     codex_thread_id: str | None = None
     agent_message_preview: str = ""
     validator_results: list[ValidatorResult] = Field(default_factory=list)
@@ -284,6 +338,10 @@ class BenchmarkReport(BaseModel):
     median_case_duration_ms: Milliseconds = 0.0
     total_tokens: Count = 0
     case_results: list[CaseResult] = Field(default_factory=list)
+    reasoning_effort: str | None = None
+    total_reasoning_tokens: Count = 0
+    median_reasoning_duration_ms: Milliseconds = 0.0
+    reasoning_bypass_cases: list[str] = Field(default_factory=list)
 
 
 class SnifferMetricEvent(BaseModel):
@@ -320,6 +378,8 @@ class BaselineComparison(BaseModel):
     duration_ratio: float | None = None
     score_delta: float | None = None
     suspicious_fast_downgrade: bool = False
+    baseline_median_reasoning_ms: Milliseconds | None = None
+    reasoning_bypass_warning: bool = False
 
 
 class SanityScoreResult(BaseModel):
@@ -330,12 +390,14 @@ class SanityScoreResult(BaseModel):
     ip_component: Score
     latency_component: Score
     sniffer_penalty: float = 0.0
+    reasoning_penalty: float = 0.0
     cap_applied: str | None = None
     attribution_code: AttributionCode
     attribution_title: str
     attribution_detail: str
     recommendations: list[str] = Field(default_factory=list)
     baseline: BaselineComparison
+    session_poisoning_suspected: bool = False
 
 
 class DiagnosticRunRecord(BaseModel):
@@ -350,6 +412,29 @@ class DiagnosticRunRecord(BaseModel):
     benchmark_report: BenchmarkReport | None = None
     sanity_result: SanityScoreResult | None = None
     error_message: str | None = None
+
+
+class CodexAuthFileInfo(BaseModel):
+    name: str
+    size_bytes: Count
+    modified_at: datetime
+    age_hours: float = Field(ge=0)
+
+
+class CodexAuthCacheStatus(BaseModel):
+    codex_home: str
+    exists: bool = False
+    has_auth_cache: bool = False
+    auth_files: list[CodexAuthFileInfo] = Field(default_factory=list)
+    oldest_auth_at: datetime | None = None
+    newest_auth_at: datetime | None = None
+    max_age_hours: float | None = None
+
+
+class CodexAuthResetResult(BaseModel):
+    backed_up_files: list[str] = Field(default_factory=list)
+    backup_dir: str | None = None
+    relogin_command: str = "codex login"
 
 
 class CodexModelOption(BaseModel):

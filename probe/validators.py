@@ -7,9 +7,10 @@ import re
 import shutil
 import stat
 import sys
+import unicodedata
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -21,7 +22,7 @@ from referencing.exceptions import Unresolvable
 
 from core.models import (
     AstValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec,
-    UnitTestValidatorSpec, ValidatorResult, ValidatorSpec,
+    UnitTestValidatorSpec, ValidatorResult, ValidatorSpec, VisionCaptchaValidatorSpec,
 )
 from core.platform import build_augmented_env, get_subprocess_creation_kwargs, is_macos, is_windows
 from probe.codex_runner import (
@@ -38,6 +39,7 @@ class ValidationContext:
     initial_hashes: dict[str, str]
     agent_message: str
     raw_stdout: str
+    dynamic_secrets: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 def _regular_file(ctx: ValidationContext, target: str) -> Path:
@@ -420,6 +422,33 @@ class FormatCheckValidator(BaseValidator):
         return self.checks_result(violations, "Format checks passed")
 
 
+class VisionCaptchaValidator(BaseValidator):
+    spec: VisionCaptchaValidatorSpec
+
+    async def evaluate(self, ctx: ValidationContext) -> ValidatorResult:
+        expected = ctx.dynamic_secrets.get(self.spec.id)
+        actual = ctx.agent_message.strip()
+        if fence := re.fullmatch(r"(\x60{3,}|~{3,})[^\r\n]*\r?\n(.*?)\r?\n\1", actual, re.DOTALL):
+            actual = fence[2]
+        start, end = 0, len(actual)
+        while start < end and self._is_wrapper(actual[start]):
+            start += 1
+        while end > start and self._is_wrapper(actual[end - 1]):
+            end -= 1
+        actual = actual[start:end]
+        if not expected:
+            return self.result(False, "Captcha answer unavailable", expected=None, actual=actual, matched=False)
+        matched = actual == expected if self.spec.config.case_sensitive else actual.casefold() == expected.casefold()
+        return self.result(
+            matched, "Captcha matched" if matched else "Captcha did not match",
+            expected=expected, actual=actual, matched=matched,
+        )
+
+    @staticmethod
+    def _is_wrapper(char: str) -> bool:
+        return char.isspace() or char == "\x60" or unicodedata.category(char).startswith("P")
+
+
 def _regex_violations(text: str, required: list[str], forbidden: list[str]) -> list[dict[str, str]]:
     return [
         {"rule": "regex", "message": f"Regular expression must {action}: {pattern}"}
@@ -508,6 +537,7 @@ VALIDATOR_REGISTRY: dict[str, type[BaseValidator]] = {
     "unit_test": UnitTestValidator,
     "format_check": FormatCheckValidator,
     "sandbox_state": SandboxStateValidator,
+    "vision_captcha": VisionCaptchaValidator,
 }
 
 

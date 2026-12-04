@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from math import isfinite
 from statistics import median
-from typing import Literal
+from typing import Any, Literal
 
 from core.models import (
-    AttributionCode, BaselineComparison, BenchmarkReport, BenchmarkSuite,
-    GatewayStatus, NetworkProbeReport, SanityScoreResult, SnifferMetricEvent,
+    AttributionCode, BaselineComparison, BenchmarkReport, BenchmarkSuite, CodexAuthCacheStatus,
+    GatewayStatus, NetworkProbeReport, RoutingConsistencyStatus, SanityScoreResult, SnifferMetricEvent,
 )
 from probe.network import compute_ip_composite_score
 
@@ -18,6 +18,7 @@ _WEIGHTS = {
 }
 _GATEWAY_CAP = {GatewayStatus.GEO_RESTRICTED, GatewayStatus.UNREACHABLE}
 _GATEWAY_BLOCKED = _GATEWAY_CAP | {GatewayStatus.CF_CHALLENGED}
+_REASONING_CATEGORIES = {"reasoning", "algorithm", "debugging", "multi_turn"}
 _GRADE_THRESHOLDS: tuple[tuple[float, Literal["S", "A", "B", "C", "D"]], ...] = (
     (90, "S"), (80, "A"), (65, "B"), (50, "C"), (0, "D"),
 )
@@ -32,12 +33,12 @@ class SanityScorer:
             if (duration is not None and isfinite(duration) and duration > 0
                     and score is not None and isfinite(score) and 0 <= score <= 100):
                 valid.append((duration, score))
-        if not valid:
-            return BaselineComparison()
+        reasoning = _reasoning_samples(samples)
         return BaselineComparison(
             sample_count=len(valid),
-            baseline_median_duration_ms=median(duration for duration, _ in valid),
-            baseline_median_score=median(score for _, score in valid),
+            baseline_median_duration_ms=median(duration for duration, _ in valid) if valid else None,
+            baseline_median_score=median(score for _, score in valid) if valid else None,
+            baseline_median_reasoning_ms=median(reasoning) if reasoning else None,
         )
 
     @staticmethod
@@ -47,6 +48,8 @@ class SanityScorer:
         benchmark_report: BenchmarkReport | None = None,
         baseline_samples: list[dict[str, float]] | None = None,
         sniffer_events: list[SnifferMetricEvent] | None = None,
+        recent_runs: list[dict[str, Any]] | None = None,
+        auth_cache: CodexAuthCacheStatus | None = None,
     ) -> SanityScoreResult:
         tier = suite.tier if suite is not None else (
             benchmark_report.tier if benchmark_report is not None else "standard"
@@ -60,23 +63,39 @@ class SanityScorer:
         else:
             ippure = network_report.ippure
             gateway = network_report.api_gateway.status
-            ip = compute_ip_composite_score(ippure, network_report.dual_channel, network_report.api_gateway)
+            ip = compute_ip_composite_score(
+                ippure, network_report.dual_channel, network_report.api_gateway, network_report.domain_routing,
+            )
             source_confidence = ippure.source_confidence
 
         flags = {flag for event in sniffer_events or () for flag in event.anomaly_flags}
         penalty = min(20, 15 * ("MODEL_MISMATCH" in flags) + 10 * ("ZERO_REASONING_ANOMALY" in flags))
+        reasoning_penalty = 0.0
         if benchmark_report is None:
             bench, latency, baseline = 0.0, 0.0, BaselineComparison()
             raw, cap = ip - penalty, None
             messages.append("本次只评估网络。运行一套题库即可测量 Codex 算力。")
         else:
             bench = benchmark_report.weighted_score
-            latency, baseline = _benchmark_latency(benchmark_report, baseline_samples or [])
+            samples = baseline_samples or []
+            latency, baseline = _benchmark_latency(benchmark_report, samples)
             wb, wi, wl = _WEIGHTS[tier]
             raw = wb * bench + wi * ip + wl * latency - penalty
             cap = (55.0, "BENCHMARK_BELOW_40") if bench < 40 else (
                 (72.0, "BENCHMARK_BELOW_60") if bench < 60 else None
             )
+            reasoning_median = baseline.baseline_median_reasoning_ms
+            threshold = 0.35 * reasoning_median if reasoning_median is not None and (
+                len(_reasoning_samples(samples)) >= 3
+            ) else 800.0
+            baseline.reasoning_bypass_warning = _check_reasoning_bypass(benchmark_report, threshold)
+            if baseline.reasoning_bypass_warning:
+                reasoning_penalty = 12.0
+                raw -= reasoning_penalty
+                if cap is None or cap[0] > 78.0:
+                    cap = (78.0, "REASONING_BYPASS_WARNING")
+                messages.append("高推理强度下部分题目的思考 Token、内容或耗时偏低。"
+                                "请核对所选强度和 Codex CLI 遥测支持，再用同一模型复测。")
         if gateway in _GATEWAY_CAP:
             cap = (45.0, "API_GATEWAY_BLOCKED")
         if cap is not None:
@@ -84,7 +103,14 @@ class SanityScorer:
         score = round(max(0.0, min(raw, 100.0)), 1)
         grade = next(label for minimum, label in _GRADE_THRESHOLDS if score >= minimum)
 
-        code, title, detail, action = _attribute(network_report, benchmark_report, ip, baseline)
+        last_bench = recent_runs[0].get("bench_score") if recent_runs else None
+        session_risk = (
+            auth_cache is not None and auth_cache.has_auth_cache
+            and network_report is not None and network_report.ippure.fraud_score <= 25 and ip >= 75
+            and benchmark_report is not None and bench < 75
+            and type(last_bench) in {int, float} and 0 <= last_bench < 75
+        )
+        code, title, detail, action = _attribute(network_report, benchmark_report, ip, baseline, session_risk)
         messages.insert(0, action)
         if tier == "lite" and benchmark_report is not None and 55 <= score <= 82:
             messages.append("建议切换 standard (~91%) 或 deep (~97%) 档位进行高置信度复测")
@@ -92,9 +118,38 @@ class SanityScorer:
         return SanityScoreResult(
             sanity_score=score, grade=grade, confidence=round(suite_confidence * source_confidence, 2),
             benchmark_component=bench, ip_component=ip, latency_component=latency, sniffer_penalty=penalty,
+            reasoning_penalty=reasoning_penalty,
             cap_applied=cap[1] if cap is not None else None, attribution_code=code, attribution_title=title,
             attribution_detail=detail, recommendations=messages, baseline=baseline,
+            session_poisoning_suspected=code is AttributionCode.SESSION_POISONING_SUSPECTED,
         )
+
+
+def _reasoning_samples(samples: list[dict[str, float]]) -> list[float]:
+    return [duration for sample in samples
+            if (duration := sample.get("median_reasoning_duration_ms")) is not None
+            and isfinite(duration) and duration > 0]
+
+
+def _check_reasoning_bypass(report: BenchmarkReport, threshold_ms: float) -> bool:
+    effort = (report.reasoning_effort or "").lower()
+    enabled = effort in {"high", "xhigh"} or (report.tier == "deep" and effort not in {"low", "minimal"})
+    warnings = []
+    for case in report.case_results:
+        # Older reports omit the measurement fields. Their default zeros are not observations.
+        measured = "reasoning_effort" in report.model_fields_set or bool(
+            {"reasoning_tokens", "reasoning_duration_ms", "reasoning_chars"} & case.model_fields_set
+        )
+        case.reasoning_bypass_warning = (
+            enabled and measured and case.category in _REASONING_CATEGORIES
+            and case.status not in {"error", "cancelled"}
+            and case.reasoning_tokens <= 5 and (case.reasoning_chars == 0 or case.reasoning_events_count == 0)
+            and case.reasoning_duration_ms < threshold_ms
+        )
+        if case.reasoning_bypass_warning:
+            warnings.append(case.case_id)
+    report.reasoning_bypass_cases = warnings
+    return bool(warnings)
 
 
 def _benchmark_latency(
@@ -123,7 +178,7 @@ def _benchmark_latency(
 
 def _attribute(
     network: NetworkProbeReport | None, benchmark: BenchmarkReport | None,
-    ip: float, baseline: BaselineComparison,
+    ip: float, baseline: BaselineComparison, session_risk: bool,
 ) -> tuple[AttributionCode, str, str, str]:
     if network is not None and network.dual_channel.proxy_effective is False:
         return (AttributionCode.PROXY_MISCONFIGURED, "代理出口配置异常",
@@ -133,6 +188,19 @@ def _attribute(
         return (AttributionCode.GATEWAY_THROTTLED_OR_BLOCKED, "OpenAI 网关受限或不可达",
                 f"API 网关探针状态为 {network.api_gateway.status.value}。",
                 "核对出口所在地区和代理连通性，恢复网关访问后重跑诊断。")
+    routing = network.domain_routing if network is not None else None
+    if routing is not None and routing.status is RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK:
+        return (AttributionCode.SPLIT_ROUTING_HIGH_RISK, "OpenAI 域名分流存在高风险",
+                "OpenAI 域名的出口国家、ASN 或 IP 存在差异，IP 子分扣减 20 分（最低 0 分）。",
+                "检查 Clash / 小火箭的代理分流规则组，确保 auth.openai.com、api.openai.com、"
+                "chatgpt.com 走同一节点后复测。")
+
+    if session_risk:
+        return (AttributionCode.SESSION_POISONING_SUSPECTED,
+                "疑似旧 Session Token 风控标签残留（Session Poisoning）",
+                "当前 IP 纯净度较高，最近两次评测均低于 75 分，且本机存在 Codex 认证缓存。",
+                "若怀疑旧 Session Token 风控标签残留，请先备份并清理认证缓存，"
+                "再执行 codex login 重新登录，用同一模型复测。")
 
     if benchmark is None:
         if ip < 55:

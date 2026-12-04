@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import struct
 import sys
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,6 +14,7 @@ from pydantic import TypeAdapter
 
 from core.models import FixtureFile, ValidatorSpec
 from probe import validators
+from probe.captcha_gen import ALPHABET, generate_captcha_png, write_captcha_png
 from probe.codex_runner import SandboxContext, safe_resolve_under_sandbox
 from probe.validators import ValidationContext, evaluate_case_validators
 
@@ -27,6 +30,50 @@ def spec(kind: str, *, required: bool = True, weight: float = 1, **config: Any) 
 
 def context(sandbox: SandboxContext, message: str = "") -> ValidationContext:
     return ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, message, "")
+
+
+@pytest.mark.parametrize(("length", "noise"), [(4, 3), (5, 0), (8, 8)])
+async def test_captcha_png_format_and_size(tmp_path: Path, length: int, noise: int) -> None:
+    answer, png = generate_captcha_png(length, noise)
+    assert len(answer) == length and set(answer) <= set(ALPHABET)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) < 3000
+    assert struct.unpack_from(">IIBBBBB", png, 16) == (160, 64, 8, 2, 0, 0, 0)
+    offset = 8
+    chunks = {}
+    while offset < len(png):
+        size, name = struct.unpack_from(">I4s", png, offset)
+        contents = png[offset + 8:offset + 8 + size]
+        checksum, = struct.unpack_from(">I", png, offset + 8 + size)
+        assert checksum == zlib.crc32(name + contents)
+        chunks[name] = contents
+        offset += 12 + size
+    assert list(chunks) == [b"IHDR", b"IDAT", b"IEND"]
+    assert len(zlib.decompress(chunks[b"IDAT"])) == 64 * (1 + 3 * 160)
+    path = tmp_path / "captcha.png"
+    assert len(write_captcha_png(path, length, noise)) == length
+    assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.parametrize(("message", "expected", "sensitive", "actual", "matched"), [
+    ("AB27", "AB27", True, "AB27", True),
+    ("\n\x60\x60\x60text\n「ab27。」\n\x60\x60\x60\n", "AB27", False, "ab27", True),
+    ("ab27", "AB27", True, "ab27", False),
+    ("AB-27", "AB27", False, "AB-27", False),
+    ("Code: AB27", "AB27", False, "Code: AB27", False),
+    ("AB27", None, False, "AB27", False),
+])
+async def test_vision_captcha_local_comparison(
+    message: str, expected: str | None, sensitive: bool, actual: str, matched: bool,
+) -> None:
+    async with SandboxContext() as sandbox:
+        ctx = context(sandbox, message)
+        if expected is not None:
+            ctx.dynamic_secrets["vision_captcha"] = expected
+        score, passed, (validation,) = await evaluate_case_validators(
+            [spec("vision_captcha", case_sensitive=sensitive)], ctx,
+        )
+    assert passed is matched and score == (100.0 if matched else 0.0)
+    assert validation.details == {"expected": expected, "actual": actual, "matched": matched}
 
 
 async def test_frozen_unit_python_uses_augmented_path(

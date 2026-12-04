@@ -10,6 +10,7 @@ import warnings
 from pathlib import Path
 from threading import Event
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -67,6 +68,7 @@ class FakeCodexRunner(CodexRunner):
         self.cli_info = CodexCLIInfo(binary=Path(sys.executable), version="codex-test")
         self.turns = 0
         self.model_calls: list[tuple[str | None, str | None]] = []
+        self.weak_output = False
 
     async def execute_turn(
         self, prompt: str, sandbox_dir: Path, sandbox_mode: SandboxMode = "workspace-write", *,
@@ -89,8 +91,12 @@ class FakeCodexRunner(CodexRunner):
                 encoding="utf-8",
             )
             message = "{}"
+        elif "a = [1, 2]" in prompt:
+            message = "406"
         else:
             message = '{"subtotal_cents":795,"discount_cents":60,"shipping_cents":0,"total_cents":735}'
+        if self.weak_output:
+            message = "incomplete answer"
         if on_event is not None:
             await on_event({"type": "item.completed", "item": {"type": "agent_message", "text": message}})
         return CodexTurnOutput(
@@ -152,10 +158,92 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
 
 def test_dashboard_static_files(api_client) -> None:
     client, _, _ = api_client
-    for url, marker in (("/", "SanityCheck"), ("/static/app.js", "/ws/events"), ("/static/styles.css", ".dashboard")):
+    for url, markers in (
+        ("/", ("SanityCheck", "多域名分流一致性", "认证缓存体检", "疑似跳过思考")),
+        ("/static/app.js", ("/ws/events", "/api/codex/auth/status", "/api/codex/auth/reset", 'vision_captcha: "VIS"')),
+        ("/static/styles.css", (".app-shell", ".domain-routing", ".auth-cache-card")),
+    ):
         response = client.get(url)
         assert response.status_code == 200
-        assert marker in response.text
+        assert all(marker in response.text for marker in markers)
+
+
+def test_local_auth_cache_status_and_reset(api_client, codex_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _, _ = api_client
+    services = client.app.state.services
+    invalidation = AsyncMock(wraps=services.invalidate_health_cache)
+    monkeypatch.setattr(services, "invalidate_health_cache", invalidation)
+    secret = "fake-private-auth-token"
+    (codex_home / "auth.json").write_text(secret, encoding="utf-8")
+    config = codex_home / "config.toml"
+    config.write_text('model = "untouched"\n', encoding="utf-8")
+    models = codex_home / "models_cache.json"
+    models.write_text('{"models": []}', encoding="utf-8")
+
+    status = client.get("/api/codex/auth/status")
+    assert status.status_code == 200 and status.headers["cache-control"] == "no-store"
+    assert status.json()["has_auth_cache"] and status.json()["auth_files"][0]["name"] == "auth.json"
+    assert secret not in status.text
+    denied = client.post("/api/codex/auth/reset", headers={"Origin": "https://example.test"})
+    assert denied.status_code == 403 and (codex_home / "auth.json").exists()
+    reset = client.post("/api/codex/auth/reset", headers={"Origin": "http://testserver"})
+    assert reset.status_code == 200 and reset.headers["cache-control"] == "no-store"
+    assert secret not in reset.text
+    result = reset.json()
+    assert result["relogin_command"] == "codex login" and result["backed_up_files"] == ["auth.json"]
+    backup = Path(result["backup_dir"])
+    assert backup.parent == services.data_dir / "codex_auth_backups"
+    assert (backup / "auth.json").read_text(encoding="utf-8") == secret
+    assert not (codex_home / "auth.json").exists()
+    assert config.read_text(encoding="utf-8") == 'model = "untouched"\n'
+    assert models.read_text(encoding="utf-8") == '{"models": []}'
+    assert not client.get("/api/codex/auth/status").json()["has_auth_cache"]
+    invalidation.assert_awaited_once()
+
+
+def test_session_poisoning_requires_consecutive_low_scores_for_same_model(api_client, codex_home: Path) -> None:
+    client, network, runner = api_client
+    services = client.app.state.services
+    assert client.portal is not None
+    client.portal.call(network.release.set)
+    (codex_home / "auth.json").write_text("fake-session-secret", encoding="utf-8")
+
+    async def finish_active_run() -> None:
+        if services._active is not None:
+            await services._active.task
+
+    def run(model: str, weak: bool = True) -> dict[str, Any]:
+        runner.weak_output = weak
+        result = client.post("/api/diagnostics/run", json={"suite_id": "lite", "codex_model": model})
+        assert result.status_code == 202
+        run_id = result.json()["run_id"]
+        with client.websocket_connect(f"/ws/events?run_id={run_id}") as ws:
+            for _ in range(16):
+                event = ws.receive_json()
+                if event["event"] == "run.completed":
+                    break
+            else:
+                pytest.fail("Diagnostic did not complete")
+        client.portal.call(finish_active_run)
+        assert "fake-session-secret" not in json.dumps(event)
+        assert event["payload"]["status"] == "completed"
+        assert client.get(f"/api/diagnostics/{run_id}").json() == event["payload"]
+        return event["payload"]["sanity_result"]
+
+    assert not run("other-model")["session_poisoning_suspected"]
+    first = run("same-model")
+    assert first["attribution_code"] == "IP_CLEAN_REASONING_DEGRADED"
+    second = run("same-model")
+    assert second["session_poisoning_suspected"]
+    assert second["attribution_code"] == "SESSION_POISONING_SUSPECTED"
+    assert "旧 Session Token 风控标签残留" in second["attribution_title"]
+    assert any("codex login" in action for action in second["recommendations"])
+    assert not run("same-model", weak=False)["session_poisoning_suspected"]
+    after_healthy = run("same-model")
+    assert not after_healthy["session_poisoning_suspected"]
+    rows = client.portal.call(services.storage.get_recent_completed_runs, 2, "same-model")
+    assert [row["bench_score"] for row in rows] == [after_healthy["benchmark_component"], 100]
+    assert all(row["ip_score"] == 100 and row["completed_at"] for row in rows)
 
 
 def test_codex_models_api_health_and_diagnostic_precedence(api_client, codex_home: Path) -> None:
@@ -186,7 +274,7 @@ def test_codex_models_api_health_and_diagnostic_precedence(api_client, codex_hom
         assert response.status_code == 202, response.text
         run = response.json()
         with client.websocket_connect(f"/ws/events?run_id={run['run_id']}") as ws:
-            for _ in range(12):
+            for _ in range(16):
                 frame = ws.receive_json()
                 if frame["event"] == "run.completed":
                     assert frame["payload"]["status"] == "completed"
@@ -196,17 +284,17 @@ def test_codex_models_api_health_and_diagnostic_precedence(api_client, codex_hom
 
     automatic = run_and_finish()
     assert automatic["codex_model"] == "codex-current"
-    assert runner.model_calls == [("codex-current", "high")] * 2
+    assert runner.model_calls == [("codex-current", "high")] * 3
 
     assert client.put("/api/config", json={"codex_model": "configured-model"}).status_code == 200
     updated_models = client.get("/api/codex/models").json()
     assert updated_models["configured_model"] == "configured-model"
     assert run_and_finish()["codex_model"] == "configured-model"
-    assert runner.model_calls[-2:] == [("configured-model", None)] * 2
+    assert runner.model_calls[-3:] == [("configured-model", None)] * 3
 
     explicit = run_and_finish(codex_model="provider/codex:next", reasoning_effort="xhigh")
     assert explicit["codex_model"] == "provider/codex:next"
-    assert runner.model_calls[-2:] == [("provider/codex:next", "xhigh")] * 2
+    assert runner.model_calls[-3:] == [("provider/codex:next", "xhigh")] * 3
 
     for run in (automatic, explicit):
         page = client.get("/api/history", params={"tier": "lite", "model": run["codex_model"], "limit": 1}).json()
@@ -258,6 +346,7 @@ def test_network_probe_diagnostic_pipeline_ws_and_history(api_client) -> None:
     assert client.get(f"/api/diagnostics/{run_id}").json()["status"] == "running"
     assert client.get("/api/health").json()["active_run_id"] == run_id
     assert client.post("/api/diagnostics/run", json={"suite_id": "deep"}).status_code == 409
+    assert client.post("/api/codex/auth/reset").status_code == 409
     assert client.portal is not None
     with client.websocket_connect(f"/ws/events?run_id={run_id}") as ws:
         first = ws.receive_json()
@@ -268,17 +357,17 @@ def test_network_probe_diagnostic_pipeline_ws_and_history(api_client) -> None:
             events.append(ws.receive_json())
     names = [event["event"] for event in events]
     assert names == ["run.started", "network.progress", "network.completed", *(
-        ["benchmark.case_started", "benchmark.codex_event", "benchmark.case_completed"] * 2
+        ["benchmark.case_started", "benchmark.codex_event", "benchmark.case_completed"] * 3
     ), "run.completed"]
     assert all(event["run_id"] == run_id for event in events)
     assert [event["seq"] for event in events] == sorted({event["seq"] for event in events})
-    assert runner.turns == 2
+    assert runner.turns == 3
     report = client.get(f"/api/diagnostics/{run_id}").json()
     assert report == events[-1]["payload"]
     assert report["status"] == "completed"
     assert client.get("/api/health").json()["active_run_id"] is None
-    assert report["benchmark_report"]["passed_cases"] == 2
-    assert report["benchmark_report"]["total_tokens"] == 60
+    assert report["benchmark_report"]["passed_cases"] == 3
+    assert report["benchmark_report"]["total_tokens"] == 90
     assert report["sanity_result"]["grade"] == "S"
     page = client.get("/api/history", params={"tier": "lite", "limit": 1, "offset": 0}).json()
     assert page["total"] == 1 and page["runs"][0]["run_id"] == run_id

@@ -14,14 +14,16 @@ from pydantic import BaseModel, Field, ValidationError
 from core.config import AppSettings, ConfigManager
 from core.events import EventBus
 from core.models import (
-    BenchmarkSuite, BenchmarkTier, CodexModelsResponse, DiagnosticRunRecord, NetworkProbeReport,
-    SnifferMetricEvent, SnifferStatus, utc_now,
+    BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus, CodexAuthResetResult, CodexModelsResponse,
+    DiagnosticRunRecord, NetworkProbeReport, SnifferMetricEvent, SnifferStatus, utc_now,
 )
 from core.notifier import send_notification
+from core.paths import get_data_dir
 from core.proxy_detect import ProxyDetector
 from core.scorer import SanityScorer
 from core.storage import StorageManager
 from probe.benchmark import BenchmarkEngine
+from probe.codex_auth import inspect_codex_auth_cache, reset_codex_auth_cache
 from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN, discover_codex_models, read_codex_config
 from probe.codex_runner import CodexCLIInfo, CodexRunner
 from probe.network import NetworkProbe
@@ -62,6 +64,7 @@ class AppServices:
     def __init__(
         self, data_dir: Path, codex_runner: CodexRunner | None, network_probe: NetworkProbe | None,
     ) -> None:
+        self.data_dir = data_dir
         self.config = ConfigManager(data_dir / "settings.json")
         self.storage = StorageManager(data_dir / "sanitycheck.db")
         self.event_bus = EventBus()
@@ -112,6 +115,18 @@ class AppServices:
     async def invalidate_health_cache(self) -> None:
         async with self._health_lock:
             self._health_cli = self._health_route = None
+
+    async def reset_codex_auth(self) -> CodexAuthResetResult:
+        async with self._run_lock:
+            if self._closing or self._active is not None:
+                raise HTTPException(409, "请在诊断结束后清理认证缓存")
+            try:
+                backup_root = get_data_dir(self.data_dir) / "codex_auth_backups"
+                result = await asyncio.to_thread(reset_codex_auth_cache, backup_root)
+            except OSError:
+                raise HTTPException(409, "无法安全完成认证缓存清理，请检查目录权限及 Codex 是否仍在使用缓存") from None
+            await self.invalidate_health_cache()
+            return result
 
     async def initialize(self) -> None:
         await self.storage.init_db()
@@ -221,7 +236,13 @@ class AppServices:
             if cancel.is_set():
                 record.status = "cancelled"
             elif record.status == "running":
-                samples = await self.storage.get_baseline_samples(record.tier, record.codex_model) if suite else []
+                samples, recent_runs, auth_cache = [], [], None
+                if suite is not None:
+                    samples, recent_runs, auth_cache = await asyncio.gather(
+                        self.storage.get_baseline_samples(record.tier, record.codex_model),
+                        self.storage.get_recent_completed_runs(codex_model=record.codex_model),
+                        asyncio.to_thread(inspect_codex_auth_cache),
+                    )
                 if cancel.is_set():
                     record.status = "cancelled"
                 else:
@@ -229,6 +250,7 @@ class AppServices:
                     record.sanity_result = SanityScorer.score(
                         suite=suite, network_report=record.network_report, benchmark_report=record.benchmark_report,
                         baseline_samples=samples, sniffer_events=recent,
+                        recent_runs=recent_runs, auth_cache=auth_cache,
                     )
                     record.status = "completed"
         except asyncio.CancelledError:
@@ -279,6 +301,23 @@ async def health(request: Request) -> dict[str, Any]:
 async def codex_models(request: Request) -> CodexModelsResponse:
     settings = await asyncio.to_thread(_services(request).config.load)
     return await asyncio.to_thread(discover_codex_models, settings.codex_model)
+
+
+@router.get("/codex/auth/status")
+async def codex_auth_status(response: Response) -> CodexAuthCacheStatus:
+    response.headers["Cache-Control"] = "no-store"
+    return await asyncio.to_thread(inspect_codex_auth_cache)
+
+
+@router.post("/codex/auth/reset")
+async def reset_auth_cache(request: Request, response: Response) -> CodexAuthResetResult:
+    origin = request.headers.get("origin")
+    if request.headers.get("sec-fetch-site") == "cross-site" or (
+        origin is not None and origin != str(request.base_url).rstrip("/")
+    ):
+        raise HTTPException(403, "认证缓存清理仅支持同源请求")
+    response.headers["Cache-Control"] = "no-store"
+    return await _services(request).reset_codex_auth()
 
 
 @router.get("/config")

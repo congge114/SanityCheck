@@ -164,7 +164,8 @@
                 "ast_check": "#/$defs/AstValidatorSpec",
                 "format_check": "#/$defs/FormatValidatorSpec",
                 "sandbox_state": "#/$defs/SandboxStateValidatorSpec",
-                "unit_test": "#/$defs/UnitTestValidatorSpec"
+                "unit_test": "#/$defs/UnitTestValidatorSpec",
+                "vision_captcha": "#/$defs/VisionCaptchaValidatorSpec"
               },
               "propertyName": "type"
             },
@@ -180,6 +181,9 @@
               },
               {
                 "$ref": "#/$defs/SandboxStateValidatorSpec"
+              },
+              {
+                "$ref": "#/$defs/VisionCaptchaValidatorSpec"
               }
             ]
           },
@@ -600,6 +604,28 @@
       ],
       "title": "UnitTestValidatorSpec",
       "type": "object",
+      "additionalProperties": false
+    },
+    "VisionCaptchaConfig": {
+      "type": "object",
+      "properties": {
+        "image_path": {"type": "string", "default": "captcha.png", "minLength": 1},
+        "length": {"type": "integer", "minimum": 4, "maximum": 8, "default": 4},
+        "case_sensitive": {"type": "boolean", "default": false},
+        "noise_lines": {"type": "integer", "minimum": 0, "maximum": 8, "default": 3}
+      },
+      "additionalProperties": false
+    },
+    "VisionCaptchaValidatorSpec": {
+      "type": "object",
+      "properties": {
+        "type": {"const": "vision_captcha", "type": "string"},
+        "id": {"type": "string", "minLength": 1},
+        "config": {"$ref": "#/$defs/VisionCaptchaConfig"},
+        "weight": {"type": "number", "default": 1.0, "exclusiveMinimum": 0},
+        "required": {"type": "boolean"}
+      },
+      "required": ["type", "id", "required"],
       "additionalProperties": false
     }
   },

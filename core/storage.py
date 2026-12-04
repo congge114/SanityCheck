@@ -71,6 +71,31 @@ class StorageManager:
         async with self._connect() as db:
             await db.execute("PRAGMA journal_mode=WAL")
             await db.executescript(_SCHEMA)
+            await self._apply_migrations(db)
+
+    @staticmethod
+    async def _apply_migrations(db: aiosqlite.Connection) -> None:
+        # Lock before checking the schema so concurrent startups cannot add the same column.
+        await db.execute("BEGIN IMMEDIATE")
+        additions = {
+            "ip_probes": {
+                "routing_consistency_status": "TEXT", "auth_gateway_status": "TEXT",
+            },
+            "diagnostic_runs": {
+                "reasoning_effort": "TEXT", "total_reasoning_tokens": "INTEGER DEFAULT 0",
+                "median_reasoning_duration_ms": "REAL", "reasoning_bypass_count": "INTEGER DEFAULT 0",
+            },
+            "case_results": {
+                "reasoning_tokens": "INTEGER DEFAULT 0", "reasoning_duration_ms": "REAL DEFAULT 0",
+                "reasoning_chars": "INTEGER DEFAULT 0", "reasoning_bypass_warning": "INTEGER DEFAULT 0",
+            },
+        }
+        for table, fields in additions.items():
+            columns = {row["name"] for row in await db.execute_fetchall(f"PRAGMA table_info({table})")}
+            for column, definition in fields.items():
+                if column not in columns:
+                    await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        await db.commit()
 
     async def save_run(self, record: DiagnosticRunRecord) -> None:
         benchmark = record.benchmark_report
@@ -90,6 +115,10 @@ class StorageManager:
             "median_case_duration_ms": None,
             "attribution_code": scores.attribution_code.value if scores else None,
             "payload_json": record.model_dump_json(),
+            "reasoning_effort": None,
+            "total_reasoning_tokens": 0,
+            "median_reasoning_duration_ms": None,
+            "reasoning_bypass_count": 0,
         }
         if benchmark is not None:
             values.update(
@@ -97,6 +126,11 @@ class StorageManager:
                 codex_model=record.codex_model if record.codex_model is not None else benchmark.codex_model,
                 bench_score=benchmark.weighted_score,
                 median_case_duration_ms=benchmark.median_case_duration_ms,
+                reasoning_effort=benchmark.reasoning_effort,
+                total_reasoning_tokens=benchmark.total_reasoning_tokens,
+                median_reasoning_duration_ms=benchmark.median_reasoning_duration_ms
+                if "median_reasoning_duration_ms" in benchmark.model_fields_set else None,
+                reasoning_bypass_count=len(benchmark.reasoning_bypass_cases),
             )
         cases = benchmark.case_results if benchmark else []
         async with self._connect() as db:
@@ -104,11 +138,13 @@ class StorageManager:
                 INSERT INTO diagnostic_runs (
                     run_id, status, started_at, completed_at, suite_id, tier, codex_model,
                     sanity_score, ip_score, bench_score, latency_score, median_case_duration_ms,
-                    attribution_code, payload_json
+                    attribution_code, payload_json, reasoning_effort, total_reasoning_tokens,
+                    median_reasoning_duration_ms, reasoning_bypass_count
                 ) VALUES (
                     :run_id, :status, :started_at, :completed_at, :suite_id, :tier, :codex_model,
                     :sanity_score, :ip_score, :bench_score, :latency_score, :median_case_duration_ms,
-                    :attribution_code, :payload_json
+                    :attribution_code, :payload_json, :reasoning_effort, :total_reasoning_tokens,
+                    :median_reasoning_duration_ms, :reasoning_bypass_count
                 )
                 ON CONFLICT(run_id) DO UPDATE SET
                     status=excluded.status, started_at=excluded.started_at,
@@ -117,18 +153,24 @@ class StorageManager:
                     sanity_score=excluded.sanity_score, ip_score=excluded.ip_score,
                     bench_score=excluded.bench_score, latency_score=excluded.latency_score,
                     median_case_duration_ms=excluded.median_case_duration_ms,
-                    attribution_code=excluded.attribution_code, payload_json=excluded.payload_json
+                    attribution_code=excluded.attribution_code, payload_json=excluded.payload_json,
+                    reasoning_effort=excluded.reasoning_effort, total_reasoning_tokens=excluded.total_reasoning_tokens,
+                    median_reasoning_duration_ms=excluded.median_reasoning_duration_ms,
+                    reasoning_bypass_count=excluded.reasoning_bypass_count
             """, values)
             await db.execute("DELETE FROM case_results WHERE run_id = ?", (record.run_id,))
             await db.executemany("""
                 INSERT INTO case_results (
                     run_id, case_id, title, category, status, score,
-                    duration_ms, total_tokens, validators_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    duration_ms, total_tokens, validators_json, reasoning_tokens,
+                    reasoning_duration_ms, reasoning_chars, reasoning_bypass_warning
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [
                 (record.run_id, case.case_id, case.title, case.category, case.status, case.score,
                  case.duration_ms, case.input_tokens + case.output_tokens,
-                 json.dumps([entry.model_dump(mode="json") for entry in case.validator_results]))
+                 json.dumps([entry.model_dump(mode="json") for entry in case.validator_results]),
+                 case.reasoning_tokens, case.reasoning_duration_ms, case.reasoning_chars,
+                 case.reasoning_bypass_warning)
                 for case in cases
             ])
             await db.commit()
@@ -185,7 +227,7 @@ class StorageManager:
         params = (tier, codex_model) if codex_model is not None else (tier,)
         async with self._connect() as db:
             rows = await db.execute_fetchall(f"""
-                SELECT bench_score, median_case_duration_ms
+                SELECT bench_score, median_case_duration_ms, median_reasoning_duration_ms
                 FROM diagnostic_runs
                 WHERE tier = ? AND status = 'completed' AND bench_score >= 50 {model_filter}
                 ORDER BY COALESCE(completed_at, started_at) DESC, run_id DESC LIMIT ?
@@ -193,17 +235,33 @@ class StorageManager:
         return [{key: float(value) for key, value in dict(row).items() if value is not None}
                 for row in rows]
 
+    async def get_recent_completed_runs(
+        self, limit: int = 5, codex_model: str | None = None,
+    ) -> list[dict[str, Any]]:
+        model_filter = "AND codex_model = ?" if codex_model is not None else ""
+        params = (codex_model,) if codex_model is not None else ()
+        async with self._connect() as db:
+            rows = await db.execute_fetchall(f"""
+                SELECT bench_score, ip_score, completed_at FROM diagnostic_runs
+                WHERE status = 'completed' {model_filter}
+                ORDER BY COALESCE(completed_at, started_at) DESC, run_id DESC LIMIT ?
+            """, (*params, max(0, limit)))
+        return [dict(row) for row in rows]
+
     async def save_ip_probe(self, report: NetworkProbeReport) -> None:
         ip = report.ippure
+        routing_status = report.domain_routing.status.value if report.domain_routing is not None else None
+        auth_status = report.auth_gateway.status.value if report.auth_gateway is not None else None
         async with self._connect() as db:
             await db.execute("""
                 INSERT INTO ip_probes (
                     probed_at, ip, purity_score, fraud_score, data_source,
-                    proxy_effective, gateway_status, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    proxy_effective, gateway_status, payload_json,
+                    routing_consistency_status, auth_gateway_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (_timestamp(report.probed_at), ip.ip, ip.purity_score, ip.fraud_score,
                   ip.data_source.value, report.dual_channel.proxy_effective,
-                  report.api_gateway.status.value, report.model_dump_json()))
+                  report.api_gateway.status.value, report.model_dump_json(), routing_status, auth_status))
             await db.commit()
 
     async def save_sniffer_event(self, event: SnifferMetricEvent) -> None:

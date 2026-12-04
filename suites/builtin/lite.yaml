@@ -94,3 +94,25 @@ cases:
             merged = merge_intervals(data)
             merged[0][0] = 0
             assert data == [[6,8],[1,2]]
+- id: state-aliasing-micro
+  title: 反直觉状态追踪微探针
+  category: reasoning
+  weight: 0.8
+  sandbox_mode: read-only
+  prompt: |
+    在 Python 中从 a = [1, 2]; b = a; c = a[:] 开始，按顺序执行这四步。
+    第 1 步：a += [3]
+    第 2 步：b = b + [4]
+    第 3 步：c.append(a.pop())
+    第 4 步：计算 sum(a) * 100 + sum(b) * 10 + sum(c)
+    只输出最终的单个整数，不要输出任何解释或 Markdown。
+  validators:
+  - type: format_check
+    id: exact-integer
+    required: true
+    config:
+      target: agent_message
+      forbid_markdown_fences: true
+      must_match_regex: ['^\s*406\s*$']
+      max_chars: 10
+      max_lines: 1

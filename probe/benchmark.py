@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from pathlib import Path
 from statistics import median
 from time import perf_counter
 from typing import Any
 
 from core.events import EventBus
-from core.models import BenchmarkCase, BenchmarkReport, BenchmarkSuite, CaseResult
-from probe.codex_runner import CodexRunner, CodexTurnOutput, SandboxContext
+from core.models import BenchmarkCase, BenchmarkReport, BenchmarkSuite, CaseResult, VisionCaptchaValidatorSpec
+from probe.captcha_gen import write_captcha_png
+from probe.codex_runner import (
+    CodexRunner, CodexTurnOutput, SandboxContext, case_path_parts, file_sha256, safe_resolve_under_sandbox,
+)
 from probe.suite_loader import SuiteLoader
 from probe.validators import ValidationContext, evaluate_case_validators
 
@@ -30,6 +35,17 @@ def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
     return item_type, item_type[:200]
 
 
+def _redact_captcha_codes(value: Any, pattern: re.Pattern[str]) -> Any:
+    if isinstance(value, str):
+        return pattern.sub("[redacted]", value)
+    if isinstance(value, dict):
+        return {_redact_captcha_codes(key, pattern): _redact_captcha_codes(item, pattern)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_captcha_codes(item, pattern) for item in value]
+    return value
+
+
 class BenchmarkEngine:
     def __init__(
         self, codex_runner: CodexRunner, suite_loader: SuiteLoader, event_bus: EventBus,
@@ -49,6 +65,7 @@ class BenchmarkEngine:
             return BenchmarkReport(
                 suite_id=suite.id, suite_name=suite.name, tier=suite.tier, codex_model=codex_model,
                 codex_version=cli.version, total_duration_ms=(perf_counter() - started) * 1000,
+                reasoning_effort=reasoning_effort,
             )
 
         results: list[CaseResult] = []
@@ -80,6 +97,10 @@ class BenchmarkEngine:
             median_case_duration_ms=median(result.duration_ms for result in results) if results else 0.0,
             total_tokens=sum(result.input_tokens + result.output_tokens for result in results),
             case_results=results,
+            reasoning_effort=reasoning_effort,
+            total_reasoning_tokens=sum(result.reasoning_tokens for result in results),
+            median_reasoning_duration_ms=median(result.reasoning_duration_ms for result in results)
+            if results else 0.0,
         )
 
     async def _run_case(
@@ -89,9 +110,30 @@ class BenchmarkEngine:
         result = CaseResult(case_id=case.id, title=case.title, category=case.category, status="error")
         started = perf_counter()
         options = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+        secret_pattern: re.Pattern[str] | None = None
+
+        def redact(value: Any) -> Any:
+            return _redact_captcha_codes(value, secret_pattern) if secret_pattern is not None else value
 
         async def run() -> None:
+            nonlocal secret_pattern
             async with SandboxContext(case.fixtures) as sandbox:
+                image_paths: list[Path] = []
+                dynamic_secrets: dict[str, str] = {}
+                for spec in case.validators:
+                    if isinstance(spec, VisionCaptchaValidatorSpec):
+                        config = spec.config
+                        case_path_parts(config.image_path)
+                        path = safe_resolve_under_sandbox(sandbox.sandbox_dir, config.image_path)
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        dynamic_secrets[spec.id] = write_captcha_png(path, config.length, config.noise_lines)
+                        relative_path = path.relative_to(sandbox.sandbox_dir.resolve()).as_posix()
+                        sandbox.initial_hashes[relative_path] = file_sha256(path)
+                        image_paths.append(path)
+                if dynamic_secrets:
+                    secret_pattern = re.compile("|".join(map(re.escape, dynamic_secrets.values())), re.IGNORECASE)
+                sandbox_mode = "read-only" if image_paths else case.sandbox_mode
+
                 output: CodexTurnOutput | None = None
                 for turn, prompt in enumerate([case.prompt, *case.follow_up_turns], start=1):
                     if turn > 1 and not result.codex_thread_id:
@@ -99,24 +141,29 @@ class BenchmarkEngine:
                         return
 
                     async def on_event(event: dict[str, Any]) -> None:
+                        event = redact(event)
                         item_type, preview = _codex_event_preview(event)
                         await self.event_bus.publish("benchmark.codex_event", {
                             "case_id": case.id, "turn": turn, "event": event,
                             "item_type": item_type, "preview": preview,
                         }, run_id)
 
+                    turn_options = {**options, "image_paths": image_paths} if turn == 1 and image_paths else options
                     output = await self.codex_runner.execute_turn(
-                        prompt, sandbox.sandbox_dir, case.sandbox_mode, codex_model=codex_model,
+                        prompt, sandbox.sandbox_dir, sandbox_mode, codex_model=codex_model,
                         thread_id=result.codex_thread_id, cancel_event=cancel_event,
                         timeout_sec=max(0, case.timeout_sec - (perf_counter() - started)), on_event=on_event,
-                        **options,
+                        **turn_options,
                     )
                     result.codex_thread_id = output.thread_id or result.codex_thread_id
                     result.input_tokens += output.input_tokens
                     result.cached_input_tokens += output.cached_input_tokens
                     result.output_tokens += output.output_tokens
                     result.reasoning_events_count += output.reasoning_events_count
-                    result.agent_message_preview = output.agent_message[:400]
+                    result.reasoning_tokens += output.reasoning_tokens
+                    result.reasoning_duration_ms += output.reasoning_duration_ms
+                    result.reasoning_chars += output.reasoning_chars
+                    result.agent_message_preview = redact(output.agent_message)[:400]
                     if output.cancelled:
                         result.status = "cancelled"
                         return
@@ -125,14 +172,20 @@ class BenchmarkEngine:
                         result.error_message = "Codex turn timed out"
                         return
                     if output.exit_code != 0 or output.failed:
-                        result.error_message = output.stderr.strip()[-1000:] or "Codex turn failed"
+                        error = redact(output.stderr.strip())
+                        result.error_message = error[-1000:] or "Codex turn failed"
                         return
 
                 assert output is not None
                 ctx = ValidationContext(
                     sandbox.sandbox_dir, sandbox.initial_hashes, output.agent_message, output.raw_stdout,
+                    dynamic_secrets=dynamic_secrets,
                 )
                 result.score, passed, result.validator_results = await evaluate_case_validators(case.validators, ctx)
+                if secret_pattern is not None:
+                    for validation in result.validator_results:
+                        validation.summary = redact(validation.summary)
+                        validation.details = redact(validation.details)
                 result.status = "passed" if passed else "failed"
 
         task = asyncio.create_task(run())
@@ -151,11 +204,12 @@ class BenchmarkEngine:
                 result.error_message = "Benchmark case timed out"
         except Exception as exc:
             result.status = "error"
-            result.error_message = str(exc) or type(exc).__name__
+            result.error_message = redact(str(exc) or type(exc).__name__)
         finally:
             for pending in (task, cancel):
                 if pending is not None and not pending.done():
                     pending.cancel()
             await asyncio.gather(*(entry for entry in (task, cancel) if entry), return_exceptions=True)
             result.duration_ms = (perf_counter() - started) * 1000
+            result.codex_thread_id = redact(result.codex_thread_id)
         return result

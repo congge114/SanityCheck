@@ -15,6 +15,11 @@ const GATEWAYS = {
     cf_challenged: ["人机校验", "warn"], geo_restricted: ["地区受限", "bad"], unreachable: ["不可达", "bad"],
     http_error: ["HTTP 异常", "bad"],
 };
+const DOMAIN_ROUTING = {
+    consistent: ["一致", "good"],
+    split_routing_high_risk: ["分流分裂高危", "bad"],
+    partial_unknown: ["部分未知", "dim"],
+};
 const STATES = {
     passed: ["通过", "good"], failed: ["失败", "bad"], timeout: ["超时", "warn"],
     error: ["错误", "bad"], cancelled: ["已中止", "warn"], completed: ["已完成", "good"], running: ["运行中", "info"],
@@ -30,6 +35,7 @@ const CAPS = {
     BENCHMARK_BELOW_40: "算力低于 40，指数封顶 55",
     BENCHMARK_BELOW_60: "算力低于 60，指数封顶 72",
     API_GATEWAY_BLOCKED: "API 网关受限，指数封顶 45",
+    REASONING_BYPASS_WARNING: "疑似跳过思考，指数封顶 78",
 };
 const SECTIONS = { system: "系统", network: "网络", benchmark: "评测", codex: "Codex", sniffer: "嗅探" };
 const DEFAULT_SETTINGS = {
@@ -111,9 +117,13 @@ window.sanityDashboard = function () {
         knownHistoryModels: [],
         historyTotal: 0, historyRows: [], historyLoading: false, baseline: null,
         notice: null, clipboardText: "",
+        authCache: null, authReset: null, authError: "", authLoading: false, authResetting: false, authConfirm: null,
         sections: SECTIONS,
 
         init() {
+            this.$watch("sessionPoisoning", suspected => {
+                if (suspected) this.refreshAuthStatus();
+            });
             this.connectFeed("global");
             this.refreshHealth();
             this.refreshSniffer(true);
@@ -148,6 +158,10 @@ window.sanityDashboard = function () {
         },
         get ip() { return this.network?.ippure; },
         get score() { return this.record?.sanity_result; },
+        get sessionPoisoning() {
+            return Boolean(this.score?.session_poisoning_suspected
+                || this.score?.attribution_code === "SESSION_POISONING_SUSPECTED");
+        },
         get shownCases() {
             return this.viewMode === "live" && this.activeId
                 ? this.liveCases : this.record?.benchmark_report?.case_results ?? [];
@@ -205,9 +219,32 @@ window.sanityDashboard = function () {
         },
         get gatewayRows() {
             return [
+                { id: "auth", title: "auth.openai.com", data: this.network?.auth_gateway },
                 { id: "api", title: "OpenAI API", data: this.network?.api_gateway },
                 { id: "chatgpt", title: "ChatGPT", data: this.network?.chatgpt_gateway },
             ];
+        },
+        get domainRoutingStatus() {
+            return this.network?.domain_routing?.status?.toLowerCase() ?? "partial_unknown";
+        },
+        get domainRoutingTone() { return DOMAIN_ROUTING[this.domainRoutingStatus] ?? DOMAIN_ROUTING.partial_unknown; },
+        get domainRoutingRows() {
+            const observations = this.network?.domain_routing?.observations ?? [];
+            return [
+                ["auth.openai.com", "Auth"], ["api.openai.com", "API"], ["chatgpt.com", "ChatGPT"],
+            ].map(([domain, label]) => {
+                const row = observations.find(item => item.domain === domain);
+                const asn = Number.isFinite(row?.asn) ? `AS${row.asn}` : "—";
+                return { domain, label, summary: [row?.country_code ?? "—", asn, row?.edge_pop ?? "—"].join(" · ") };
+            });
+        },
+        get authStatusLabel() {
+            if (this.authLoading) return "检测中…";
+            if (this.authError && !this.authCache) return "检测失败";
+            if (!this.authCache) return "待检测";
+            if (!this.authCache.exists) return "认证目录不可用";
+            if (!this.authCache.has_auth_cache) return "未发现认证缓存";
+            return `${this.authCache.auth_files.length} 个缓存文件 · 最早 ${this.fmt(this.authCache.max_age_hours, 1)} 小时前更新`;
         },
         get components() {
             return [
@@ -238,7 +275,7 @@ window.sanityDashboard = function () {
         },
         capLabel(code) { return CAPS[code] ?? code; },
         validatorType(type) {
-            return { ast_check: "AST", unit_test: "UNIT", format_check: "FMT", sandbox_state: "SBX" }[type] ?? type;
+            return { ast_check: "AST", unit_test: "UNIT", format_check: "FMT", sandbox_state: "SBX", vision_captcha: "VIS" }[type] ?? type;
         },
         maskAddress(value) {
             if (!value) return "—";
@@ -333,7 +370,50 @@ window.sanityDashboard = function () {
             this.settingsDraft = { ...DEFAULT_SETTINGS, ...this.config };
             this.settingsError = "";
             this.clipboardText = "";
+            this.authConfirm = null;
             this.$refs.settingsDialog.showModal();
+            this.refreshAuthStatus();
+        },
+        async refreshAuthStatus() {
+            if (this.authLoading || this.authResetting) return;
+            this.authLoading = true;
+            this.authError = "";
+            try {
+                this.authCache = await api("/api/codex/auth/status");
+            } catch (error) {
+                this.authCache = null;
+                this.authError = error.message;
+            } finally {
+                this.authLoading = false;
+            }
+        },
+        async resetAuthCache(section) {
+            if (this.authConfirm !== section || this.authResetting || this.activeId || !this.authCache?.has_auth_cache) return;
+            this.authConfirm = null;
+            this.authResetting = true;
+            this.authError = "";
+            this.authReset = null;
+            try {
+                const result = await api("/api/codex/auth/reset", { method: "POST" });
+                this.authReset = result;
+                this.authCache = {
+                    ...this.authCache, has_auth_cache: false, auth_files: [],
+                    oldest_auth_at: null, newest_auth_at: null, max_age_hours: null,
+                };
+                this.refreshHealth();
+            } catch (error) {
+                this.authError = error.message;
+            } finally {
+                this.authResetting = false;
+            }
+        },
+        async copyReloginCommand() {
+            try {
+                await navigator.clipboard.writeText(this.authReset.relogin_command);
+                this.notify("已复制重新登录命令");
+            } catch {
+                this.notify("请手动复制面板中的重新登录命令");
+            }
         },
         async saveSettings() {
             this.saving = true;
