@@ -157,6 +157,13 @@
           "title": "Follow Up Turns",
           "type": "array"
         },
+        "generator": {
+          "anyOf": [
+            {"$ref": "#/$defs/CaseGeneratorSpec"},
+            {"type": "null"}
+          ],
+          "default": null
+        },
         "validators": {
           "items": {
             "discriminator": {
@@ -606,6 +613,15 @@
       "type": "object",
       "additionalProperties": false
     },
+    "CaseGeneratorSpec": {
+      "type": "object",
+      "properties": {
+        "kind": {"type": "string", "minLength": 1},
+        "params": {"type": "object", "default": {}}
+      },
+      "required": ["kind"],
+      "additionalProperties": false
+    },
     "VisionCaptchaConfig": {
       "type": "object",
       "properties": {
@@ -654,6 +670,7 @@
         "lite",
         "standard",
         "deep",
+        "ultra",
         "custom"
       ],
       "title": "Tier",

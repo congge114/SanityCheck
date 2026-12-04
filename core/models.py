@@ -272,7 +272,12 @@ ValidatorSpec = Annotated[
           VisionCaptchaValidatorSpec],
     Field(discriminator="type"),
 ]
-BenchmarkTier = Literal["lite", "standard", "deep", "custom"]
+BenchmarkTier = Literal["lite", "standard", "deep", "ultra", "custom"]
+
+
+class CaseGeneratorSpec(BaseModel):
+    kind: str
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 class FixtureFile(BaseModel):
@@ -291,6 +296,7 @@ class BenchmarkCase(BaseModel):
     prompt: str
     follow_up_turns: list[str] = Field(default_factory=list)
     validators: list[ValidatorSpec]
+    generator: CaseGeneratorSpec | None = None
 
 
 class SuiteMetadata(BaseModel):
@@ -339,6 +345,9 @@ class CaseResult(BaseModel):
     reasoning_duration_ms: Milliseconds = 0.0
     reasoning_chars: Count = 0
     reasoning_bypass_warning: bool = False
+    turns_count: Count = 1
+    reasoning_density: float | None = None
+    tokens_per_sec: float | None = None
     codex_thread_id: str | None = None
     agent_message_preview: str = ""
     validator_results: list[ValidatorResult] = Field(default_factory=list)
@@ -364,6 +373,7 @@ class BenchmarkReport(BaseModel):
     median_reasoning_duration_ms: Milliseconds = 0.0
     reasoning_bypass_cases: list[str] = Field(default_factory=list)
     agent_id: AgentId = "codex"
+    seed: int | None = None
 
 
 class SnifferMetricEvent(BaseModel):
@@ -435,6 +445,7 @@ class DiagnosticRunRecord(BaseModel):
     sanity_result: SanityScoreResult | None = None
     error_message: str | None = None
     agent_id: AgentId = "codex"
+    seed: int | None = None
 
 
 class CodexAuthFileInfo(BaseModel):

@@ -24,6 +24,7 @@ from core.scorer import SanityScorer
 from core.storage import StorageManager
 from probe.agent_models import discover_agent_models
 from probe.benchmark import BenchmarkEngine
+from probe.case_generator import MAX_SEED, resolve_seed
 from probe.codex_auth import inspect_codex_auth_cache, reset_codex_auth_cache
 from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN, discover_codex_models, read_codex_config
 from probe.codex_runner import CodexCLIInfo, CodexRunner
@@ -49,6 +50,7 @@ class DiagnosticRequest(NetworkRequest):
     codex_model: str | None = None
     reasoning_effort: str | None = None
     run_network: bool = True
+    seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
 
 
 class SnifferStartRequest(BaseModel):
@@ -237,7 +239,7 @@ class AppServices:
             record = DiagnosticRunRecord(
                 run_id=str(uuid4()), status="running", tier=suite.tier if suite else "network",
                 suite_id=suite.id if suite else None,
-                codex_model=model, agent_id=agent_id,
+                codex_model=model, agent_id=agent_id, seed=resolve_seed(args.seed),
             )
             await self.storage.save_run(record)
             active = _ActiveRun(record=record, cancel=asyncio.Event(), reasoning_effort=effort)
@@ -286,6 +288,7 @@ class AppServices:
                 record.benchmark_report = await engine.run_suite(
                     suite, run_id, codex_model=record.codex_model, cancel_event=cancel,
                     reasoning_effort=active.reasoning_effort,
+                    seed=record.seed,
                 )
                 if not cancel.is_set() and (
                     not record.benchmark_report.case_results or

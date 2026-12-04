@@ -14,6 +14,7 @@ _WEIGHTS = {
     "lite": (0.50, 0.35, 0.15),
     "standard": (0.60, 0.25, 0.15),
     "deep": (0.68, 0.20, 0.12),
+    "ultra": (0.74, 0.16, 0.10),
     "custom": (0.60, 0.25, 0.15),
 }
 _GATEWAY_CAP = {GatewayStatus.GEO_RESTRICTED, GatewayStatus.UNREACHABLE}
@@ -135,7 +136,7 @@ def _reasoning_samples(samples: list[dict[str, float]]) -> list[float]:
 def _check_reasoning_bypass(report: BenchmarkReport, threshold_ms: float) -> bool:
     effort = (report.reasoning_effort or "").lower()
     enabled = report.agent_id in {"codex", "openai_api"} and (
-        effort in {"high", "xhigh"} or (report.tier == "deep" and effort not in {"low", "minimal"})
+        effort in {"high", "xhigh"} or (report.tier in {"deep", "ultra"} and effort not in {"low", "minimal"})
     )
     warnings = []
     for case in report.case_results:

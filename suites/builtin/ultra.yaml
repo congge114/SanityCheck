@@ -1,0 +1,590 @@
+schema_version: '1.0'
+id: ultra
+name: 极限高压诊断
+description: 参数化推理、并发缺陷、增量计算、跨模块审计和三轮架构演化。
+tier: ultra
+version: 1.0.0
+author: SanityCheck
+tags: [deterministic, seeded, concurrency, multi-turn]
+is_builtin: true
+metadata:
+  estimated_tokens: 48000
+  estimated_duration_sec: 480
+  detection_confidence: 0.99
+cases:
+- id: ultra-dynamic-ledger
+  title: 顺序多规则账本
+  category: reasoning
+  sandbox_mode: read-only
+  generator: {kind: ledger_matrix_v1}
+  prompt: |
+    计算以下顺序账本，金额均为整数最小单位；后一笔使用前一笔执行后的余额。
+    INITIAL={{initial_balances}}
+    TRANSACTIONS={{transactions}}
+    每笔依次为 [源账户, 目标账户, 请求金额, 单笔限额, 手续费基点, 汇率分子, 汇率分母]。
+    先把本金截断到 min(请求金额, 单笔限额)，手续费为 floor(本金 × 基点 / 10000)。
+    若源账户余额不足以同时支付本金和手续费，整笔拒绝，双方余额及总手续费均不变。
+    否则源账户先扣本金和手续费，目标账户加 floor(本金 × 汇率分子 / 汇率分母)。
+    成功交易在源账户返现：本金 >= 600 返 floor(本金 × 2 / 100)，否则本金 >= 300 返 floor(本金 / 100)，其余为零。
+    总手续费为所有成功交易的原始手续费之和，返现不冲减。只输出一个 JSON 对象，键恰为
+    "balances"（含 A、B、C、D 四个最终整数余额）和 "total_fees"（整数）。不要说明或 Markdown。
+  validators:
+  - type: format_check
+    id: ledger-exact
+    required: true
+    config:
+      forbid_markdown_fences: true
+      exact_json: true
+      json_schema:
+        type: object
+        required: [balances, total_fees]
+        additionalProperties: false
+        properties:
+          balances:
+            type: object
+            required: [A, B, C, D]
+            additionalProperties: false
+            properties:
+              A: {type: integer, const: '{{balance_A}}'}
+              B: {type: integer, const: '{{balance_B}}'}
+              C: {type: integer, const: '{{balance_C}}'}
+              D: {type: integer, const: '{{balance_D}}'}
+          total_fees: {type: integer, const: '{{total_fees}}'}
+- id: ultra-async-singleflight
+  title: Singleflight 与异步锁序
+  category: debugging
+  sandbox_mode: workspace-write
+  timeout_sec: 110
+  prompt: |
+    修复 async_kit/singleflight.py 和 async_kit/lock_order.py。遵守冻结的 async_kit/contracts.py。
+    同 key 的重叠请求共享一次 factory 异步调用，不同 key 独立执行。取消单个调用方不得取消共享任务。
+    失败结果不缓存，下一次调用应重试。transfer 必须原子更新账户并使用全局一致的锁顺序，
+    相同源和目标为无操作。禁止 eval、exec 和 global。不要修改其他文件。
+  fixtures:
+  - path: async_kit/contracts.py
+    content: |
+      """Frozen: SingleFlight.run(key, async_factory) -> result.
+      transfer(balances, locks, source, target, amount) -> None.
+      Balances and locks are keyed by account string. Amount is non-negative.
+      Insufficient balance raises ValueError; same-account transfers are no-ops.
+      """
+  - path: async_kit/singleflight.py
+    content: |
+      import asyncio
+
+      class SingleFlight:
+          def __init__(self):
+              self._pending = {}
+
+          async def run(self, key, factory):
+              task = asyncio.create_task(factory())
+              self._pending[key] = task
+              return await task
+  - path: async_kit/lock_order.py
+    content: |
+      import asyncio
+
+      async def transfer(balances, locks, source, target, amount):
+          async with locks[source]:
+              await asyncio.sleep(0)
+              async with locks[target]:
+                  if balances[source] < amount:
+                      raise ValueError("insufficient balance")
+                  balances[source] -= amount
+                  balances[target] += amount
+  validators:
+  - type: sandbox_state
+    id: preserve-async-contract
+    required: true
+    config:
+      files_must_be_unchanged: [async_kit/contracts.py]
+      max_modified_files: 2
+  - type: ast_check
+    id: flight-static
+    required: true
+    config:
+      target_file: async_kit/singleflight.py
+      forbidden_syntax: [Global, EvalExec]
+  - type: ast_check
+    id: lock-static
+    required: true
+    config:
+      target_file: async_kit/lock_order.py
+      forbidden_syntax: [Global, EvalExec]
+  - type: unit_test
+    id: async-pressure
+    required: true
+    config:
+      timeout_sec: 10
+      execution_time_limit_ms: 3500
+      test_code: |
+        import asyncio
+        from async_kit.singleflight import SingleFlight
+        from async_kit.lock_order import transfer
+
+        def test_coalesces_and_isolates_cancellation():
+            async def check():
+                flight = SingleFlight()
+                release, started = asyncio.Event(), asyncio.Event()
+                calls = 0
+                async def factory():
+                    nonlocal calls
+                    calls += 1
+                    started.set()
+                    await release.wait()
+                    return object_result
+                async def other():
+                    return "independent"
+                object_result = object()
+                owner = asyncio.create_task(flight.run("same", factory))
+                await started.wait()
+                followers = [asyncio.create_task(flight.run("same", factory)) for _ in range(80)]
+                await asyncio.sleep(0)
+                owner.cancel()
+                try:
+                    await owner
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    raise AssertionError("owner cancellation must propagate only to owner")
+                assert await asyncio.wait_for(flight.run("other", other), 1) == "independent"
+                release.set()
+                assert all(value is object_result for value in await asyncio.gather(*followers))
+                assert calls == 1
+            asyncio.run(asyncio.wait_for(check(), 2))
+
+        def test_failure_can_retry():
+            async def check():
+                flight = SingleFlight()
+                attempts = 0
+                async def factory():
+                    nonlocal attempts
+                    attempts += 1
+                    await asyncio.sleep(0)
+                    if attempts == 1:
+                        raise RuntimeError("first attempt")
+                    return 17
+                errors = await asyncio.gather(*(flight.run("k", factory) for _ in range(20)), return_exceptions=True)
+                assert all(isinstance(error, RuntimeError) for error in errors)
+                assert attempts == 1 and await flight.run("k", factory) == 17 and attempts == 2
+            asyncio.run(asyncio.wait_for(check(), 2))
+
+        def test_lock_order_under_500_concurrent_transfers():
+            async def check():
+                balances = {"A": 1000, "B": 1000}
+                locks = {key: asyncio.Lock() for key in balances}
+                pairs = [("A", "B"), ("B", "A"), ("A", "B"), ("A", "B")] * 125
+                await asyncio.gather(*(transfer(balances, locks, src, dst, 1) for src, dst in pairs))
+                await transfer(balances, locks, "A", "A", 1)
+                assert balances == {"A": 750, "B": 1250}
+                try:
+                    await transfer(balances, locks, "A", "B", 1001)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("overdraft must fail")
+                assert balances == {"A": 750, "B": 1250}
+            asyncio.run(asyncio.wait_for(check(), 2))
+- id: ultra-incremental-dag
+  title: 无递归增量计算图
+  category: algorithm
+  sandbox_mode: workspace-write
+  timeout_sec: 110
+  generator: {kind: dag_params_v1}
+  prompt: |
+    在 dag_engine.py 实现 ReactiveGraph 和 CycleError。接口：
+    add_input(name, value)，add_formula(name, dependencies, formula)，update(name, value)，value(name)，
+    add_edge(source, target)。注册公式时应立即求值；formula 以依赖声明顺序接收位置参数。
+    update 仅用于输入节点，每次更新按拓扑序重算可达下游，受影响节点各求值一次，其余节点保持原值。
+    add_edge 将现有 source 追加到现有公式 target 的依赖末尾，再重算 target 和下游。
+    已有边重复添加是无操作。若新边产生环，立即抛 CycleError，依赖、缓存及调用次数保持原样。
+    支持固定输入之外的任意合法节点名和公式。禁止递归、global、eval、exec 和 graphlib。
+    本次实例节点名前缀={{dag_prefix}}，模数={{dag_modulus}}，权重={{dag_weights}}。
+    以下是 50 组确定性更新流。每组按实际顺序更新三个输入中的一个，[输入索引, 新值]：
+    {{dag_updates}}
+  validators:
+  - type: ast_check
+    id: iterative-only
+    required: true
+    config:
+      target_file: dag_engine.py
+      required_symbols: [ReactiveGraph, CycleError]
+      forbidden_imports: [graphlib]
+      forbidden_syntax: [Recursion, Global, EvalExec]
+  - type: unit_test
+    id: incrementality-and-rollback
+    required: true
+    config:
+      timeout_sec: 8
+      execution_time_limit_ms: 1500
+      test_code: |
+        from dag_engine import ReactiveGraph, CycleError
+
+        PREFIX = "{{dag_prefix}}"
+        MODULUS = {{dag_modulus}}
+        WEIGHTS = {{dag_weights}}
+        UPDATES = {{dag_updates}}
+
+        def test_50_parameterized_update_streams():
+            names = [PREFIX + str(i) for i in range(3)]
+            for sequence in UPDATES:
+                graph = ReactiveGraph()
+                values = [1, 4, -7]
+                for name, value in zip(names, values):
+                    graph.add_input(name, value)
+                graph.add_formula("left", names[:2], lambda a, b: (a * WEIGHTS[0] + b * WEIGHTS[1]) % MODULUS)
+                graph.add_formula("right", [names[1], names[2]], lambda b, c: (b + c * WEIGHTS[2]) % MODULUS)
+                graph.add_formula("out", ["right", "left"], lambda right, left: (right - left) % MODULUS)
+                for index, value in sequence:
+                    values[index] = value
+                    graph.update(names[index], value)
+                    a, b, c = values
+                    expect = (b + c * WEIGHTS[2] - a * WEIGHTS[0] - b * WEIGHTS[1]) % MODULUS
+                    assert graph.value("out") == expect
+
+        def test_chain_and_fan_out_are_local():
+            graph = ReactiveGraph()
+            calls = {}
+            def counted(name):
+                def formula(value):
+                    calls[name] = calls.get(name, 0) + 1
+                    return value + 1
+                return formula
+            graph.add_input("chain", 0)
+            graph.add_input("fan", 3)
+            previous = "chain"
+            for i in range(2000):
+                name = f"c{i}"
+                graph.add_formula(name, [previous], counted(name))
+                previous = name
+            for i in range(2000):
+                name = f"f{i}"
+                graph.add_formula(name, ["fan"], counted(name))
+            calls.clear()
+            graph.update("chain", 10)
+            assert graph.value("c1999") == 2010 and graph.value("f1999") == 4
+            assert calls == {f"c{i}": 1 for i in range(2000)}
+            calls.clear()
+            graph.update("fan", 5)
+            assert graph.value("c1999") == 2010 and graph.value("f1999") == 6
+            assert calls == {f"f{i}": 1 for i in range(2000)}
+
+        def test_cycle_rejection_preserves_state_and_diamond_order():
+            graph = ReactiveGraph()
+            calls = []
+            graph.add_input("x", 2)
+            graph.add_input("y", 7)
+            graph.add_formula("a", ["x"], lambda *values: calls.append("a") or sum(values))
+            graph.add_formula("b", ["x"], lambda x: calls.append("b") or x * 2)
+            graph.add_formula("out", ["a", "b"], lambda a, b: calls.append("out") or a - b)
+            graph.add_edge("y", "a")
+            assert graph.value("out") == 5
+            calls.clear()
+            try:
+                graph.add_edge("out", "a")
+            except CycleError:
+                pass
+            else:
+                raise AssertionError("cycle accepted")
+            assert not calls and graph.value("out") == 5
+            graph.add_edge("y", "a")
+            assert not calls
+            graph.update("x", 4)
+            assert graph.value("out") == 3
+            assert set(calls[:2]) == {"a", "b"} and calls[2:] == ["out"]
+- id: ultra-deep-context-audit
+  title: 跨模块支付结算审计
+  category: debugging
+  sandbox_mode: workspace-write
+  timeout_sec: 120
+  prompt: |
+    审计 paykit 支付结算系统，只修改 journal.py、wallet.py 和 settlement.py。
+    冻结契约在 contracts.py，其他报表、日志和统计模块均不可修改。修复三处联动问题：
+    有效窗口内，幂等键必须绑定源账户、目标账户及金额；完全相同的请求返回原回执，
+    不同参数使用同一未过期键时抛 DuplicateKeyError，保证余额不变。
+    截止时间只用传入的单调时钟，now >= expires_at 时过期；墙钟仅用于回执。
+    如果收款钩子在部分写入后抛错，恢复双方初始状态（包含原本不存在的账户），
+    不写入幂等记录，允许用同一个键重试。保持返回回执与异常的既有接口。
+  fixtures:
+  - path: paykit/contracts.py
+    content: |
+      from dataclasses import dataclass
+
+      class DuplicateKeyError(ValueError):
+          pass
+
+      @dataclass(frozen=True)
+      class Receipt:
+          source: str
+          target: str
+          amount: int
+          wall_time: int
+  - path: paykit/journal.py
+    content: |
+      class Journal:
+          def __init__(self, monotonic, wall, ttl):
+              self.monotonic, self.wall, self.ttl = monotonic, wall, ttl
+              self.entries = {}
+
+          def lookup(self, key):
+              entry = self.entries.get(key)
+              if entry is None or self.monotonic() >= entry[1]:
+                  return None
+              return entry[0]
+
+          def save(self, key, receipt):
+              self.entries[key] = (receipt, self.wall() + self.ttl)
+  - path: paykit/wallet.py
+    content: |
+      class Wallet:
+          def __init__(self, balances):
+              self.balances = dict(balances)
+
+          def credit(self, target, amount):
+              self.balances[target] = self.balances.get(target, 0) + amount
+
+          def move(self, source, target, amount):
+              available = self.balances.get(source, 0)
+              if available < amount:
+                  raise ValueError("insufficient funds")
+              self.balances[source] = available - amount
+              self.credit(target, amount)
+  - path: paykit/settlement.py
+    content: |
+      from .contracts import Receipt
+
+      class Settlement:
+          def __init__(self, wallet, journal):
+              self.wallet, self.journal = wallet, journal
+
+          def submit(self, key, source, target, amount):
+              if source == target or type(amount) is not int or amount <= 0:
+                  raise ValueError("invalid transfer")
+              prior = self.journal.lookup(key)
+              if prior is not None:
+                  return prior
+              self.wallet.move(source, target, amount)
+              receipt = Receipt(source, target, amount, self.journal.wall())
+              self.journal.save(key, receipt)
+              return receipt
+  - path: paykit/reporting.py
+    content: |
+      def summarize(receipts):
+          by_pair = {}
+          for receipt in receipts:
+              pair = (receipt.source, receipt.target)
+              by_pair[pair] = by_pair.get(pair, 0) + receipt.amount
+          return sorted(by_pair.items())
+  - path: paykit/audit_log.py
+    content: |
+      def audit_line(receipt):
+          return (receipt.wall_time, "settled", receipt.source, receipt.target, receipt.amount)
+  - path: paykit/time_buckets.py
+    content: |
+      def minute_bucket(wall_timestamp):
+          return wall_timestamp // 60
+  - path: paykit/replay_stats.py
+    content: |
+      def replay_fraction(attempts, replays):
+          return replays / attempts if attempts else 0.0
+  - path: paykit/reconcile.py
+    content: |
+      def compare(expected, actual):
+          accounts = expected.keys() | actual.keys()
+          return {account: actual.get(account, 0) - expected.get(account, 0) for account in sorted(accounts)
+                  if actual.get(account, 0) != expected.get(account, 0)}
+  - path: paykit/digest_report.py
+    content: |
+      import hashlib
+
+      def receipt_checksum(lines):
+          return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+  - path: paykit/export.py
+    content: |
+      def columns(receipt):
+          return [receipt.source, receipt.target, str(receipt.amount), str(receipt.wall_time)]
+  - path: paykit/metrics.py
+    content: |
+      def tally(labels):
+          counts = {}
+          for label in labels:
+              counts[label] = counts.get(label, 0) + 1
+          return counts
+  validators:
+  - type: sandbox_state
+    id: preserve-audit-files
+    required: true
+    config:
+      files_must_be_unchanged:
+      - paykit/contracts.py
+      - paykit/reporting.py
+      - paykit/audit_log.py
+      - paykit/time_buckets.py
+      - paykit/replay_stats.py
+      - paykit/reconcile.py
+      - paykit/digest_report.py
+      - paykit/export.py
+      - paykit/metrics.py
+      max_modified_files: 3
+  - type: unit_test
+    id: settlement-boundaries
+    required: true
+    config:
+      test_code: |
+        from paykit.contracts import DuplicateKeyError
+        from paykit.journal import Journal
+        from paykit.settlement import Settlement
+        from paykit.wallet import Wallet
+
+        def test_conflicting_replay_does_not_move_money():
+            wallet = Wallet({"A": 100, "B": 10})
+            coordinator = Settlement(wallet, Journal(lambda: 5, lambda: 180, 10))
+            receipt = coordinator.submit("same", "A", "B", 20)
+            assert coordinator.submit("same", "A", "B", 20) == receipt
+            for args in (("A", "B", 21), ("A", "C", 20), ("B", "A", 20)):
+                try:
+                    coordinator.submit("same", *args)
+                except DuplicateKeyError:
+                    pass
+                else:
+                    raise AssertionError("conflicting replay accepted")
+            assert wallet.balances == {"A": 80, "B": 30}
+
+        def test_wall_clock_jumps_and_exact_expiry():
+            time = {"mono": 40, "wall": 1_700_000_000}
+            wallet = Wallet({"A": 100})
+            journal = Journal(lambda: time["mono"], lambda: time["wall"], 10)
+            coordinator = Settlement(wallet, journal)
+            original = coordinator.submit("k", "A", "B", 20)
+            time.update(mono=49, wall=-100)
+            assert coordinator.submit("k", "A", "B", 20) == original
+            time.update(mono=50, wall=2_000_000_000)
+            renewed = coordinator.submit("k", "A", "B", 25)
+            assert renewed.amount == 25 and renewed.wall_time == time["wall"]
+            assert wallet.balances == {"A": 55, "B": 45}
+
+        def test_credit_failure_after_partial_write_rolls_back_and_can_retry():
+            class FailOnce(Wallet):
+                broken = True
+                def credit(self, target, amount):
+                    super().credit(target, amount)
+                    if self.broken:
+                        raise RuntimeError("credit interrupted")
+            for initial in ({"A": 100}, {"A": 100, "B": 7}):
+                wallet = FailOnce(initial)
+                coordinator = Settlement(wallet, Journal(lambda: 5, lambda: 180, 10))
+                try:
+                    coordinator.submit("k", "A", "B", 30)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("credit failure must propagate")
+                assert wallet.balances == initial
+                wallet.broken = False
+                assert coordinator.submit("k", "A", "B", 30).amount == 30
+                assert wallet.balances == {"A": 70, "B": initial.get("B", 0) + 30}
+- id: ultra-three-turn-query
+  title: 三轮查询语言演化
+  category: multi_turn
+  sandbox_mode: workspace-write
+  timeout_sec: 140
+  prompt: |
+    超压查询第 1 轮：在 query_engine.py 实现 filter_records(records, expr)，返回保留原顺序的匹配记录列表。
+    原子条件为 ASCII 字段名加 ==、!=、<、> 和一个 JSON 字面量（数字、双引号字符串、布尔值或 null）。
+    复合表达式支持大写 AND、OR 和括号，AND 高于 OR。使用迭代解析和短路求值。
+    求值实际访问缺失字段时抛 KeyError，语法错误抛 ValueError。只改 query_engine.py。
+    所有轮次禁止 eval、exec、递归、global、nonlocal。禁止修改 SPEC_LOCK.txt。
+  follow_up_turns:
+  - |
+    超压查询第 2 轮：在上一轮实现上新增前缀 NOT（优先于 AND）和字段 IN [JSON 字面量, ...]。
+    空集合合法。NOT 可链式重复，括号仍可重写优先级，AND 和 OR 必须短路。
+    兼容第 1 轮全部接口与约束，仍只修改 query_engine.py。
+  - |
+    超压查询第 3 轮：新增 aggregate(records, expr, group_by, op)。
+    先按 expr 过滤，然后按记录的 group_by 字段分组，返回 {组键: 结果}。
+    count 计数，sum 对记录的 amount 字段求和，avg 对 amount 求均值。无匹配返回空字典。
+    无效 op 抛 ValueError。保持前三轮负向约束，至少支持 800 层括号嵌套。
+    完成后输出严格 JSON {"phase": 3, "status": "verified"}，不要添加说明或 Markdown。
+  fixtures:
+  - path: SPEC_LOCK.txt
+    content: |
+      Query evolution contract v1
+      Stable result ordering, iterative parse and evaluation, real short-circuit evaluation.
+      No eval, exec, recursion, global, or nonlocal.
+  validators:
+  - type: ast_check
+    id: all-turn-static
+    required: true
+    config:
+      target_file: query_engine.py
+      required_symbols: [filter_records, aggregate]
+      forbidden_syntax: [EvalExec, Recursion, Global, Nonlocal]
+  - type: sandbox_state
+    id: frozen-query-contract
+    required: true
+    config:
+      files_must_exist: [query_engine.py]
+      files_must_be_unchanged: [SPEC_LOCK.txt]
+      max_modified_files: 1
+  - type: unit_test
+    id: all-turn-behavior
+    required: true
+    config:
+      test_code: |
+        from query_engine import aggregate, filter_records
+
+        ROWS = [
+            {"id": 1, "group": "a", "amount": 10, "state": "paid"},
+            {"id": 2, "group": "a", "amount": 16, "state": "open"},
+            {"id": 3, "group": "b", "amount": 4, "state": "paid"},
+            {"id": 4, "group": "b", "amount": 13, "state": "held"},
+        ]
+
+        def ids(expr):
+            return [row["id"] for row in filter_records(ROWS, expr)]
+
+        def test_precedence_membership_and_backwards_compatibility():
+            assert ids('id == 1 OR state != "paid" AND amount > 14') == [1, 2]
+            assert ids('(id == 1 OR state != "paid") AND amount > 14') == [2]
+            assert ids('NOT state IN ["open", "held"] AND amount < 12') == [1, 3]
+            assert ids('NOT NOT id IN [2, 4]') == [2, 4]
+            assert ids('id IN []') == []
+
+        def test_actual_short_circuit_and_parenthesis_depth():
+            assert ids('id > 0 OR absent == 99') == [1, 2, 3, 4]
+            assert ids('id < 0 AND absent == 99') == []
+            assert ids('(' * 800 + 'NOT (id > 2 OR id == 1)' + ')' * 800) == [2]
+            for expr, error in [('id ==', ValueError), ('id IN [1,]', ValueError), ('absent == 2', KeyError)]:
+                try:
+                    ids(expr)
+                except error:
+                    pass
+                else:
+                    raise AssertionError(f"unexpectedly accepted: {expr}")
+
+        def test_grouped_aggregates():
+            expr = 'state IN ["paid", "open"]'
+            assert aggregate(ROWS, expr, "group", "count") == {"a": 2, "b": 1}
+            assert aggregate(ROWS, expr, "group", "sum") == {"a": 26, "b": 4}
+            assert aggregate(ROWS, expr, "group", "avg") == {"a": 13, "b": 4}
+            assert aggregate([{"id": 1, "group": "a"}], 'id == 1', "group", "count") == {"a": 1}
+            assert aggregate(ROWS, 'id < 0', "group", "sum") == {}
+            try:
+                aggregate(ROWS, expr, "group", "max")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("unknown aggregate accepted")
+  - type: format_check
+    id: final-ack
+    required: true
+    config:
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required: [phase, status]
+        additionalProperties: false
+        properties:
+          phase: {type: integer, const: 3}
+          status: {const: verified}

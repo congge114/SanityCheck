@@ -10,6 +10,7 @@ from typing import Any
 from core.events import EventBus
 from core.models import BenchmarkCase, BenchmarkReport, BenchmarkSuite, CaseResult, VisionCaptchaValidatorSpec
 from probe.captcha_gen import write_captcha_png
+from probe.case_generator import CaseTemplateEngine, resolve_seed
 from probe.codex_runner import (
     CodexTurnOutput, SandboxContext, case_path_parts, file_sha256, safe_resolve_under_sandbox,
 )
@@ -61,8 +62,10 @@ class BenchmarkEngine:
     async def run_suite(
         self, suite: BenchmarkSuite, run_id: str, codex_model: str | None = None,
         cancel_event: asyncio.Event | None = None, *, reasoning_effort: str | None = None,
+        seed: int | None = None,
     ) -> BenchmarkReport:
         started = perf_counter()
+        run_seed = resolve_seed(seed)
         cli = self.codex_runner.cli_info or await self.codex_runner.detect_cli()
         if not cli.available:
             await self.event_bus.log("error", "benchmark", redact_secrets(
@@ -73,6 +76,7 @@ class BenchmarkEngine:
                 codex_version=cli.version, total_duration_ms=(perf_counter() - started) * 1000,
                 reasoning_effort=reasoning_effort,
                 agent_id=self.codex_runner.agent_id,
+                seed=run_seed,
             )
 
         results: list[CaseResult] = []
@@ -81,6 +85,8 @@ class BenchmarkEngine:
         for index, case in enumerate(suite.cases, start=1):
             if cancel_event is not None and cancel_event.is_set():
                 break
+            if case.generator is not None:
+                case, _ = CaseTemplateEngine.materialize_case(case, run_seed)
             await self.event_bus.publish("benchmark.case_started", {
                 "index": index, "total": total, "case_id": case.id, "title": case.title,
                 "category": case.category,
@@ -109,13 +115,14 @@ class BenchmarkEngine:
             median_reasoning_duration_ms=median(result.reasoning_duration_ms for result in results)
             if results else 0.0,
             agent_id=self.codex_runner.agent_id,
+            seed=run_seed,
         )
 
     async def _run_case(
         self, case: BenchmarkCase, run_id: str, codex_model: str | None,
         cancel_event: asyncio.Event | None, reasoning_effort: str | None = None,
     ) -> CaseResult:
-        result = CaseResult(case_id=case.id, title=case.title, category=case.category, status="error")
+        result = CaseResult(case_id=case.id, title=case.title, category=case.category, status="error", turns_count=0)
         started = perf_counter()
         options = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
         secret_pattern: re.Pattern[str] | None = None
@@ -158,6 +165,7 @@ class BenchmarkEngine:
                         }, run_id)
 
                     turn_options = {**options, "image_paths": image_paths} if turn == 1 and image_paths else options
+                    result.turns_count += 1
                     output = await self.codex_runner.execute_turn(
                         prompt, sandbox.sandbox_dir, sandbox_mode, codex_model=codex_model,
                         thread_id=result.codex_thread_id, cancel_event=cancel_event,
@@ -220,6 +228,9 @@ class BenchmarkEngine:
                     pending.cancel()
             await asyncio.gather(*(entry for entry in (task, cancel) if entry), return_exceptions=True)
             result.duration_ms = (perf_counter() - started) * 1000
+            result.reasoning_density = result.reasoning_events_count / max(1, result.turns_count)
+            if result.turns_count and result.duration_ms > 0:
+                result.tokens_per_sec = (result.input_tokens + result.output_tokens) * 1000 / result.duration_ms
             if result.codex_thread_id is not None:
                 self.codex_runner.close_session(result.codex_thread_id)
             result.codex_thread_id = redact(result.codex_thread_id)

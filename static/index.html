@@ -155,6 +155,12 @@
                     <p class="bad" style="font-size: 11px;" x-show="agent !== 'openai_api' && choosingManualModel && manualModel && !modelValid">
                         模型 ID 须以字母或数字开头
                     </p>
+                    <label class="side-field">
+                        <span>固定种子（A/B 对比）</span>
+                        <input class="control mono" type="text" inputmode="numeric" maxlength="10" x-model.trim="seedInput"
+                               :aria-invalid="!seedValid" placeholder="留空则每次随机" autocomplete="off">
+                        <span class="bad" x-show="!seedValid">输入 0 至 2147483647 的整数</span>
+                    </label>
                 </div>
             </section>
 
@@ -174,6 +180,7 @@
                                 <span class="suite-nav-dot" aria-hidden="true"></span>
                                 <span class="suite-nav-name" x-text="suite.is_builtin ? tierName(suite.tier) : suite.name"></span>
                                 <span class="chip info" x-show="suite.id === 'standard' && suite.is_builtin">推荐</span>
+                                <span class="chip warn" x-show="suite.id === 'ultra' && suite.is_builtin">极限</span>
                                 <span class="chip dim" x-show="!suite.is_builtin">自定义</span>
                             </span>
                             <span class="suite-nav-meta mono">
@@ -231,7 +238,7 @@
                         <span x-text="probing ? '测量中…' : '仅测网络'"></span>
                     </button>
                     <button class="btn" :class="activeId ? 'btn-danger' : 'btn-primary'" type="button"
-                            :disabled="starting || cancelling || (!activeId && (probing || !currentSuite || !modelValid))" @click="startRun()">
+                            :disabled="starting || cancelling || (!activeId && (probing || !currentSuite || !modelValid || !seedValid))" @click="startRun()">
                         <svg class="icon"><use :href="activeId ? '#i-stop' : '#i-zap'"/></svg>
                         <span x-text="cancelling ? '正在中止…' : starting ? '启动中…' : activeId ? '中止诊断' : '一键全量诊断'"></span>
                     </button>
@@ -278,6 +285,11 @@
                                 <span class="chip" :class="statusTone(record?.status)" x-text="statusLabel(record?.status)"></span>
                             </div>
                         </header>
+
+                        <div class="result-seed" x-show="runSeed !== null">
+                            <span class="mono" x-text="'Seed ' + runSeed"></span>
+                            <button class="btn btn-xs btn-ghost" type="button" @click="reuseSeed()">复用此种子</button>
+                        </div>
 
                         <div class="result-error bad" x-show="record?.status === 'failed'" role="alert">
                             <strong>诊断失败</strong>
@@ -545,6 +557,9 @@
                                             <span>Reasoning Tokens <b class="mono" x-text="count(result.reasoning_tokens)"></b></span>
                                             <span>思考字数 <b class="mono" x-text="count(result.reasoning_chars)"></b></span>
                                             <span>思考事件 <b class="mono" x-text="count(result.reasoning_events_count)"></b></span>
+                                            <span>Turns <b class="mono" x-text="count(result.turns_count)"></b></span>
+                                            <span>吞吐 <b class="mono" x-text="result.tokens_per_sec == null ? '—' : fmt(result.tokens_per_sec, 1) + ' tok/s'"></b></span>
+                                            <span>Reasoning/Turn <b class="mono" x-text="fmt(result.reasoning_density, 2)"></b></span>
                                             <span class="chip warn" x-show="result.reasoning_bypass_warning">疑似跳过思考</span>
                                         </div>
                                         <p class="bad" x-show="result.error_message" x-text="result.error_message"></p>
@@ -586,6 +601,7 @@
                                     <option value="lite">Lite</option>
                                     <option value="standard">Standard</option>
                                     <option value="deep">Deep</option>
+                                    <option value="ultra">Ultra</option>
                                     <option value="custom">Custom</option>
                                     <option value="network">纯网络</option>
                                 </select>

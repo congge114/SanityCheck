@@ -251,7 +251,7 @@ svg { vertical-align: middle; }
 .side-field-head { display: flex; align-items: center; justify-content: space-between; }
 
 /* Suite List */
-.suite-nav { display: grid; gap: 4px; }
+.suite-nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 124px), 1fr)); gap: 4px; }
 .suite-nav-item {
     width: 100%;
     text-align: left;
@@ -974,6 +974,16 @@ details[open] > summary .chevron { transform: rotate(180deg); }
     color: var(--text-muted);
 }
 .case-metrics b { color: var(--text-primary); font-weight: 600; }
+.result-seed {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding: 5px 16px;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    border-bottom: 1px solid var(--border-hairline);
+}
 .validator {
     border-top: 1px solid var(--border-hairline);
     padding-top: 8px;
@@ -1186,7 +1196,6 @@ dialog::backdrop {
         border-right: 0;
         border-bottom: 1px solid var(--border-glass);
     }
-    .suite-nav { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
     .score-top { grid-template-columns: 1fr; }
     .score-kpi { border-right: 0; border-bottom: 1px solid var(--border-hairline); padding-right: 0; padding-bottom: 12px; }
 }

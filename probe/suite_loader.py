@@ -16,9 +16,10 @@ from core.models import (
     UnitTestValidatorSpec, VisionCaptchaValidatorSpec,
 )
 from core.paths import get_builtin_suites_dir, get_custom_suites_dir, get_suites_dir
+from probe.case_generator import CaseTemplateEngine
 from probe.codex_runner import case_path_parts, safe_resolve_under_sandbox, sandbox_path_parts
 
-_BUILTINS = ("lite", "standard", "deep")
+_BUILTINS = ("lite", "standard", "deep", "ultra")
 _RESERVED = {*_BUILTINS, "template"}
 _EXTENSIONS = {".yaml", ".yml", ".json"}
 _MAX_BYTES = 2 * 1024 * 1024
@@ -75,6 +76,11 @@ def _check_cases(suite: BenchmarkSuite) -> None:
         if case.id in case_ids:
             errors.append({"path": [*path, "id"], "message": "Duplicate case ID"})
         case_ids.add(case.id)
+        if case.generator is not None:
+            try:
+                CaseTemplateEngine.materialize_case(case, 0)
+            except ValueError as exc:
+                errors.append({"path": [*path, "generator"], "message": str(exc)})
         fixture_files = set()
         fixture_parents = set()
         for fixture_index, fixture in enumerate(case.fixtures):

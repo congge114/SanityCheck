@@ -26,9 +26,9 @@ def test_builtin_suites_and_template(tmp_data_dir: Path) -> None:
     loader = SuiteLoader()
     suites = loader.list_all_suites()
     assert [(suite.id, len(suite.cases), suite.metadata.detection_confidence) for suite in suites] == [
-        ("lite", 3, 0.78), ("standard", 5, 0.91), ("deep", 9, 0.97),
+        ("lite", 3, 0.78), ("standard", 5, 0.91), ("deep", 9, 0.97), ("ultra", 5, 0.99),
     ]
-    for suite in suites:
+    for suite in suites[:3]:
         case, = (case for case in suite.cases if case.id == "state-aliasing-micro")
         assert (case.category, case.sandbox_mode, case.weight) == ("reasoning", "read-only", 0.8)
         validator, = case.validators
@@ -36,7 +36,7 @@ def test_builtin_suites_and_template(tmp_data_dir: Path) -> None:
         assert validator.config.forbid_markdown_fences
         assert validator.config.must_match_regex == [r"^\s*406\s*$"]
         assert (validator.config.max_lines, validator.config.max_chars) == (1, 10)
-    vision = suites[-1].cases[-1]
+    vision = suites[2].cases[-1]
     assert (vision.id, vision.category, vision.sandbox_mode) == ("vision-captcha-probe", "multimodal", "read-only")
     captcha, = vision.validators
     assert isinstance(captcha, VisionCaptchaValidatorSpec)

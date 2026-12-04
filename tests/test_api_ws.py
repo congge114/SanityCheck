@@ -137,7 +137,7 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
     assert client.put("/api/config", json={"codex_model": "test-model"}).json()["codex_model"] == "test-model"
     assert client.get("/api/config").json()["notifications_enabled"] is False
     assert client.put("/api/config", json={"sniffer_port": -1}).status_code == 422
-    assert [suite["id"] for suite in client.get("/api/suites").json()] == ["lite", "standard", "deep"]
+    assert [suite["id"] for suite in client.get("/api/suites").json()] == ["lite", "standard", "deep", "ultra"]
     assert client.get("/api/suites/deep").json()["tier"] == "deep"
     assert client.get("/api/suites/missing").status_code == 404
     assert client.delete("/api/suites/lite").status_code == 403

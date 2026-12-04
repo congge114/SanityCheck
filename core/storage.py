@@ -84,6 +84,7 @@ class StorageManager:
             },
             "diagnostic_runs": {
                 "agent_id": "TEXT DEFAULT 'codex'",
+                "seed": "INTEGER",
                 "reasoning_effort": "TEXT", "total_reasoning_tokens": "INTEGER DEFAULT 0",
                 "median_reasoning_duration_ms": "REAL", "reasoning_bypass_count": "INTEGER DEFAULT 0",
             },
@@ -105,6 +106,7 @@ class StorageManager:
         values = {
             "run_id": record.run_id,
             "agent_id": record.agent_id,
+            "seed": record.seed,
             "status": record.status,
             "started_at": _timestamp(record.started_at),
             "completed_at": _timestamp(record.completed_at),
@@ -142,12 +144,12 @@ class StorageManager:
                     run_id, status, started_at, completed_at, suite_id, tier, codex_model,
                     sanity_score, ip_score, bench_score, latency_score, median_case_duration_ms,
                     attribution_code, payload_json, reasoning_effort, total_reasoning_tokens,
-                    median_reasoning_duration_ms, reasoning_bypass_count, agent_id
+                    median_reasoning_duration_ms, reasoning_bypass_count, agent_id, seed
                 ) VALUES (
                     :run_id, :status, :started_at, :completed_at, :suite_id, :tier, :codex_model,
                     :sanity_score, :ip_score, :bench_score, :latency_score, :median_case_duration_ms,
                     :attribution_code, :payload_json, :reasoning_effort, :total_reasoning_tokens,
-                    :median_reasoning_duration_ms, :reasoning_bypass_count, :agent_id
+                    :median_reasoning_duration_ms, :reasoning_bypass_count, :agent_id, :seed
                 )
                 ON CONFLICT(run_id) DO UPDATE SET
                     status=excluded.status, started_at=excluded.started_at,
@@ -159,7 +161,8 @@ class StorageManager:
                     attribution_code=excluded.attribution_code, payload_json=excluded.payload_json,
                     reasoning_effort=excluded.reasoning_effort, total_reasoning_tokens=excluded.total_reasoning_tokens,
                     median_reasoning_duration_ms=excluded.median_reasoning_duration_ms,
-                    reasoning_bypass_count=excluded.reasoning_bypass_count, agent_id=excluded.agent_id
+                    reasoning_bypass_count=excluded.reasoning_bypass_count, agent_id=excluded.agent_id,
+                    seed=excluded.seed
             """, values)
             await db.execute("DELETE FROM case_results WHERE run_id = ?", (record.run_id,))
             await db.executemany("""
@@ -219,7 +222,7 @@ class StorageManager:
             rows = await db.execute_fetchall(f"""
                 SELECT run_id, status, started_at, completed_at, suite_id, tier, codex_model,
                        sanity_score, ip_score, bench_score, latency_score, median_case_duration_ms,
-                       attribution_code, agent_id
+                       attribution_code, agent_id, seed
                 FROM diagnostic_runs {where}
                 ORDER BY started_at DESC, run_id DESC LIMIT ? OFFSET ?
             """, (*params, max(0, limit), max(0, offset)))

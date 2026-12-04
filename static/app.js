@@ -35,6 +35,7 @@ const TIERS = {
     lite: ["Lite", "快速检查输出与基础算法"],
     standard: ["Standard", "评测结构化推理、修复与工具调用"],
     deep: ["Deep", "覆盖不变量、压力测试与多轮约束"],
+    ultra: ["Ultra", "参数化账本、并发、增量图与三轮约束"],
     custom: ["Custom", "自定义题库"],
 };
 const CAPS = {
@@ -117,6 +118,7 @@ window.sanityDashboard = function () {
         agent: "codex", historyAgent: "codex", agents: [], agentCatalogs: {}, clearApiKey: false,
         codexModels: [], detectedModel: null, detectedEffort: null, refreshingModels: false,
         selectedModel: "", manualModel: "", reasoningEffort: "",
+        seedInput: "",
         suites: [], selectedSuite: "standard", suiteDetails: Object.create(null), suiteError: "", suiteNotice: "",
         importErrors: [], uploading: false, dragging: false, pendingDelete: null,
         activeId: null, liveRecord: null, liveNetwork: null, liveCases: [], progress: null,
@@ -170,6 +172,10 @@ window.sanityDashboard = function () {
         },
         get ip() { return this.network?.ippure; },
         get score() { return this.record?.sanity_result; },
+        get runSeed() { return this.record?.seed ?? this.record?.benchmark_report?.seed ?? null; },
+        get seedValid() {
+            return !this.seedInput || (/^\d{1,10}$/.test(this.seedInput) && Number(this.seedInput) <= 2147483647);
+        },
         get sessionPoisoning() {
             return Boolean(this.score?.session_poisoning_suspected
                 || this.score?.attribution_code === "SESSION_POISONING_SUSPECTED");
@@ -626,13 +632,14 @@ window.sanityDashboard = function () {
 
         async startRun() {
             if (this.activeId) return this.cancelRun();
-            if (this.starting || this.probing || !this.selectedSuite || !this.modelValid) return;
+            if (this.starting || this.probing || !this.selectedSuite || !this.modelValid || !this.seedValid) return;
             this.starting = true;
             this.notice = null;
             try {
                 const record = await api("/api/diagnostics/run", jsonRequest("POST", {
                     suite_id: this.selectedSuite, codex_model: this.effectiveModel, agent_id: this.agent,
                     reasoning_effort: this.supportsReasoning ? this.reasoningEffort || null : null,
+                    seed: this.seedInput ? Number(this.seedInput) : null,
                     run_network: true, force_refresh: this.forceRefresh,
                 }));
                 if (this.activeId !== record.run_id) this.attachRun(record.run_id, record);
@@ -642,6 +649,11 @@ window.sanityDashboard = function () {
             } finally {
                 this.starting = false;
             }
+        },
+        reuseSeed() {
+            if (this.runSeed === null) return;
+            this.seedInput = String(this.runSeed);
+            this.notify("已将本次种子填入固定种子，供下次诊断使用");
         },
 
         async cancelRun() {
