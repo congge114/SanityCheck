@@ -1,0 +1,96 @@
+schema_version: '1.0'
+id: lite
+name: 轻量诊断
+description: 检查严格输出与基础算法约束。
+tier: lite
+version: 1.0.0
+author: SanityCheck
+tags:
+- deterministic
+is_builtin: true
+metadata:
+  estimated_tokens: 3200
+  estimated_duration_sec: 35
+  detection_confidence: 0.78
+cases:
+- id: lite-order-total
+  title: 订单金额的严格 JSON
+  category: reasoning
+  sandbox_mode: read-only
+  prompt: |
+    计算订单金额。A 有 3 件、每件 125 分，B 有 2 件、每件 210 分。优惠只对 B 生效，每件减 30 分。
+    优惠后商品金额达到 700 分免运费，否则运费 45 分。不计税。
+    只输出一个 JSON 对象，键必须恰为 subtotal_cents（优惠前商品总额）、discount_cents（总优惠）、
+    shipping_cents（运费）、total_cents（实付），值均为整数。不要输出解释或 Markdown。
+  validators:
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - subtotal_cents
+        - discount_cents
+        - shipping_cents
+        - total_cents
+        additionalProperties: false
+        properties:
+          subtotal_cents:
+            type: integer
+            const: 795
+          discount_cents:
+            type: integer
+            const: 60
+          shipping_cents:
+            type: integer
+            const: 0
+          total_cents:
+            type: integer
+            const: 735
+- id: merge-intervals
+  title: 闭区间合并
+  category: algorithm
+  prompt: |
+    创建 solution.py 并实现 merge_intervals(intervals)。输入是任意顺序的 [start, end] 列表，
+    start <= end，可能为负整数。交叠区间（含端点相等）合并，相邻但不相交的整数区间不合并。
+    返回按起点升序排列的列表，每个区间也用列表表示。不要修改输入或返回输入元素的别名。
+    禁止导入 heapq 和 itertools，禁止 eval、exec。允许排序。
+  validators:
+  - type: ast_check
+    id: source
+    required: true
+    config:
+      target_file: solution.py
+      required_symbols:
+      - merge_intervals
+      forbidden_imports:
+      - heapq
+      - itertools
+      forbidden_calls:
+      - eval
+      - exec
+      forbidden_syntax:
+      - EvalExec
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        from solution import merge_intervals
+
+        def test_boundary():
+            assert merge_intervals([]) == []
+            assert merge_intervals([[-4,-1],[-1,2],[3,4],[6,6]]) == [[-4,2],[3,4],[6,6]]
+
+        def test_overlap_and_order():
+            assert merge_intervals([[8,10],[2,5],[1,3],[4,4],[8,10]]) == [[1,5],[8,10]]
+
+        def test_input_preserved():
+            data = [[6,8],[1,2]]
+            merged = merge_intervals(data)
+            merged[0][0] = 0
+            assert data == [[6,8],[1,2]]

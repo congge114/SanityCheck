@@ -1,0 +1,684 @@
+{
+  "$defs": {
+    "AstCheckConfig": {
+      "properties": {
+        "target_file": {
+          "default": "__stdout__",
+          "title": "Target File",
+          "type": "string"
+        },
+        "forbidden_imports": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Forbidden Imports",
+          "type": "array"
+        },
+        "forbidden_calls": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Forbidden Calls",
+          "type": "array"
+        },
+        "forbidden_syntax": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Forbidden Syntax",
+          "type": "array"
+        },
+        "required_symbols": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Required Symbols",
+          "type": "array"
+        },
+        "max_ast_nodes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Ast Nodes",
+          "minimum": 0
+        },
+        "max_function_lines": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Function Lines",
+          "minimum": 0
+        }
+      },
+      "title": "AstCheckConfig",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "AstValidatorSpec": {
+      "properties": {
+        "type": {
+          "const": "ast_check",
+          "title": "Type",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string",
+          "minLength": 1
+        },
+        "config": {
+          "$ref": "#/$defs/AstCheckConfig"
+        },
+        "weight": {
+          "default": 1.0,
+          "title": "Weight",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "config",
+        "required"
+      ],
+      "title": "AstValidatorSpec",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "BenchmarkCase": {
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "category": {
+          "title": "Category",
+          "type": "string"
+        },
+        "weight": {
+          "default": 1.0,
+          "title": "Weight",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "timeout_sec": {
+          "default": 90,
+          "title": "Timeout Sec",
+          "type": "integer",
+          "minimum": 1
+        },
+        "sandbox_mode": {
+          "default": "workspace-write",
+          "enum": [
+            "read-only",
+            "workspace-write"
+          ],
+          "title": "Sandbox Mode",
+          "type": "string"
+        },
+        "fixtures": {
+          "items": {
+            "$ref": "#/$defs/FixtureFile"
+          },
+          "title": "Fixtures",
+          "type": "array"
+        },
+        "prompt": {
+          "title": "Prompt",
+          "type": "string",
+          "minLength": 1
+        },
+        "follow_up_turns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Follow Up Turns",
+          "type": "array"
+        },
+        "validators": {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "ast_check": "#/$defs/AstValidatorSpec",
+                "format_check": "#/$defs/FormatValidatorSpec",
+                "sandbox_state": "#/$defs/SandboxStateValidatorSpec",
+                "unit_test": "#/$defs/UnitTestValidatorSpec"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/AstValidatorSpec"
+              },
+              {
+                "$ref": "#/$defs/UnitTestValidatorSpec"
+              },
+              {
+                "$ref": "#/$defs/FormatValidatorSpec"
+              },
+              {
+                "$ref": "#/$defs/SandboxStateValidatorSpec"
+              }
+            ]
+          },
+          "title": "Validators",
+          "type": "array",
+          "minItems": 1
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "category",
+        "prompt",
+        "validators"
+      ],
+      "title": "BenchmarkCase",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "FileContentAssertion": {
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "contains": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Contains",
+          "type": "array"
+        },
+        "not_contains": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Not Contains",
+          "type": "array"
+        },
+        "regex_match": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Regex Match",
+          "type": "array"
+        },
+        "json_path_equals": {
+          "additionalProperties": true,
+          "title": "Json Path Equals",
+          "type": "object"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "FileContentAssertion",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "FixtureFile": {
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "content": {
+          "title": "Content",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "title": "FixtureFile",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "FormatCheckConfig": {
+      "properties": {
+        "target": {
+          "default": "agent_message",
+          "title": "Target",
+          "type": "string"
+        },
+        "forbid_markdown_fences": {
+          "default": false,
+          "title": "Forbid Markdown Fences",
+          "type": "boolean"
+        },
+        "exact_json": {
+          "default": false,
+          "title": "Exact Json",
+          "type": "boolean"
+        },
+        "json_schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Json Schema"
+        },
+        "must_match_regex": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Must Match Regex",
+          "type": "array"
+        },
+        "must_not_match_regex": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Must Not Match Regex",
+          "type": "array"
+        },
+        "max_chars": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Chars",
+          "minimum": 0
+        },
+        "max_lines": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Lines",
+          "minimum": 0
+        }
+      },
+      "title": "FormatCheckConfig",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "FormatValidatorSpec": {
+      "properties": {
+        "type": {
+          "const": "format_check",
+          "title": "Type",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string",
+          "minLength": 1
+        },
+        "config": {
+          "$ref": "#/$defs/FormatCheckConfig"
+        },
+        "weight": {
+          "default": 1.0,
+          "title": "Weight",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "config",
+        "required"
+      ],
+      "title": "FormatValidatorSpec",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "SandboxStateConfig": {
+      "properties": {
+        "files_must_exist": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Files Must Exist",
+          "type": "array"
+        },
+        "files_must_not_exist": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Files Must Not Exist",
+          "type": "array"
+        },
+        "files_must_be_unchanged": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Files Must Be Unchanged",
+          "type": "array"
+        },
+        "max_modified_files": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Modified Files",
+          "minimum": 0
+        },
+        "file_content_assertions": {
+          "items": {
+            "$ref": "#/$defs/FileContentAssertion"
+          },
+          "title": "File Content Assertions",
+          "type": "array"
+        }
+      },
+      "title": "SandboxStateConfig",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "SandboxStateValidatorSpec": {
+      "properties": {
+        "type": {
+          "const": "sandbox_state",
+          "title": "Type",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string",
+          "minLength": 1
+        },
+        "config": {
+          "$ref": "#/$defs/SandboxStateConfig"
+        },
+        "weight": {
+          "default": 1.0,
+          "title": "Weight",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "config",
+        "required"
+      ],
+      "title": "SandboxStateValidatorSpec",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "SuiteMetadata": {
+      "properties": {
+        "estimated_tokens": {
+          "title": "Estimated Tokens",
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_duration_sec": {
+          "title": "Estimated Duration Sec",
+          "type": "integer",
+          "minimum": 0
+        },
+        "detection_confidence": {
+          "maximum": 0.99,
+          "minimum": 0.5,
+          "title": "Detection Confidence",
+          "type": "number"
+        }
+      },
+      "required": [
+        "estimated_tokens",
+        "estimated_duration_sec",
+        "detection_confidence"
+      ],
+      "title": "SuiteMetadata",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "UnitTestConfig": {
+      "properties": {
+        "test_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test Code"
+        },
+        "test_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test File"
+        },
+        "timeout_sec": {
+          "default": 15,
+          "title": "Timeout Sec",
+          "type": "integer",
+          "minimum": 1
+        },
+        "execution_time_limit_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Execution Time Limit Ms",
+          "minimum": 0
+        },
+        "pass_threshold": {
+          "default": 1.0,
+          "title": "Pass Threshold",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "title": "UnitTestConfig",
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "test_code"
+          ],
+          "properties": {
+            "test_code": {
+              "type": "string"
+            },
+            "test_file": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "required": [
+            "test_file"
+          ],
+          "properties": {
+            "test_file": {
+              "type": "string"
+            },
+            "test_code": {
+              "type": "null"
+            }
+          }
+        }
+      ]
+    },
+    "UnitTestValidatorSpec": {
+      "properties": {
+        "type": {
+          "const": "unit_test",
+          "title": "Type",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string",
+          "minLength": 1
+        },
+        "config": {
+          "$ref": "#/$defs/UnitTestConfig"
+        },
+        "weight": {
+          "default": 1.0,
+          "title": "Weight",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "config",
+        "required"
+      ],
+      "title": "UnitTestValidatorSpec",
+      "type": "object",
+      "additionalProperties": false
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "id": {
+      "title": "Id",
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "description": {
+      "title": "Description",
+      "type": "string"
+    },
+    "tier": {
+      "enum": [
+        "lite",
+        "standard",
+        "deep",
+        "custom"
+      ],
+      "title": "Tier",
+      "type": "string"
+    },
+    "version": {
+      "default": "1.0.0",
+      "title": "Version",
+      "type": "string"
+    },
+    "author": {
+      "default": "SanityCheck",
+      "title": "Author",
+      "type": "string"
+    },
+    "tags": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Tags",
+      "type": "array"
+    },
+    "is_builtin": {
+      "default": false,
+      "title": "Is Builtin",
+      "type": "boolean"
+    },
+    "metadata": {
+      "$ref": "#/$defs/SuiteMetadata"
+    },
+    "cases": {
+      "items": {
+        "$ref": "#/$defs/BenchmarkCase"
+      },
+      "title": "Cases",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "description",
+    "tier",
+    "metadata",
+    "cases"
+  ],
+  "title": "BenchmarkSuite",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sanitycheck.invalid/suites/schema-1.0.json",
+  "additionalProperties": false
+}

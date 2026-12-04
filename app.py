@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from api.routes import AppServices, router as api_router
+from api.ws import router as ws_router
+from core.paths import get_data_dir, get_static_dir
+from probe.codex_runner import CodexRunner
+from probe.network import NetworkProbe
+
+
+def create_app(
+    data_dir: Path | None = None, codex_runner: CodexRunner | None = None, network_probe: NetworkProbe | None = None,
+) -> FastAPI:
+    services = AppServices(get_data_dir(data_dir), codex_runner, network_probe)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        await services.initialize()
+        try:
+            yield
+        finally:
+            await services.close()
+
+    app = FastAPI(title="SanityCheck", lifespan=lifespan)
+    app.state.services = services
+    app.include_router(api_router)
+    app.include_router(ws_router)
+
+    static_dir = get_static_dir()
+    index = static_dir / "index.html"
+    if static_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def home() -> Response:
+        if index.is_file():
+            return FileResponse(index)
+        return HTMLResponse(
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>SanityCheck</title>'
+            '<main><h1>SanityCheck</h1><p>本地诊断服务已就绪。</p><a href="/docs">API 文档</a></main></html>'
+        )
+
+    return app

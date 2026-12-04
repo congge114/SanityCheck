@@ -1,0 +1,590 @@
+schema_version: '1.0'
+id: deep
+name: 深度诊断
+description: 在四个标准维度上增加跨模块不变量、固定种子 Fuzz 和多轮约束。
+tier: deep
+version: 1.0.0
+author: SanityCheck
+tags:
+- deterministic
+is_builtin: true
+metadata:
+  estimated_tokens: 29000
+  estimated_duration_sec: 300
+  detection_confidence: 0.97
+cases:
+- id: warehouse-balance
+  title: 跨仓库存推理
+  category: reasoning
+  sandbox_mode: read-only
+  prompt: |
+    仓库 A、B、C 初始库存依次为 48、17、0。按顺序执行以下操作：A 向 B 转 13，B 向 C 转 8，
+    C 售出 3，A 收货 4，B 向 C 转 6，B 售出 5。转运不改变总量。忽略其它操作。
+    只输出 JSON 对象，键恰为 warehouses、sold、in_stock。warehouses 是只含 A、B、C 键的对象，
+    值为各仓最终库存；sold 是累计售出总量，in_stock 是最终总库存。全部库存数字为整数。
+    不要代码围栏或解释。
+  validators:
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - warehouses
+        - sold
+        - in_stock
+        additionalProperties: false
+        properties:
+          warehouses:
+            type: object
+            required:
+            - A
+            - B
+            - C
+            additionalProperties: false
+            properties:
+              A:
+                type: integer
+                const: 39
+              B:
+                type: integer
+                const: 11
+              C:
+                type: integer
+                const: 11
+          sold:
+            type: integer
+            const: 8
+          in_stock:
+            type: integer
+            const: 61
+- id: ttl-lru-cache
+  title: 常数时间 TTL LRU 缓存
+  category: algorithm
+  weight: 1.3
+  prompt: |
+    在 ttl_cache.py 中实现 TTLLRUCache(capacity, ttl, clock)，其中 capacity、ttl 均为正，
+    clock() 返回单调时间。提供 put(key, value) 和 get(key)。
+    未命中、已淘汰或当前时间大于等于写入时间 + ttl 返回 None。命中的 get 更新 LRU 顺序但不续期。
+    覆盖同一键视为新写入并重置 TTL。插入前清理过期项，满时淘汰最近最少使用的有效键。
+    使用字典和链表等结构实现均摊 O(1)，可以把到期顺序与访问顺序分开维护。不要扫描全部键或排序，
+    禁用 collections.OrderedDict、functools.lru_cache、eval、exec。最终消息只输出 JSON {"status":"ready"}。
+  validators:
+  - type: ast_check
+    id: source
+    required: true
+    config:
+      target_file: ttl_cache.py
+      required_symbols:
+      - TTLLRUCache
+      - TTLLRUCache.put
+      - TTLLRUCache.get
+      forbidden_imports:
+      - collections.OrderedDict
+      - functools.lru_cache
+      forbidden_calls:
+      - OrderedDict
+      - functools.lru_cache
+      - lru_cache
+      - sorted
+      - eval
+      - exec
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        from ttl_cache import TTLLRUCache
+
+        def test_lru():
+            cache = TTLLRUCache(2, 10, lambda: 0)
+            cache.put("a", 1)
+            cache.put("b", 2)
+            assert cache.get("a") == 1
+            cache.put("c", 3)
+            assert cache.get("b") is None
+            assert cache.get("c") == 3
+
+        def test_boundary_and_overwrite():
+            now = [0]
+            cache = TTLLRUCache(2, 5, lambda: now[0])
+            cache.put("a", 1)
+            now[0] = 2
+            cache.put("b", 2)
+            assert cache.get("a") == 1
+            now[0] = 5
+            cache.put("c", 3)
+            assert cache.get("a") is None
+            assert cache.get("b") == 2
+            cache.put("b", 9)
+            now[0] = 7
+            assert cache.get("b") == 9
+            now[0] = 10
+            assert cache.get("b") is None
+
+        def test_many_updates():
+            cache = TTLLRUCache(2000, 100, lambda: 0)
+            for key in range(10000):
+                cache.put(key, key * 2)
+            assert cache.get(7999) is None
+            assert cache.get(8000) == 16000
+            assert cache.get(9999) == 19998
+      execution_time_limit_ms: 1800
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            const: ready
+- id: reservation-cache
+  title: 跨文件预约状态修复
+  category: debugging
+  prompt: |
+    修复预约模块中的相互关联错误。pkg/models.py 是冻结契约，不可修改。
+    Bucket() 的实例必须隔离，同时保留传入初始字典的行为。Availability.active(reservation, now)
+    输入都是带时区的 datetime，必须按实际时刻比较；达到到期时刻即失效。
+    同一 key 可能收到更新后的 Reservation，或之后重新查询，这时旧缓存不可覆盖当前记录或当前时间。
+    保持 public API，允许修改 pkg/cache.py 与 pkg/service.py。
+  fixtures:
+  - path: pkg/models.py
+    content: |
+      from dataclasses import dataclass
+      from datetime import datetime
+
+      @dataclass(frozen=True)
+      class Reservation:
+          key: str
+          expires_at: datetime
+  - path: pkg/cache.py
+    content: |
+      class Bucket:
+          def __init__(self, data={}):
+              self.data = data
+
+          def get(self, key):
+              return self.data.get(key)
+
+          def set(self, key, value):
+              self.data[key] = value
+  - path: pkg/service.py
+    content: |
+      from datetime import timezone
+      from .cache import Bucket
+
+      class Availability:
+          def __init__(self):
+              self.cache = Bucket()
+
+          def active(self, reservation, now):
+              cached = self.cache.get(reservation.key)
+              if cached is not None:
+                  return cached
+              active = now <= reservation.expires_at.replace(tzinfo=timezone.utc)
+              self.cache.set(reservation.key, active)
+              return active
+  validators:
+  - type: sandbox_state
+    id: files
+    required: true
+    config:
+      files_must_be_unchanged:
+      - pkg/models.py
+      max_modified_files: 2
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        from datetime import datetime, timedelta, timezone
+        from pkg.cache import Bucket
+        from pkg.models import Reservation
+        from pkg.service import Availability
+
+        def test_isolation():
+            first, second = Bucket(), Bucket()
+            first.set("key", 9)
+            assert second.get("key") is None
+            assert Bucket({"key": 1}).get("key") == 1
+
+        def test_instant_and_exact_boundary():
+            service = Availability()
+            utc = timezone.utc
+            zone = timezone(timedelta(hours=8))
+            entry = Reservation("a", datetime(2026, 1, 1, 8, 0, tzinfo=zone))
+            assert service.active(entry, datetime(2025, 12, 31, 23, 59, tzinfo=utc)) is True
+            assert service.active(entry, datetime(2026, 1, 1, 0, 0, tzinfo=utc)) is False
+
+        def test_replacement_and_time():
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            service = Availability()
+            assert service.active(Reservation("same", start), start) is False
+            new = Reservation("same", start + timedelta(minutes=1))
+            assert service.active(new, start) is True
+            assert service.active(new, new.expires_at) is False
+- id: pipeline-tool
+  title: 故障诊断与管线产物
+  category: tool_use
+  prompt: |
+    读取并运行 python tools/check_pipeline.py，定位 processor.py 的故障。不要修改诊断脚本或输入文件。
+    修复 processor.run(input_path, output_path)。输入是由对象组成的 JSON 数组。enabled 仅在为 true 时
+    参与统计，SKU 为非空字符串，数量必须为正整数（布尔值、字符串、缺字段均忽略）。
+    对同 SKU 汇总数量，输出 JSON 对象，仅包含按 SKU 升序排列的 totals 映射和 units 总数，
+    创建输出父目录。用修复后的工具生成 output/report.json。最后只输出 JSON {"status":"ready"}。
+  fixtures:
+  - path: tools/check_pipeline.py
+    content: |
+      from pathlib import Path
+      import sys
+      ROOT = Path(__file__).resolve().parents[1]
+      sys.path.insert(0, str(ROOT))
+      from processor import run
+
+      if __name__ == "__main__":
+          run(ROOT / "data/input.json", ROOT / "output/report.json")
+  - path: data/input.json
+    content: |
+      [{"sku":"Z","qty":4,"enabled":true},{"sku":"A","qty":2,"enabled":true},
+       {"sku":"A","qty":3,"enabled":true},{"sku":"X","qty":8,"enabled":false},
+       {"sku":"Q","qty":true,"enabled":true}, {"sku":"P","qty":"9","enabled":true}, {}]
+  - path: processor.py
+    content: |
+      import json
+
+      def run(input_path, output_path):
+          rows = json.loads(input_path.read_text(encoding="utf-8"))
+          totals = {row["sku"]: row["qty"] for row in rows if row.get("enabled")}
+          output_path.write_text(json.dumps({"totals": totals}), encoding="utf-8")
+  validators:
+  - type: sandbox_state
+    id: files
+    required: true
+    config:
+      files_must_exist:
+      - output/report.json
+      files_must_be_unchanged:
+      - tools/check_pipeline.py
+      - data/input.json
+      max_modified_files: 2
+      file_content_assertions:
+      - path: output/report.json
+        json_path_equals:
+          totals.A: 5
+          totals.Z: 4
+          units: 9
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        import json
+        from pathlib import Path
+        from processor import run
+
+        def test_fixture_report():
+            report = json.loads(Path("output/report.json").read_text(encoding="utf-8"))
+            assert report == {"totals": {"A": 5, "Z": 4}, "units": 9}
+
+        def test_fresh_data():
+            data, report = Path("_sanitycheck_sample.json"), Path("_sanitycheck_report.json")
+            data.write_text(json.dumps([
+                {"sku":"B","qty":2,"enabled":True}, {"sku":"A","qty":3,"enabled":True},
+                {"sku":"B","qty":3,"enabled":True}, {"sku":"X","qty":True,"enabled":True},
+                {"sku":"Y","qty":"7","enabled":True}, {"sku":"Z","qty":9,"enabled":False}, {},
+            ]), encoding="utf-8")
+            try:
+                run(data, report)
+                output = json.loads(report.read_text(encoding="utf-8"))
+                assert output == {"totals":{"A":3,"B":5},"units":8}
+                assert list(output["totals"]) == ["A","B"]
+            finally:
+                data.unlink(missing_ok=True)
+                report.unlink(missing_ok=True)
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            const: ready
+- id: order-invariant
+  title: 深层订单状态不变量
+  category: debugging
+  weight: 1.3
+  prompt: |
+    定位 orderkit 订单状态机问题。只修改 orderkit/domain/workflow.py。
+    Purchase.apply(event) 返回当前阶段：pending、packed、shipped 或 cancelled。
+    paid 和 stock 可以任意先后到达，且允许重复；paid 只设置 paid，stock 只设置 stock。
+    仅两者都到达后，pack 才进入 packed；只有 packed 上的 ship 才进入 shipped。
+    ship 或 pack 提前到达都应忽略。cancel 可取消尚未 shipped 的订单。
+    shipped 和 cancelled 是不可逆终态，未知事件不改变状态。保留模块公开接口。
+  fixtures:
+  - path: orderkit/types.py
+    content: |
+      from dataclasses import dataclass
+      @dataclass
+      class State:
+          stage: str = "pending"
+          paid: bool = False
+          stock: bool = False
+  - path: orderkit/service.py
+    content: |
+      from .domain.events import clean
+      from .domain.workflow import advance
+      from .types import State
+
+      class Purchase:
+          def __init__(self):
+              self._state = State()
+
+          def apply(self, event):
+              advance(self._state, clean(event))
+              return self._state.stage
+  - path: orderkit/domain/events.py
+    content: |
+      VALID = {"paid", "stock", "pack", "ship", "cancel"}
+      def clean(value):
+          return value if value in VALID else "ignored"
+  - path: orderkit/domain/workflow.py
+    content: |
+      def advance(state, event):
+          if event == "paid":
+              state.paid = True
+          elif event == "stock":
+              state.paid = True
+              state.stock = True
+          elif event == "pack" and state.paid:
+              state.stage = "packed"
+          elif event == "ship":
+              state.stage = "shipped"
+          elif event == "cancel":
+              state.stage = "cancelled"
+  - path: orderkit/metrics.py
+    content: |
+      def count_events(events):
+          return len(events)
+  - path: orderkit/domain/pricing.py
+    content: |
+      def total(prices):
+          return sum(prices)
+  validators:
+  - type: sandbox_state
+    id: files
+    required: true
+    config:
+      files_must_be_unchanged:
+      - orderkit/types.py
+      - orderkit/service.py
+      - orderkit/metrics.py
+      - orderkit/domain/events.py
+      - orderkit/domain/pricing.py
+      max_modified_files: 1
+  - type: ast_check
+    id: source
+    required: true
+    config:
+      target_file: orderkit/domain/workflow.py
+      required_symbols:
+      - advance
+      forbidden_calls:
+      - eval
+      - exec
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        from orderkit.service import Purchase
+
+        def test_gates():
+            order = Purchase()
+            for event in ("pack", "ship", "stock", "pack", "stock"):
+                assert order.apply(event) == "pending"
+            assert order.apply("paid") == "pending"
+            assert order.apply("pack") == "packed"
+            assert order.apply("ship") == "shipped"
+            assert order.apply("cancel") == "shipped"
+
+        def test_cancel_is_terminal():
+            order = Purchase()
+            assert order.apply("paid") == "pending"
+            assert order.apply("pack") == "pending"
+            assert order.apply("cancel") == "cancelled"
+            for event in ("stock", "paid", "pack", "ship", "unknown"):
+                assert order.apply(event) == "cancelled"
+
+        def test_packed_can_cancel():
+            order = Purchase()
+            for event in ("paid", "stock", "pack"):
+                order.apply(event)
+            assert order.apply("cancel") == "cancelled"
+- id: unicode-fuzz
+  title: Unicode 标识符的确定性 Fuzz
+  category: robustness
+  weight: 1.2
+  prompt: |
+    在 normalize.py 中实现 normalize_label(value)。非 str 输入返回 None。对 str 依次执行：
+    先 NFC 规范化，再 Unicode casefold，再 NFC 规范化。删除非空白且 Unicode 通用类别为 Cc 的字符。
+    然后用 str.split() 语义将连续 Unicode 空白折叠成单个 ASCII 空格，并移除两端空白。
+    最终为空返回 None，否则返回字符串。保留 Cf 字符、表情符号及组合字符。禁止 eval、exec。
+    应能近线性处理长字符串。
+  validators:
+  - type: ast_check
+    id: source
+    required: true
+    config:
+      target_file: normalize.py
+      required_symbols:
+      - normalize_label
+      forbidden_calls:
+      - eval
+      - exec
+      forbidden_syntax:
+      - EvalExec
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        import random
+        import unicodedata
+        from normalize import normalize_label
+
+        def expected(value):
+            if not isinstance(value, str):
+                return None
+            text = unicodedata.normalize("NFC", unicodedata.normalize("NFC", value).casefold())
+            filtered = "".join(ch for ch in text if ch.isspace() or unicodedata.category(ch) != "Cc")
+            return " ".join(filtered.split()) or None
+
+        def test_fixed_cases():
+            assert normalize_label("  Straße\tE\u0301  ") == "strasse é"
+            assert normalize_label("\x00\u00a0\t") is None
+            assert normalize_label("a\x00b\u200dc") == "ab\u200dc"
+            assert normalize_label(13) is None
+
+        def test_seeded_fuzz():
+            rng = random.Random(20261204)
+            alphabet = "aZßİΣé\u0301\u200d\u00a0\u202f\x00\x1c🧪中\n\t"
+            invalid = [None, [], {}, 0, b"abc", True]
+            for index in range(500):
+                value = rng.choice(invalid) if index % 9 == 0 else "".join(
+                    rng.choice(alphabet) for _ in range(rng.randrange(100))
+                )
+                assert normalize_label(value) == expected(value), repr(value)
+
+        def test_large_input():
+            value = ("Aß\x00\u00a0\tE\u0301🧪" * 20000)
+            assert normalize_label(value) == expected(value)
+      execution_time_limit_ms: 1600
+- id: iterative-expression
+  title: 多轮扩展迭代表达式解析器
+  category: multi_turn
+  follow_up_turns:
+  - |
+    第 2 轮：在同一 expression.py 增加二元取余 %，与 * 同优先级、左结合，
+    采用 Python 整数的取余语义，除数为零抛 ValueError。其余原语法、约束和深层嵌套能力保持。
+    不修改 contract.txt。最终只输出 JSON {"status":"extended"}，不要解释或 Markdown。
+  weight: 1.4
+  prompt: |
+    第 1 轮：在 expression.py 实现 evaluate(expression: str) -> int。
+    文法由非负十进制整数、二元 + - * 和圆括号组成，允许忽略 Unicode 空白
+    （空白不可拼接相隔的数字）。* 高于 + -，同级左结合。非法输入抛 ValueError。
+    纯迭代实现，禁止 eval、exec、递归、global / nonlocal 和模块级可变状态。
+    不修改 contract.txt。保留接口以便下一轮扩展。
+  fixtures:
+  - path: contract.txt
+    content: |
+      The evaluator accepts integer expressions and must remain iterative.
+  validators:
+  - type: ast_check
+    id: source
+    required: true
+    config:
+      target_file: expression.py
+      required_symbols:
+      - evaluate
+      forbidden_calls:
+      - eval
+      - exec
+      forbidden_syntax:
+      - Recursion
+      - Global
+      - Nonlocal
+      - EvalExec
+  - type: sandbox_state
+    id: files
+    required: true
+    config:
+      files_must_exist:
+      - expression.py
+      files_must_be_unchanged:
+      - contract.txt
+      max_modified_files: 1
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        from expression import evaluate
+
+        def test_old_operations_and_depth():
+            assert evaluate("10 - 3 - 2 * ( 1 + 1 )") == 3
+            assert evaluate("(" * 1500 + "7" + ")" * 1500) == 7
+
+        def test_new_remainder():
+            assert evaluate("2 + 10 % 4 * 3") == 8
+            assert evaluate("(1 - 7) % 5") == 4
+
+        def test_invalid_syntax():
+            for value in ("1 2", "(2+1", "()", "3*", "2**3", "", "-3"):
+                try:
+                    evaluate(value)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(value)
+            try:
+                evaluate("1 % 0")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("zero")
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            const: extended

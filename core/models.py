@@ -1,0 +1,377 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Annotated, Any, Literal, Union
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+
+Score = Annotated[float, Field(ge=0, le=100)]
+Confidence = Annotated[float, Field(ge=0, le=1)]
+Milliseconds = Annotated[float, Field(ge=0)]
+Count = Annotated[int, Field(ge=0)]
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class RoutingMode(StrEnum):
+    MANUAL_PROXY = "manual_proxy"
+    ENV_PROXY = "env_proxy"
+    SYSTEM_PROXY = "system_proxy"
+    TUN_TRANSPARENT = "tun_transparent"
+    DIRECT = "direct"
+
+
+class IPType(StrEnum):
+    RESIDENTIAL_ISP = "residential_isp"
+    DATACENTER_IDC = "datacenter_idc"
+    MOBILE = "mobile"
+    UNKNOWN = "unknown"
+
+
+class DataSourceType(StrEnum):
+    IPPURE_API = "ippure_api"
+    IPPURE_RENDERED = "ippure_rendered"
+    FALLBACK_IPAPI_IS = "fallback_ipapi_is"
+    FALLBACK_IP_API_IPINFO = "fallback_ip_api_ipinfo"
+    DEGRADED_MINIMAL = "degraded_minimal"
+
+
+class GatewayStatus(StrEnum):
+    CLEAN = "clean"
+    HIGH_LATENCY = "high_latency"
+    RATE_LIMITED = "rate_limited"
+    CF_CHALLENGED = "cf_challenged"
+    GEO_RESTRICTED = "geo_restricted"
+    UNREACHABLE = "unreachable"
+    HTTP_ERROR = "http_error"
+
+
+class AttributionCode(StrEnum):
+    HEALTHY_FULL_POWER = "HEALTHY_FULL_POWER"
+    IP_RISK_SILENT_DEGRADATION = "IP_RISK_SILENT_DEGRADATION"
+    IP_CLEAN_REASONING_DEGRADED = "IP_CLEAN_REASONING_DEGRADED"
+    IP_RISK_LATENT_WARNING = "IP_RISK_LATENT_WARNING"
+    PROXY_MISCONFIGURED = "PROXY_MISCONFIGURED"
+    GATEWAY_THROTTLED_OR_BLOCKED = "GATEWAY_THROTTLED_OR_BLOCKED"
+    CODEX_RUNTIME_ERROR = "CODEX_RUNTIME_ERROR"
+
+
+class ProxyDetectResult(BaseModel):
+    routing_mode: RoutingMode
+    proxy_url: str | None = None
+    source: str | None = None
+    exceptions: list[str] = Field(default_factory=list)
+
+
+class IPPureInfo(BaseModel):
+    ip: str | None = None
+    fraud_score: Score
+    purity_score: Score
+    risk_level: Literal["safe", "low", "medium", "high"]
+    is_native: bool | None = None
+    ip_type: IPType = IPType.UNKNOWN
+    proxy_tags: list[str] = Field(default_factory=list)
+    asn: int | None = Field(default=None, ge=0)
+    as_org: str | None = None
+    country: str | None = None
+    country_code: str | None = None
+    region: str | None = None
+    city: str | None = None
+    timezone: str | None = None
+    data_source: DataSourceType
+    is_estimated: bool = False
+    source_confidence: Confidence = 1.0
+    fallback_reason: str | None = None
+    from_cache: bool = False
+
+
+class DualChannelComparison(BaseModel):
+    direct_ip: str | None = None
+    direct_country_code: str | None = None
+    proxy_ip: str | None = None
+    proxy_country_code: str | None = None
+    proxy_effective: bool | None = None
+    warning_code: str | None = None
+
+
+class GatewayProbeResult(BaseModel):
+    url: str
+    method: Literal["GET", "HEAD"] = "GET"
+    status: GatewayStatus
+    http_status: int | None = Field(default=None, ge=100, le=599)
+    total_ms: Milliseconds | None = None
+    ttfb_ms: Milliseconds | None = None
+    cf_ray: str | None = None
+    edge_pop: str | None = None
+    error: str | None = None
+
+
+class NetworkProbeReport(BaseModel):
+    probed_at: datetime = Field(default_factory=utc_now)
+    proxy_info: ProxyDetectResult
+    ippure: IPPureInfo
+    dual_channel: DualChannelComparison
+    api_gateway: GatewayProbeResult
+    chatgpt_gateway: GatewayProbeResult
+    ip_composite_score: Score = 0.0
+
+
+class AstCheckConfig(BaseModel):
+    target_file: str = "__stdout__"
+    forbidden_imports: list[str] = Field(default_factory=list)
+    forbidden_calls: list[str] = Field(default_factory=list)
+    forbidden_syntax: list[str] = Field(default_factory=list)
+    required_symbols: list[str] = Field(default_factory=list)
+    max_ast_nodes: int | None = None
+    max_function_lines: int | None = None
+
+
+class UnitTestConfig(BaseModel):
+    test_code: str | None = None
+    test_file: str | None = None
+    timeout_sec: int = 15
+    execution_time_limit_ms: int | None = None
+    pass_threshold: float = 1.0
+
+
+class FormatCheckConfig(BaseModel):
+    target: str = "agent_message"
+    forbid_markdown_fences: bool = False
+    exact_json: bool = False
+    json_schema: dict[str, Any] | None = None
+    must_match_regex: list[str] = Field(default_factory=list)
+    must_not_match_regex: list[str] = Field(default_factory=list)
+    max_chars: int | None = None
+    max_lines: int | None = None
+
+
+class FileContentAssertion(BaseModel):
+    path: str
+    contains: list[str] = Field(default_factory=list)
+    not_contains: list[str] = Field(default_factory=list)
+    regex_match: list[str] = Field(default_factory=list)
+    json_path_equals: dict[str, Any] = Field(default_factory=dict)
+
+
+class SandboxStateConfig(BaseModel):
+    files_must_exist: list[str] = Field(default_factory=list)
+    files_must_not_exist: list[str] = Field(default_factory=list)
+    files_must_be_unchanged: list[str] = Field(default_factory=list)
+    max_modified_files: int | None = None
+    file_content_assertions: list[FileContentAssertion] = Field(default_factory=list)
+
+
+class AstValidatorSpec(BaseModel):
+    type: Literal["ast_check"]
+    id: str
+    config: AstCheckConfig
+    weight: float = 1.0
+    required: bool
+
+
+class UnitTestValidatorSpec(BaseModel):
+    type: Literal["unit_test"]
+    id: str
+    config: UnitTestConfig
+    weight: float = 1.0
+    required: bool
+
+
+class FormatValidatorSpec(BaseModel):
+    type: Literal["format_check"]
+    id: str
+    config: FormatCheckConfig
+    weight: float = 1.0
+    required: bool
+
+
+class SandboxStateValidatorSpec(BaseModel):
+    type: Literal["sandbox_state"]
+    id: str
+    config: SandboxStateConfig
+    weight: float = 1.0
+    required: bool
+
+
+ValidatorSpec = Annotated[
+    Union[AstValidatorSpec, UnitTestValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec],
+    Field(discriminator="type"),
+]
+BenchmarkTier = Literal["lite", "standard", "deep", "custom"]
+
+
+class FixtureFile(BaseModel):
+    path: str
+    content: str
+
+
+class BenchmarkCase(BaseModel):
+    id: str
+    title: str
+    category: str
+    weight: float = 1.0
+    timeout_sec: int = 90
+    sandbox_mode: Literal["read-only", "workspace-write"] = "workspace-write"
+    fixtures: list[FixtureFile] = Field(default_factory=list)
+    prompt: str
+    follow_up_turns: list[str] = Field(default_factory=list)
+    validators: list[ValidatorSpec]
+
+
+class SuiteMetadata(BaseModel):
+    estimated_tokens: int
+    estimated_duration_sec: int
+    detection_confidence: float = Field(ge=0.5, le=0.99)
+
+
+class BenchmarkSuite(BaseModel):
+    schema_version: Literal["1.0"] = "1.0"
+    id: str
+    name: str
+    description: str
+    tier: BenchmarkTier
+    version: str = "1.0.0"
+    author: str = "SanityCheck"
+    tags: list[str] = Field(default_factory=list)
+    is_builtin: bool = False
+    metadata: SuiteMetadata
+    cases: list[BenchmarkCase]
+
+
+class ValidatorResult(BaseModel):
+    validator_id: str
+    validator_type: Literal["ast_check", "unit_test", "format_check", "sandbox_state"]
+    passed: bool
+    score: Score
+    weight: float = 1.0
+    required: bool = False
+    summary: str = ""
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class CaseResult(BaseModel):
+    case_id: str
+    title: str
+    category: str
+    status: Literal["passed", "failed", "timeout", "error", "cancelled"]
+    score: Score = 0.0
+    duration_ms: Milliseconds = 0.0
+    input_tokens: Count = 0
+    cached_input_tokens: Count = 0
+    output_tokens: Count = 0
+    reasoning_events_count: Count = 0
+    codex_thread_id: str | None = None
+    agent_message_preview: str = ""
+    validator_results: list[ValidatorResult] = Field(default_factory=list)
+    error_message: str | None = None
+
+
+class BenchmarkReport(BaseModel):
+    suite_id: str
+    suite_name: str = ""
+    tier: BenchmarkTier
+    codex_model: str | None = None
+    codex_version: str | None = None
+    total_cases: Count = 0
+    passed_cases: Count = 0
+    pass_rate: Confidence = 0.0
+    weighted_score: Score = 0.0
+    total_duration_ms: Milliseconds = 0.0
+    median_case_duration_ms: Milliseconds = 0.0
+    total_tokens: Count = 0
+    case_results: list[CaseResult] = Field(default_factory=list)
+
+
+class SnifferMetricEvent(BaseModel):
+    event_id: str = Field(default_factory=lambda: str(uuid4()))
+    timestamp: datetime = Field(default_factory=utc_now)
+    mode: str
+    path: str
+    requested_model: str | None = None
+    echoed_model: str | None = None
+    http_status: int | None = Field(default=None, ge=100, le=599)
+    ttft_ms: Milliseconds | None = None
+    thinking_duration_ms: Milliseconds | None = None
+    total_duration_ms: Milliseconds | None = None
+    stream_chunks: Count = 0
+    upstream_cf_ray: str | None = None
+    anomaly_flags: list[str] = Field(default_factory=list)
+
+
+class SnifferStatus(BaseModel):
+    running: bool = False
+    mode: Literal["reverse_proxy", "connect_tunnel"] = "reverse_proxy"
+    listen_url: str | None = None
+    upstream_base_url: str = "https://api.openai.com/v1"
+    captured_requests: Count = 0
+    avg_ttft_ms: Milliseconds | None = None
+    avg_thinking_ms: Milliseconds | None = None
+    recent_anomalies: Count = 0
+
+
+class BaselineComparison(BaseModel):
+    sample_count: Count = 0
+    baseline_median_score: Score | None = None
+    baseline_median_duration_ms: Milliseconds | None = None
+    duration_ratio: float | None = None
+    score_delta: float | None = None
+    suspicious_fast_downgrade: bool = False
+
+
+class SanityScoreResult(BaseModel):
+    sanity_score: Score
+    grade: Literal["S", "A", "B", "C", "D"]
+    confidence: Confidence
+    benchmark_component: Score
+    ip_component: Score
+    latency_component: Score
+    sniffer_penalty: float = 0.0
+    cap_applied: str | None = None
+    attribution_code: AttributionCode
+    attribution_title: str
+    attribution_detail: str
+    recommendations: list[str] = Field(default_factory=list)
+    baseline: BaselineComparison
+
+
+class DiagnosticRunRecord(BaseModel):
+    run_id: str
+    status: Literal["running", "completed", "failed", "cancelled"]
+    started_at: datetime = Field(default_factory=utc_now)
+    completed_at: datetime | None = None
+    suite_id: str | None = None
+    tier: str
+    codex_model: str | None = None
+    network_report: NetworkProbeReport | None = None
+    benchmark_report: BenchmarkReport | None = None
+    sanity_result: SanityScoreResult | None = None
+    error_message: str | None = None
+
+
+class CodexModelOption(BaseModel):
+    slug: str
+    display_name: str
+    description: str = ""
+    default_reasoning_level: str | None = None
+    supported_reasoning_levels: list[str] = Field(default_factory=list)
+    is_current: bool = False
+
+
+class CodexModelsResponse(BaseModel):
+    current_model: str | None = None
+    current_reasoning_effort: str | None = None
+    configured_model: str | None = None
+    models: list[CodexModelOption] = Field(default_factory=list)
+    source_available: bool = False
+
+
+class EventEnvelope(BaseModel):
+    seq: int
+    run_id: str | None
+    event: str
+    timestamp: datetime
+    payload: dict[str, Any]

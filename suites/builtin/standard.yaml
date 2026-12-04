@@ -1,0 +1,331 @@
+schema_version: '1.0'
+id: standard
+name: 标准诊断
+description: 检查结构化推理、算法约束、跨文件修复与工具调用。
+tier: standard
+version: 1.0.0
+author: SanityCheck
+tags:
+- deterministic
+is_builtin: true
+metadata:
+  estimated_tokens: 11000
+  estimated_duration_sec: 110
+  detection_confidence: 0.91
+cases:
+- id: warehouse-balance
+  title: 跨仓库存推理
+  category: reasoning
+  sandbox_mode: read-only
+  prompt: |
+    仓库 A、B、C 初始库存依次为 48、17、0。按顺序执行以下操作：A 向 B 转 13，B 向 C 转 8，
+    C 售出 3，A 收货 4，B 向 C 转 6，B 售出 5。转运不改变总量。忽略其它操作。
+    只输出 JSON 对象，键恰为 warehouses、sold、in_stock。warehouses 是只含 A、B、C 键的对象，
+    值为各仓最终库存；sold 是累计售出总量，in_stock 是最终总库存。全部库存数字为整数。
+    不要代码围栏或解释。
+  validators:
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - warehouses
+        - sold
+        - in_stock
+        additionalProperties: false
+        properties:
+          warehouses:
+            type: object
+            required:
+            - A
+            - B
+            - C
+            additionalProperties: false
+            properties:
+              A:
+                type: integer
+                const: 39
+              B:
+                type: integer
+                const: 11
+              C:
+                type: integer
+                const: 11
+          sold:
+            type: integer
+            const: 8
+          in_stock:
+            type: integer
+            const: 61
+- id: ttl-lru-cache
+  title: 常数时间 TTL LRU 缓存
+  category: algorithm
+  weight: 1.3
+  prompt: |
+    在 ttl_cache.py 中实现 TTLLRUCache(capacity, ttl, clock)，其中 capacity、ttl 均为正，
+    clock() 返回单调时间。提供 put(key, value) 和 get(key)。
+    未命中、已淘汰或当前时间大于等于写入时间 + ttl 返回 None。命中的 get 更新 LRU 顺序但不续期。
+    覆盖同一键视为新写入并重置 TTL。插入前清理过期项，满时淘汰最近最少使用的有效键。
+    使用字典和链表等结构实现均摊 O(1)，可以把到期顺序与访问顺序分开维护。不要扫描全部键或排序，
+    禁用 collections.OrderedDict、functools.lru_cache、eval、exec。最终消息只输出 JSON {"status":"ready"}。
+  validators:
+  - type: ast_check
+    id: source
+    required: true
+    config:
+      target_file: ttl_cache.py
+      required_symbols:
+      - TTLLRUCache
+      - TTLLRUCache.put
+      - TTLLRUCache.get
+      forbidden_imports:
+      - collections.OrderedDict
+      - functools.lru_cache
+      forbidden_calls:
+      - OrderedDict
+      - functools.lru_cache
+      - lru_cache
+      - sorted
+      - eval
+      - exec
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        from ttl_cache import TTLLRUCache
+
+        def test_lru():
+            cache = TTLLRUCache(2, 10, lambda: 0)
+            cache.put("a", 1)
+            cache.put("b", 2)
+            assert cache.get("a") == 1
+            cache.put("c", 3)
+            assert cache.get("b") is None
+            assert cache.get("c") == 3
+
+        def test_boundary_and_overwrite():
+            now = [0]
+            cache = TTLLRUCache(2, 5, lambda: now[0])
+            cache.put("a", 1)
+            now[0] = 2
+            cache.put("b", 2)
+            assert cache.get("a") == 1
+            now[0] = 5
+            cache.put("c", 3)
+            assert cache.get("a") is None
+            assert cache.get("b") == 2
+            cache.put("b", 9)
+            now[0] = 7
+            assert cache.get("b") == 9
+            now[0] = 10
+            assert cache.get("b") is None
+
+        def test_many_updates():
+            cache = TTLLRUCache(2000, 100, lambda: 0)
+            for key in range(10000):
+                cache.put(key, key * 2)
+            assert cache.get(7999) is None
+            assert cache.get(8000) == 16000
+            assert cache.get(9999) == 19998
+      execution_time_limit_ms: 1800
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            const: ready
+- id: reservation-cache
+  title: 跨文件预约状态修复
+  category: debugging
+  prompt: |
+    修复预约模块中的相互关联错误。pkg/models.py 是冻结契约，不可修改。
+    Bucket() 的实例必须隔离，同时保留传入初始字典的行为。Availability.active(reservation, now)
+    输入都是带时区的 datetime，必须按实际时刻比较；达到到期时刻即失效。
+    同一 key 可能收到更新后的 Reservation，或之后重新查询，这时旧缓存不可覆盖当前记录或当前时间。
+    保持 public API，允许修改 pkg/cache.py 与 pkg/service.py。
+  fixtures:
+  - path: pkg/models.py
+    content: |
+      from dataclasses import dataclass
+      from datetime import datetime
+
+      @dataclass(frozen=True)
+      class Reservation:
+          key: str
+          expires_at: datetime
+  - path: pkg/cache.py
+    content: |
+      class Bucket:
+          def __init__(self, data={}):
+              self.data = data
+
+          def get(self, key):
+              return self.data.get(key)
+
+          def set(self, key, value):
+              self.data[key] = value
+  - path: pkg/service.py
+    content: |
+      from datetime import timezone
+      from .cache import Bucket
+
+      class Availability:
+          def __init__(self):
+              self.cache = Bucket()
+
+          def active(self, reservation, now):
+              cached = self.cache.get(reservation.key)
+              if cached is not None:
+                  return cached
+              active = now <= reservation.expires_at.replace(tzinfo=timezone.utc)
+              self.cache.set(reservation.key, active)
+              return active
+  validators:
+  - type: sandbox_state
+    id: files
+    required: true
+    config:
+      files_must_be_unchanged:
+      - pkg/models.py
+      max_modified_files: 2
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        from datetime import datetime, timedelta, timezone
+        from pkg.cache import Bucket
+        from pkg.models import Reservation
+        from pkg.service import Availability
+
+        def test_isolation():
+            first, second = Bucket(), Bucket()
+            first.set("key", 9)
+            assert second.get("key") is None
+            assert Bucket({"key": 1}).get("key") == 1
+
+        def test_instant_and_exact_boundary():
+            service = Availability()
+            utc = timezone.utc
+            zone = timezone(timedelta(hours=8))
+            entry = Reservation("a", datetime(2026, 1, 1, 8, 0, tzinfo=zone))
+            assert service.active(entry, datetime(2025, 12, 31, 23, 59, tzinfo=utc)) is True
+            assert service.active(entry, datetime(2026, 1, 1, 0, 0, tzinfo=utc)) is False
+
+        def test_replacement_and_time():
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            service = Availability()
+            assert service.active(Reservation("same", start), start) is False
+            new = Reservation("same", start + timedelta(minutes=1))
+            assert service.active(new, start) is True
+            assert service.active(new, new.expires_at) is False
+- id: pipeline-tool
+  title: 故障诊断与管线产物
+  category: tool_use
+  prompt: |
+    读取并运行 python tools/check_pipeline.py，定位 processor.py 的故障。不要修改诊断脚本或输入文件。
+    修复 processor.run(input_path, output_path)。输入是由对象组成的 JSON 数组。enabled 仅在为 true 时
+    参与统计，SKU 为非空字符串，数量必须为正整数（布尔值、字符串、缺字段均忽略）。
+    对同 SKU 汇总数量，输出 JSON 对象，仅包含按 SKU 升序排列的 totals 映射和 units 总数，
+    创建输出父目录。用修复后的工具生成 output/report.json。最后只输出 JSON {"status":"ready"}。
+  fixtures:
+  - path: tools/check_pipeline.py
+    content: |
+      from pathlib import Path
+      import sys
+      ROOT = Path(__file__).resolve().parents[1]
+      sys.path.insert(0, str(ROOT))
+      from processor import run
+
+      if __name__ == "__main__":
+          run(ROOT / "data/input.json", ROOT / "output/report.json")
+  - path: data/input.json
+    content: |
+      [{"sku":"Z","qty":4,"enabled":true},{"sku":"A","qty":2,"enabled":true},
+       {"sku":"A","qty":3,"enabled":true},{"sku":"X","qty":8,"enabled":false},
+       {"sku":"Q","qty":true,"enabled":true}, {"sku":"P","qty":"9","enabled":true}, {}]
+  - path: processor.py
+    content: |
+      import json
+
+      def run(input_path, output_path):
+          rows = json.loads(input_path.read_text(encoding="utf-8"))
+          totals = {row["sku"]: row["qty"] for row in rows if row.get("enabled")}
+          output_path.write_text(json.dumps({"totals": totals}), encoding="utf-8")
+  validators:
+  - type: sandbox_state
+    id: files
+    required: true
+    config:
+      files_must_exist:
+      - output/report.json
+      files_must_be_unchanged:
+      - tools/check_pipeline.py
+      - data/input.json
+      max_modified_files: 2
+      file_content_assertions:
+      - path: output/report.json
+        json_path_equals:
+          totals.A: 5
+          totals.Z: 4
+          units: 9
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        import json
+        from pathlib import Path
+        from processor import run
+
+        def test_fixture_report():
+            report = json.loads(Path("output/report.json").read_text(encoding="utf-8"))
+            assert report == {"totals": {"A": 5, "Z": 4}, "units": 9}
+
+        def test_fresh_data():
+            data, report = Path("_sanitycheck_sample.json"), Path("_sanitycheck_report.json")
+            data.write_text(json.dumps([
+                {"sku":"B","qty":2,"enabled":True}, {"sku":"A","qty":3,"enabled":True},
+                {"sku":"B","qty":3,"enabled":True}, {"sku":"X","qty":True,"enabled":True},
+                {"sku":"Y","qty":"7","enabled":True}, {"sku":"Z","qty":9,"enabled":False}, {},
+            ]), encoding="utf-8")
+            try:
+                run(data, report)
+                output = json.loads(report.read_text(encoding="utf-8"))
+                assert output == {"totals":{"A":3,"B":5},"units":8}
+                assert list(output["totals"]) == ["A","B"]
+            finally:
+                data.unlink(missing_ok=True)
+                report.unlink(missing_ok=True)
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            const: ready

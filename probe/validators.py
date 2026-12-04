@@ -1,0 +1,705 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import re
+import shutil
+import stat
+import sys
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+from core.models import (
+    AstValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec,
+    UnitTestValidatorSpec, ValidatorResult, ValidatorSpec,
+)
+from core.platform import build_augmented_env, get_subprocess_creation_kwargs, is_macos, is_windows
+from probe.codex_runner import (
+    child_job, file_sha256, finish_child, safe_resolve_under_sandbox, sandbox_path_parts, snapshot_hashes,
+)
+
+_UNIT_REPORT = "SANITYCHECK_TEST_REPORT:"
+_FENCED_PYTHON = re.compile(r"\s*```(?:python|py)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*\s*", re.DOTALL | re.IGNORECASE)
+
+
+@dataclass(slots=True)
+class ValidationContext:
+    sandbox_dir: Path
+    initial_hashes: dict[str, str]
+    agent_message: str
+    raw_stdout: str
+
+
+def _regular_file(ctx: ValidationContext, target: str) -> Path:
+    path = safe_resolve_under_sandbox(ctx.sandbox_dir, target)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"Expected a regular sandbox file: {target!r}")
+    return path
+
+
+def _read_file(ctx: ValidationContext, target: str) -> str:
+    return _regular_file(ctx, target).read_text(encoding="utf-8")
+
+
+def _json_load(text: str) -> Any:
+    def invalid_constant(value: str) -> None:
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    return json.loads(text, parse_constant=invalid_constant)
+
+
+class BaseValidator:
+    def __init__(self, spec: ValidatorSpec) -> None:
+        self.spec = spec
+
+    async def evaluate(self, ctx: ValidationContext) -> ValidatorResult:
+        raise NotImplementedError
+
+    def result(
+        self, passed: bool, summary: str, *, score: float | None = None, **details: Any
+    ) -> ValidatorResult:
+        return ValidatorResult(
+            validator_id=self.spec.id, validator_type=self.spec.type, required=self.spec.required,
+            weight=self.spec.weight, passed=passed, score=(100.0 if passed else 0.0) if score is None else score,
+            summary=summary, details=details,
+        )
+
+    def checks_result(self, violations: list[dict[str, Any]], success: str) -> ValidatorResult:
+        return self.result(
+            not violations, violations[0]["message"] if violations else success, violations=violations,
+        )
+
+
+def _dotted_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _dotted_name(node.value)
+        return f"{parent}.{node.attr}" if parent else node.attr
+    return ""
+
+
+def _imported_names(
+    node: ast.Import | ast.ImportFrom,
+) -> list[tuple[str, str, str]]:
+    if isinstance(node, ast.Import):
+        return [
+            (alias.name, alias.asname or alias.name.split(".")[0],
+             alias.name if alias.asname else alias.name.split(".")[0])
+            for alias in node.names
+        ]
+    return [
+        ((f"{node.module}.{alias.name}" if node.module else alias.name),
+         alias.asname or alias.name, f"{node.module}.{alias.name}" if node.module else alias.name)
+        for alias in node.names
+    ]
+
+
+def _matches_name(name: str, rule: str) -> bool:
+    return name == rule or name.startswith(f"{rule}.")
+
+
+class _RecursionFinder(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.functions: list[str] = []
+        self.calls: list[ast.Call] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self.functions.append(node.name)
+        try:
+            for part in node.body:
+                self.visit(part)
+        finally:
+            self.functions.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if self.functions and isinstance(node.func, ast.Name) and node.func.id == self.functions[-1]:
+            self.calls.append(node)
+        self.generic_visit(node)
+
+
+class AstCheckValidator(BaseValidator):
+    spec: AstValidatorSpec
+
+    async def evaluate(self, ctx: ValidationContext) -> ValidatorResult:
+        return self.evaluate_source(ctx, allow_fence=True)
+
+    def evaluate_source(self, ctx: ValidationContext, *, allow_fence: bool) -> ValidatorResult:
+        config = self.spec.config
+        source = ctx.agent_message if config.target_file == "__stdout__" else _read_file(ctx, config.target_file)
+        if config.target_file == "__stdout__" and allow_fence:
+            if fenced := _FENCED_PYTHON.fullmatch(source):
+                source = fenced.group(1)
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError, RecursionError) as exc:
+            return self.checks_result([
+                {"rule": "syntax_error", "line": getattr(exc, "lineno", None), "message": str(exc)}
+            ], "")
+
+        violations: list[dict[str, Any]] = []
+
+        def add(rule: str, node: ast.AST, message: str) -> None:
+            violations.append({"rule": rule, "line": getattr(node, "lineno", None), "message": message})
+
+        nodes = list(ast.walk(tree))
+        imports: dict[str, str] = {}
+        for node in nodes:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for full, binding, qualified in _imported_names(node):
+                    imports[binding] = qualified
+                    for rule in config.forbidden_imports:
+                        if _matches_name(full, rule):
+                            add("forbidden_import", node, f"Forbidden import: {full}")
+        functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+        syntax_rules = set(config.forbidden_syntax)
+        for node in nodes:
+            name = type(node).__name__
+            if name in syntax_rules:
+                add("forbidden_syntax", node, f"Forbidden syntax: {name}")
+            if "BareExcept" in syntax_rules and isinstance(node, ast.ExceptHandler) and node.type is None:
+                add("forbidden_syntax", node, "Forbidden syntax: BareExcept")
+
+            call = node.func if isinstance(node, ast.Call) else None
+            candidates = [call] if call is not None else []
+            if isinstance(node, (*functions, ast.ClassDef)):
+                candidates.extend(d for d in node.decorator_list if not isinstance(d, ast.Call))
+            for candidate in candidates:
+                spelled = _dotted_name(candidate)
+                if not spelled:
+                    continue
+                base, separator, tail = spelled.partition(".")
+                resolved = imports.get(base, base) + separator + tail
+                names = {spelled, resolved}
+                for rule in config.forbidden_calls:
+                    if any(value == rule or ('.' not in rule and value.rsplit(".", 1)[-1] == rule)
+                           for value in names):
+                        add("forbidden_call", candidate, f"Forbidden call or decorator: {rule}")
+                if "EvalExec" in syntax_rules and names.intersection(
+                    {"eval", "exec", "builtins.eval", "builtins.exec"}
+                ):
+                    add("forbidden_syntax", candidate, "Forbidden syntax: EvalExec")
+
+            if isinstance(node, functions) and config.max_function_lines is not None:
+                lines = (node.end_lineno or node.lineno) - node.lineno + 1
+                if lines > config.max_function_lines:
+                    add("max_function_lines", node, f"{node.name} spans {lines} lines")
+
+        if "Recursion" in syntax_rules:
+            recursion = _RecursionFinder()
+            recursion.visit(tree)
+            for node in recursion.calls:
+                add("forbidden_syntax", node, "Forbidden syntax: Recursion")
+
+        symbols = {node.name for node in tree.body if isinstance(node, (*functions, ast.ClassDef))}
+        symbols.update(f"{node.name}.{method.name}" for node in tree.body if isinstance(node, ast.ClassDef)
+                       for method in node.body if isinstance(method, functions))
+        for symbol in config.required_symbols:
+            if symbol not in symbols:
+                add("required_symbol", tree, f"Missing symbol: {symbol}")
+        if config.max_ast_nodes is not None and len(nodes) > config.max_ast_nodes:
+            add("max_ast_nodes", tree, f"AST has {len(nodes)} nodes")
+        return self.checks_result(violations, "AST checks passed")
+
+
+_UNIT_RUNNER = r"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import io
+import json
+import runpy
+import sys
+from pathlib import Path
+from time import perf_counter
+
+started = perf_counter()
+root = Path.cwd()
+sys.path.insert(0, str(root))  # -I ignores PYTHONPATH; add exactly the case directory.
+results = []
+load_error = None
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    try:
+        if sys.argv[1] == "-":
+            namespace = {"__name__": "__sanitycheck_tests__", "__file__": str(root / "_sanitycheck_test_runner.py")}
+            exec(compile(sys.stdin.buffer.read().decode("utf-8"), "<unit_test>", "exec"), namespace)
+        else:
+            namespace = runpy.run_path(sys.argv[1], run_name="__sanitycheck_tests__")
+        for name, test in sorted(namespace.items()):
+            if not name.startswith("test_") or not inspect.isfunction(test):
+                continue
+            try:
+                value = test()
+                if inspect.isawaitable(value):
+                    asyncio.run(value)
+                results.append({"name": name, "status": "PASS"})
+            except BaseException as exc:
+                results.append({"name": name, "status": "FAIL", "error": f"{type(exc).__name__}: {exc}"[:1000]})
+    except BaseException as exc:
+        load_error = f"{type(exc).__name__}: {exc}"[:1000]
+print("SANITYCHECK_TEST_REPORT:" + json.dumps({
+    "tests": results, "load_error": load_error, "duration_ms": (perf_counter() - started) * 1000,
+}))
+"""
+
+
+def _resolve_unit_python() -> Path:
+    executable = Path(sys.executable)
+    if not getattr(sys, "frozen", False):
+        return executable
+    path = build_augmented_env()["PATH"]
+    for name in ("python3", "python"):
+        if located := shutil.which(name, path=path):
+            candidate = Path(located)
+            if candidate.resolve() != executable.resolve():
+                return candidate
+    raise FileNotFoundError("No external Python interpreter found on PATH for unit tests")
+
+
+def _unit_command(
+    python_exe: Path, root: Path, script: Path, test_target: str, appcontainer: tuple[str, Path] | None,
+) -> list[str]:
+    if appcontainer is not None:
+        profile_name, python = appcontainer
+        command = [str(python), "-I", str(script), test_target]
+        return [str(python_exe), "-I", "-c", _WINDOWS_LAUNCHER, profile_name, *command]
+    command = [str(python_exe), "-I", str(script), test_target]
+    if is_windows():
+        return command
+    macos = is_macos()
+    if macos:
+        sandbox = Path("/usr/bin/sandbox-exec")
+        if sandbox.is_file():
+            # The only writable filesystem root is the case. Disable network and
+            # creation of descendants so Python cannot leave an isolated session behind.
+            profile = ("(version 1) (allow default) (deny file-write*) (deny network*) "
+                       f"(allow file-write* (subpath {json.dumps(str(root), ensure_ascii=False)}))")
+            profile += " (deny process-fork) (deny file-link)"
+            return [str(sandbox), "-p", profile, *command]
+    if bwrap := shutil.which("bwrap"):
+        return [bwrap, "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/",
+                "--bind", str(root), str(root), "--dev", "/dev", "--proc", "/proc", *command]
+    if macos:
+        raise OSError("No supported OS sandbox is available for isolated unit tests")
+    return command
+
+
+class UnitTestValidator(BaseValidator):
+    spec: UnitTestValidatorSpec
+
+    async def evaluate(self, ctx: ValidationContext) -> ValidatorResult:
+        config = self.spec.config
+        if (config.test_code is None) == (config.test_file is None):
+            return self.result(False, "Specify exactly one of test_code or test_file")
+        if config.timeout_sec <= 0 or not 0 <= config.pass_threshold <= 1:
+            return self.result(False, "Invalid unit test timeout or pass threshold")
+
+        root = ctx.sandbox_dir.resolve(strict=True)
+        target = str(_regular_file(ctx, config.test_file)) if config.test_file is not None else "-"
+        python_exe = _resolve_unit_python()
+        script = safe_resolve_under_sandbox(root, "_sanitycheck_test_runner.py")
+        with script.open("x", encoding="utf-8", newline="") as stream:
+            stream.write(_UNIT_RUNNER)
+        try:
+            with ExitStack() as stack:
+                appcontainer = None
+                if is_windows():
+                    try:
+                        appcontainer = stack.enter_context(_windows_test_profile(root, python_exe))
+                    except OSError:
+                        pass
+                command = _unit_command(python_exe, root, script, target, appcontainer)
+                output = await self._run(ctx, command, use_appcontainer=appcontainer is not None)
+        finally:
+            script.unlink(missing_ok=True)
+
+        if output is None:
+            return self.result(False, "Unit tests timed out")
+        tests, duration, error = output["tests"], output["duration_ms"], output.get("load_error")
+        if error or not tests:
+            return self.result(False, error or "No test_* functions were found", tests=tests, duration_ms=duration)
+        passed_count = sum(test["status"] == "PASS" for test in tests)
+        pass_rate = passed_count / len(tests)
+        duration_limit = config.execution_time_limit_ms
+        if duration_limit is not None and duration > duration_limit:
+            return self.result(False, "Unit test runtime exceeded limit (complexity degradation)",
+                               tests=tests, duration_ms=duration, pass_rate=pass_rate,
+                               execution_time_limit_ms=duration_limit)
+        passed = pass_rate >= config.pass_threshold
+        return self.result(passed, f"{passed_count}/{len(tests)} unit tests passed",
+                           score=round(pass_rate * 100, 1), tests=tests, duration_ms=duration, pass_rate=pass_rate)
+
+    async def _run(
+        self, ctx: ValidationContext, command: list[str], *, use_appcontainer: bool,
+    ) -> dict[str, Any] | None:
+        config = self.spec.config
+        root = str(ctx.sandbox_dir.resolve(strict=True))
+        # Test code needs the Python and system runtime, but no parent credentials.
+        env = {key: value for key, value in build_augmented_env().items()
+               if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC"}}
+        env.update(PYTHONPATH=root, PYTHONUTF8="1", HOME=root, USERPROFILE=root,
+                   TMPDIR=root, TEMP=root, TMP=root)
+        proc = await asyncio.create_subprocess_exec(
+            *command, cwd=ctx.sandbox_dir, env=env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            **get_subprocess_creation_kwargs(),
+        )
+        close_job = lambda: None
+        completed = False
+        io: asyncio.Task[tuple[bytes, bytes]] | None = None
+        try:
+            close_job = child_job(proc)
+            stdin = (config.test_code or "").encode("utf-8")
+            if use_appcontainer:
+                stdin = b"\x01" + stdin
+            io = asyncio.create_task(proc.communicate(stdin))
+            try:
+                stdout, stderr = await asyncio.wait_for(asyncio.shield(io), timeout=config.timeout_sec)
+                completed = True
+            except TimeoutError:
+                return None
+        finally:
+            try:
+                await finish_child(proc, close_job, stop=not completed)
+            finally:
+                if io is not None:
+                    io.cancel()
+                    await asyncio.gather(io, return_exceptions=True)
+
+        if proc.returncode != 0:
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            return {"tests": [], "duration_ms": 0, "load_error": detail[-1000:] or "Unit test process failed"}
+        for line in reversed(stdout.decode("utf-8", errors="replace").splitlines()):
+            if line.startswith(_UNIT_REPORT):
+                return _json_load(line.removeprefix(_UNIT_REPORT))
+        return {"tests": [], "duration_ms": 0, "load_error": "Unit test report is missing"}
+
+
+class FormatCheckValidator(BaseValidator):
+    spec: FormatValidatorSpec
+
+    async def evaluate(self, ctx: ValidationContext) -> ValidatorResult:
+        config = self.spec.config
+        text = ctx.agent_message if config.target == "agent_message" else _read_file(ctx, config.target)
+        violations: list[dict[str, Any]] = []
+        if config.forbid_markdown_fences and re.search(r"```|^[ \t]*~{3,}", text, re.MULTILINE):
+            return self.checks_result([{"rule": "markdown_fences", "message": "Markdown fences are forbidden"}], "")
+        if config.exact_json or config.json_schema is not None:
+            try:
+                obj = _json_load(text.strip())
+            except ValueError as exc:
+                return self.checks_result([{"rule": "exact_json", "message": f"Invalid JSON: {exc}"}], "")
+            if config.json_schema is not None:
+                Draft202012Validator.check_schema(config.json_schema)
+                validator = Draft202012Validator(config.json_schema, registry=Registry())
+                for error in sorted(validator.iter_errors(obj), key=lambda error: error.json_path):
+                    violations.append({
+                        "rule": "json_schema", "path": error.json_path,
+                        "message": f"{error.json_path}: {error.message}",
+                    })
+        violations.extend(_regex_violations(text, config.must_match_regex, config.must_not_match_regex))
+        for name, count, limit in (("max_chars", len(text), config.max_chars),
+                                   ("max_lines", len(text.splitlines()), config.max_lines)):
+            if limit is not None and count > limit:
+                violations.append({"rule": name, "message": f"{name}: {count} exceeds {limit}"})
+        return self.checks_result(violations, "Format checks passed")
+
+
+def _regex_violations(text: str, required: list[str], forbidden: list[str]) -> list[dict[str, str]]:
+    return [
+        {"rule": "regex", "message": f"Regular expression must {action}: {pattern}"}
+        for patterns, should_match, action in ((required, True, "match"), (forbidden, False, "not match"))
+        for pattern in patterns if bool(re.search(pattern, text)) != should_match
+    ]
+
+
+def _json_field(value: Any, dotted_path: str) -> Any:
+    for key in dotted_path.split("."):
+        if isinstance(value, list) and key.isdecimal():
+            value = value[int(key)]
+        elif isinstance(value, dict):
+            value = value[key]
+        else:
+            raise KeyError(key)
+    return value
+
+
+class SandboxStateValidator(BaseValidator):
+    spec: SandboxStateValidatorSpec
+
+    async def evaluate(self, ctx: ValidationContext) -> ValidatorResult:
+        config = self.spec.config
+        violations: list[dict[str, Any]] = []
+
+        def add(rule: str, path: str, message: str) -> None:
+            violations.append({"rule": rule, "path": path, "message": message})
+
+        for target in config.files_must_exist:
+            if not safe_resolve_under_sandbox(ctx.sandbox_dir, target).is_file():
+                add("files_must_exist", target, f"File missing: {target}")
+        for target in config.files_must_not_exist:
+            if safe_resolve_under_sandbox(ctx.sandbox_dir, target).exists():
+                add("files_must_not_exist", target, f"Path must not exist: {target}")
+        for target in config.files_must_be_unchanged:
+            try:
+                current = file_sha256(_regular_file(ctx, target))
+            except FileNotFoundError:
+                current = None
+            original = ctx.initial_hashes.get("/".join(sandbox_path_parts(target)))
+            if original is None or current != original:
+                add("files_must_be_unchanged", target, f"File was changed or missing: {target}")
+        if config.max_modified_files is not None:
+            current_hashes = snapshot_hashes(ctx.sandbox_dir, exclude_internal=True)
+            initial = {path: digest for path, digest in ctx.initial_hashes.items()
+                       if not any(part in {".git", "__pycache__"} or part.startswith("_sanitycheck_")
+                                  for part in path.split("/"))}
+            changed = sorted(
+                path for path in initial.keys() | current_hashes.keys()
+                if initial.get(path) != current_hashes.get(path)
+            )
+            if len(changed) > config.max_modified_files:
+                add("max_modified_files", "", f"{len(changed)} files changed: {', '.join(changed)}")
+
+        for assertion in config.file_content_assertions:
+            target = assertion.path
+            try:
+                text = _read_file(ctx, target)
+            except FileNotFoundError:
+                add("file_content_assertions", target, f"File missing: {target}")
+                continue
+            for value in assertion.contains:
+                if value not in text:
+                    add("contains", target, f"{target}: missing {value!r}")
+            for value in assertion.not_contains:
+                if value in text:
+                    add("not_contains", target, f"{target}: unexpected {value!r}")
+            for issue in _regex_violations(text, assertion.regex_match, []):
+                add(issue["rule"], target, issue["message"])
+            if assertion.json_path_equals:
+                parsed = _json_load(text)
+                for path, expected in assertion.json_path_equals.items():
+                    try:
+                        actual = _json_field(parsed, path)
+                    except (KeyError, IndexError, ValueError):
+                        add("json_path_equals", target, f"{target}: JSON path {path!r} missing")
+                        continue
+                    if actual != expected or isinstance(actual, bool) != isinstance(expected, bool):
+                        add("json_path_equals", target, f"{target}: JSON path {path!r} does not match")
+        return self.checks_result(violations, "Sandbox state checks passed")
+
+
+VALIDATOR_REGISTRY: dict[str, type[BaseValidator]] = {
+    "ast_check": AstCheckValidator,
+    "unit_test": UnitTestValidator,
+    "format_check": FormatCheckValidator,
+    "sandbox_state": SandboxStateValidator,
+}
+
+
+async def evaluate_case_validators(
+    specs: list[ValidatorSpec], ctx: ValidationContext,
+) -> tuple[float, bool, list[ValidatorResult]]:
+    results = []
+    allow_fence = not any(
+        isinstance(spec, FormatValidatorSpec) and spec.config.target == "agent_message"
+        and spec.config.forbid_markdown_fences for spec in specs
+    )
+    for spec in specs:
+        validator = VALIDATOR_REGISTRY[spec.type](spec)
+        try:
+            if isinstance(validator, AstCheckValidator):
+                result = validator.evaluate_source(ctx, allow_fence=allow_fence)
+            else:
+                result = await validator.evaluate(ctx)
+        except (OSError, ValueError, SchemaError, Unresolvable, re.error, RecursionError) as exc:
+            result = validator.result(False, str(exc), error=type(exc).__name__)
+        results.append(result)
+    weights = [max(0.0, result.weight) for result in results]
+    weight = sum(weights)
+    score = sum(w * result.score for w, result in zip(weights, results)) / weight if weight else 0.0
+    required_failed = any(result.required and not result.passed for result in results)
+    passed = bool(results) and not required_failed and any(result.passed for result in results)
+    return round(min(score, 40.0) if required_failed else score, 1), passed, results
+
+
+_WINDOWS_LAUNCHER = r"""
+from __future__ import annotations
+
+import ctypes as c
+from ctypes import wintypes as w
+import msvcrt
+import os
+import subprocess
+import sys
+
+# The parent assigns a kill-on-close job before allowing this launch.
+if os.read(0, 1) != b"\x01":
+    sys.exit(1)
+
+class StartupInfo(c.Structure):
+    _fields_ = [
+        ("cb", w.DWORD), ("reserved", w.LPWSTR), ("desktop", w.LPWSTR), ("title", w.LPWSTR),
+        ("x", w.DWORD), ("y", w.DWORD), ("xsize", w.DWORD), ("ysize", w.DWORD),
+        ("xchars", w.DWORD), ("ychars", w.DWORD), ("fill", w.DWORD), ("flags", w.DWORD),
+        ("show", w.WORD), ("reserved_size", w.WORD), ("reserved_data", c.c_void_p),
+        ("stdin", w.HANDLE), ("stdout", w.HANDLE), ("stderr", w.HANDLE),
+    ]
+
+class StartupInfoEx(c.Structure):
+    _fields_ = [("info", StartupInfo), ("attributes", c.c_void_p)]
+
+class ProcessInfo(c.Structure):
+    _fields_ = [("process", w.HANDLE), ("thread", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
+
+class Capabilities(c.Structure):
+    _fields_ = [("sid", c.c_void_p), ("capabilities", c.c_void_p), ("count", w.DWORD),
+                ("reserved", w.DWORD)]
+
+kernel = c.WinDLL("kernel32", use_last_error=True)
+userenv = c.WinDLL("userenv", use_last_error=True)
+security = c.WinDLL("advapi32", use_last_error=True)
+ptr = c.c_void_p
+kernel.InitializeProcThreadAttributeList.argtypes = [ptr, w.DWORD, w.DWORD, c.POINTER(c.c_size_t)]
+kernel.UpdateProcThreadAttribute.argtypes = [ptr, w.DWORD, c.c_size_t, ptr, c.c_size_t, ptr, ptr]
+kernel.DeleteProcThreadAttributeList.argtypes = [ptr]
+kernel.CreateProcessW.argtypes = [
+    w.LPCWSTR, w.LPWSTR, ptr, ptr, w.BOOL, w.DWORD, ptr, w.LPCWSTR,
+    c.POINTER(StartupInfoEx), c.POINTER(ProcessInfo),
+]
+kernel.GetExitCodeProcess.argtypes = [w.HANDLE, c.POINTER(w.DWORD)]
+kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+kernel.CloseHandle.argtypes = [w.HANDLE]
+kernel.LocalFree.argtypes, kernel.LocalFree.restype = [ptr], ptr
+security.FreeSid.argtypes, security.FreeSid.restype = [ptr], ptr
+security.ConvertSidToStringSidW.argtypes = [ptr, c.POINTER(w.LPWSTR)]
+userenv.DeriveAppContainerSidFromAppContainerName.argtypes = [w.LPCWSTR, c.POINTER(ptr)]
+
+def checked(success):
+    if not success:
+        raise c.WinError(c.get_last_error())
+
+profile, *command = sys.argv[1:]
+sid = ptr()
+if userenv.DeriveAppContainerSidFromAppContainerName(profile, c.byref(sid)) < 0:
+    raise OSError("Could not derive the unit-test AppContainer SID")
+try:
+    sid_text = w.LPWSTR()
+    checked(security.ConvertSidToStringSidW(sid, c.byref(sid_text)))
+    try:
+        acl = "*" + sid_text.value + ":(OI)(CI)M"
+    finally:
+        kernel.LocalFree(c.cast(sid_text, ptr))
+    for args in (["/grant", acl], ["/setintegritylevel", "(OI)(CI)L"]):
+        subprocess.run(
+            ["icacls.exe", os.getcwd(), *args, "/T", "/L", "/Q"], check=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        )
+
+    size = c.c_size_t()
+    kernel.InitializeProcThreadAttributeList(None, 3, 0, c.byref(size))
+    attributes = c.create_string_buffer(size.value)
+    checked(kernel.InitializeProcThreadAttributeList(attributes, 3, 0, c.byref(size)))
+    try:
+        handles = (w.HANDLE * 3)(*(msvcrt.get_osfhandle(fd) for fd in (0, 1, 2)))
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        capabilities = Capabilities(sid, None, 0, 0)  # No network capabilities.
+        child_policy = w.DWORD(1)  # PROCESS_CREATION_CHILD_PROCESS_RESTRICTED
+        for attribute, value in ((0x20002, handles), (0x20009, capabilities), (0x2000e, child_policy)):
+            checked(kernel.UpdateProcThreadAttribute(
+                attributes, 0, attribute, c.byref(value), c.sizeof(value), None, None,
+            ))
+        startup = StartupInfoEx()
+        startup.info.cb = c.sizeof(startup)
+        startup.info.flags = 0x100  # STARTF_USESTDHANDLES
+        startup.info.stdin, startup.info.stdout, startup.info.stderr = handles
+        startup.attributes = c.cast(attributes, ptr)
+        process = ProcessInfo()
+        command_line = c.create_unicode_buffer(subprocess.list2cmdline(command))
+        checked(kernel.CreateProcessW(
+            command[0], command_line, None, None, True,
+            0x08080000, None, os.getcwd(), c.byref(startup), c.byref(process),
+        ))
+        kernel.CloseHandle(process.thread)
+        try:
+            if kernel.WaitForSingleObject(process.process, 0xffffffff) != 0:
+                raise c.WinError(c.get_last_error())
+            code = w.DWORD()
+            checked(kernel.GetExitCodeProcess(process.process, c.byref(code)))
+            sys.exit(code.value)
+        finally:
+            kernel.CloseHandle(process.process)
+    finally:
+        kernel.DeleteProcThreadAttributeList(attributes)
+finally:
+    security.FreeSid(sid)
+"""
+
+
+def _stage_windows_python(destination: Path, python_exe: Path) -> Path:
+    # Per-user Python installations need not grant read access to AppContainers.
+    # Stage the base interpreter and stdlib under the directory we can grant.
+    if getattr(sys, "frozen", False):
+        executable = python_exe.resolve()
+        base = executable.parent
+    else:
+        executable = Path(getattr(sys, "_base_executable", str(python_exe)))
+        base = Path(sys.base_prefix)
+    if not (base / "Lib").is_dir():
+        raise FileNotFoundError("Python Lib directory is unavailable for the unit-test AppContainer")
+    python = destination / executable.name
+    shutil.copyfile(executable, python)
+    for pattern in ("*.dll", "python*.zip"):
+        for runtime_file in base.glob(pattern):
+            shutil.copyfile(runtime_file, destination / runtime_file.name)
+    for folder in ("Lib", "DLLs"):
+        if (base / folder).is_dir():
+            shutil.copytree(
+                base / folder, destination / folder,
+                ignore=shutil.ignore_patterns("site-packages", "__pycache__"),
+            )
+    return python
+
+
+@contextmanager
+def _windows_test_profile(root: Path, python_exe: Path) -> Iterator[tuple[str, Path]]:
+    import ctypes as c
+    from ctypes import wintypes as w
+    from uuid import uuid4
+
+    snapshot_hashes(root, exclude_internal=False)
+    profile = f"SanityCheck.{uuid4().hex}"
+    userenv = c.WinDLL("userenv", use_last_error=True)
+    security = c.WinDLL("advapi32", use_last_error=True)
+    userenv.CreateAppContainerProfile.argtypes = [
+        w.LPCWSTR, w.LPCWSTR, w.LPCWSTR, c.c_void_p, w.DWORD, c.POINTER(c.c_void_p),
+    ]
+    userenv.DeleteAppContainerProfile.argtypes = [w.LPCWSTR]
+    security.FreeSid.argtypes, security.FreeSid.restype = [c.c_void_p], c.c_void_p
+    sid = c.c_void_p()
+    result = userenv.CreateAppContainerProfile(profile, profile, "SanityCheck temporary unit test", None, 0, c.byref(sid))
+    if result < 0:
+        raise OSError(f"Creating the unit-test AppContainer failed (HRESULT 0x{result & 0xffffffff:08x})")
+    security.FreeSid(sid)
+    try:
+        with TemporaryDirectory(prefix="_sanitycheck_python_", dir=root) as runtime:
+            yield profile, _stage_windows_python(Path(runtime), python_exe)
+    finally:
+        result = userenv.DeleteAppContainerProfile(profile)
+        if result < 0:
+            raise OSError(f"Deleting the unit-test AppContainer failed (HRESULT 0x{result & 0xffffffff:08x})")

@@ -1,0 +1,815 @@
+"use strict";
+
+const ROUTES = {
+    manual_proxy: "手动代理", env_proxy: "环境变量代理", system_proxy: "系统代理",
+    tun_transparent: "TUN 透明代理", direct: "直连",
+};
+const IP_TYPES = { residential_isp: "住宅 ISP", datacenter_idc: "商业机房 IDC", mobile: "移动网络", unknown: "未知类型" };
+const SOURCES = {
+    ippure_api: "IPPure 官方 API", ippure_rendered: "IPPure 官方页面",
+    fallback_ipapi_is: "ipapi.is 估算", fallback_ip_api_ipinfo: "ip-api.com / ipinfo.io 估算",
+    degraded_minimal: "Cloudflare Trace 最小估算",
+};
+const GATEWAYS = {
+    clean: ["通畅", "good"], high_latency: ["高延迟", "warn"], rate_limited: ["限流", "warn"],
+    cf_challenged: ["人机校验", "warn"], geo_restricted: ["地区受限", "bad"], unreachable: ["不可达", "bad"],
+    http_error: ["HTTP 异常", "bad"],
+};
+const STATES = {
+    passed: ["通过", "good"], failed: ["失败", "bad"], timeout: ["超时", "warn"],
+    error: ["错误", "bad"], cancelled: ["已中止", "warn"], completed: ["已完成", "good"], running: ["运行中", "info"],
+};
+const RISKS = { safe: ["Safe", "good"], low: ["Low", "info"], medium: ["Medium", "warn"], high: ["High", "bad"] };
+const TIERS = {
+    lite: ["Lite", "快速检查输出与基础算法"],
+    standard: ["Standard", "评测结构化推理、修复与工具调用"],
+    deep: ["Deep", "覆盖不变量、压力测试与多轮约束"],
+    custom: ["Custom", "自定义题库"],
+};
+const CAPS = {
+    BENCHMARK_BELOW_40: "算力低于 40，指数封顶 55",
+    BENCHMARK_BELOW_60: "算力低于 60，指数封顶 72",
+    API_GATEWAY_BLOCKED: "API 网关受限，指数封顶 45",
+};
+const SECTIONS = { system: "系统", network: "网络", benchmark: "评测", codex: "Codex", sniffer: "嗅探" };
+const DEFAULT_SETTINGS = {
+    proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true,
+    sniffer_upstream_url: "https://api.openai.com/v1", sniffer_port: 18921,
+};
+const HISTORY_SIZE = 30;
+const BACKOFF = [1000, 2000, 4000, 10000];
+const MANUAL_MODEL = "@manual";
+const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.:\/-]{0,127}$/;
+const COMMON_EFFORTS = ["low", "medium", "high", "xhigh"];
+
+document.addEventListener("DOMContentLoaded", () => {
+    if (!window.Alpine) document.getElementById("cdn-error").hidden = false;
+});
+
+async function api(path, options = {}) {
+    const response = await fetch(path, { cache: "no-store", ...options });
+    if (response.status === 204) return null;
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+        const detail = body?.detail;
+        const error = new Error(typeof detail === "string" ? detail : `请求失败（HTTP ${response.status}）`);
+        error.status = response.status;
+        error.fields = Array.isArray(detail) ? detail : [];
+        throw error;
+    }
+    return body;
+}
+
+function jsonRequest(method, body) {
+    return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+}
+
+function endpoint(collection, id) {
+    return `${collection}/${encodeURIComponent(id)}`;
+}
+
+function shortTime(date, showDate = false) {
+    if (!date) return "—";
+    const time = new Date(date);
+    if (Number.isNaN(time.getTime())) return "—";
+    return new Intl.DateTimeFormat("zh-CN", {
+        ...(showDate ? { month: "2-digit", day: "2-digit" } : {}),
+        hour: "2-digit", minute: "2-digit", second: showDate ? undefined : "2-digit", hour12: false,
+    }).format(time);
+}
+
+window.sanityDashboard = function () {
+    const feeds = {
+        global: { socket: null, timer: null, retry: 0, seq: 0, seen: 0 },
+        run: { socket: null, timer: null, retry: 0, seq: 0, seen: 0 },
+    };
+    const reportCache = new Map();
+    let poll = null;
+    let healthRequest = null;
+    let snifferRequest = null;
+    let snifferEpoch = 0;
+    let historyEpoch = 0;
+    let baselineEpoch = 0;
+    let selectionEpoch = 0;
+    let chart = null;
+    let animation = null;
+    let logId = 0;
+    let disposed = false;
+
+    return {
+        health: null, config: { ...DEFAULT_SETTINGS }, settingsDraft: {}, settingsError: "", saving: false,
+        codexModels: [], detectedModel: null, detectedEffort: null, refreshingModels: false,
+        selectedModel: "", manualModel: "", reasoningEffort: "",
+        suites: [], selectedSuite: "standard", suiteDetails: Object.create(null), suiteError: "", suiteNotice: "",
+        importErrors: [], uploading: false, dragging: false, pendingDelete: null,
+        activeId: null, liveRecord: null, liveNetwork: null, liveCases: [], progress: null,
+        viewMode: "live", historicalRecord: null, selectedHistory: null, starting: false, cancelling: false,
+        probing: false, forceRefresh: false, masked: false,
+        wsStatus: "connecting", logs: [], logFilter: "all", autoScroll: true,
+        sniffer: { running: false, captured_requests: 0 }, sniffEvents: [], switchingSniffer: false,
+        chartReady: Boolean(window.Chart), tab: "history", historyTier: "", historyModel: "", historyOffset: 0,
+        knownHistoryModels: [],
+        historyTotal: 0, historyRows: [], historyLoading: false, baseline: null,
+        notice: null, clipboardText: "",
+        sections: SECTIONS,
+
+        init() {
+            this.connectFeed("global");
+            this.refreshHealth();
+            this.refreshSniffer(true);
+            this.loadHistory();
+            this.loadConfig().then(() => Promise.all([this.loadSuites(), this.refreshModels()])).catch(error => {
+                this.reportError(error, "加载配置或题库失败");
+            });
+            poll = window.setInterval(() => {
+                for (const feed of Object.values(feeds)) {
+                    if (feed.socket?.readyState === WebSocket.OPEN && Date.now() - feed.seen > 40000) {
+                        feed.socket.close();
+                    }
+                }
+                this.refreshHealth();
+                this.refreshSniffer(this.tab === "sniffer" && feeds.global.socket?.readyState !== WebSocket.OPEN);
+            }, 8000);
+            this.queueChart();
+        },
+
+        destroy() {
+            disposed = true;
+            window.clearInterval(poll);
+            this.closeFeed("global");
+            this.closeFeed("run");
+            if (animation !== null) cancelAnimationFrame(animation);
+            chart?.destroy();
+        },
+
+        get record() { return this.viewMode === "history" ? this.historicalRecord : this.liveRecord; },
+        get network() {
+            return this.viewMode === "history" ? this.historicalRecord?.network_report : this.liveNetwork;
+        },
+        get ip() { return this.network?.ippure; },
+        get score() { return this.record?.sanity_result; },
+        get shownCases() {
+            return this.viewMode === "live" && this.activeId
+                ? this.liveCases : this.record?.benchmark_report?.case_results ?? [];
+        },
+        get currentSuite() { return this.suites.find(suite => suite.id === this.selectedSuite); },
+        get choosingManualModel() { return this.selectedModel === MANUAL_MODEL; },
+        get effectiveModel() {
+            if (this.choosingManualModel) return this.manualModel.trim();
+            return this.selectedModel || this.detectedModel || this.config.codex_model || null;
+        },
+        get modelValid() {
+            const model = this.effectiveModel;
+            return model === null || MODEL_ID.test(model);
+        },
+        get modelOptions() {
+            const options = new Map(this.codexModels.map(model => [model.slug, model]));
+            for (const slug of [this.detectedModel, this.config.codex_model]) {
+                if (slug && !options.has(slug)) options.set(slug, { slug, display_name: slug });
+            }
+            const current = options.get(this.detectedModel);
+            if (current) options.delete(this.detectedModel);
+            return [...(current ? [current] : []), ...options.values()];
+        },
+        get detectedModelLabel() {
+            if (!this.detectedModel) return "未检测到本地配置";
+            const model = this.modelOptions.find(item => item.slug === this.detectedModel);
+            return `当前检测：${model?.display_name ?? this.detectedModel}`;
+        },
+        get automaticModelLabel() {
+            return this.detectedModel ? `自动跟随当前模型（${this.detectedModel}）` : "CLI 默认模型";
+        },
+        get effectiveModelOption() { return this.modelOptions.find(model => model.slug === this.effectiveModel); },
+        get defaultEffortLabel() {
+            const detected = this.effectiveModel === this.detectedModel ? this.detectedEffort : null;
+            const effort = detected || this.effectiveModelOption?.default_reasoning_level;
+            return effort ? `默认强度（${effort}）` : "默认强度";
+        },
+        get effortOptions() {
+            const levels = this.effectiveModelOption?.supported_reasoning_levels;
+            return levels?.length ? levels : COMMON_EFFORTS;
+        },
+        get historyModelOptions() {
+            return [...new Set([...this.modelOptions.map(model => model.slug), ...this.knownHistoryModels])]
+                .sort((left, right) => left.localeCompare(right));
+        },
+        get filteredLogs() { return this.logs.filter(row => this.logFilter === "all" || row.module === this.logFilter); },
+        get sniffAnomalies() { return this.sniffEvents.filter(event => event.anomaly_flags.length); },
+        get snifferCommand() {
+            return this.sniffer.listen_url ? `export OPENAI_BASE_URL="${this.sniffer.listen_url}/v1"` : "";
+        },
+        get region() {
+            if (!this.ip) return "—";
+            return [...new Set([this.ip.country || this.ip.country_code, this.ip.region, this.ip.city].filter(Boolean))]
+                .join(" · ") || "—";
+        },
+        get gatewayRows() {
+            return [
+                { id: "api", title: "OpenAI API", data: this.network?.api_gateway },
+                { id: "chatgpt", title: "ChatGPT", data: this.network?.chatgpt_gateway },
+            ];
+        },
+        get components() {
+            return [
+                { id: "bench", title: "算力评测", value: this.score?.benchmark_component, tone: "cyan" },
+                { id: "ip", title: "IP 纯净度", value: this.score?.ip_component, tone: "green" },
+                { id: "latency", title: "耗时基线", value: this.score?.latency_component, tone: "violet" },
+            ];
+        },
+
+        fmt(value, digits = 0) { return Number.isFinite(value) ? Number(value).toFixed(digits) : "—"; },
+        pct(value) { return Number.isFinite(value) ? `${Math.round(value * 100)}%` : "—"; },
+        ms(value) { return Number.isFinite(value) ? `${Math.round(value)} ms` : "—"; },
+        count(value) { return Number.isFinite(value) ? new Intl.NumberFormat("zh-CN").format(value) : "—"; },
+        time(date, showDate = false) { return shortTime(date, showDate); },
+        tierName(tier) { return TIERS[tier]?.[0] ?? (tier === "network" ? "纯网络" : "自定义"); },
+        suiteHint(suite) { return suite.is_builtin ? TIERS[suite.tier]?.[1] : suite.description; },
+        routeLabel(mode) { return ROUTES[mode] ?? "待检测"; },
+        statusLabel(status) { return STATES[status]?.[0] ?? "待测量"; },
+        statusTone(status) { return STATES[status]?.[1] ?? "dim"; },
+        gatewayLabel(status) { return GATEWAYS[status]?.[0] ?? "待探测"; },
+        gatewayTone(status) { return GATEWAYS[status]?.[1] ?? "dim"; },
+        riskLabel(level) { return RISKS[level]?.[0] ?? "待探测"; },
+        riskTone(level) { return RISKS[level]?.[1] ?? "dim"; },
+        sourceLabel(ip) { return SOURCES[ip?.data_source] ?? "未测量"; },
+        ipTypeLabel(type) { return IP_TYPES[type] ?? "未知类型"; },
+        estimated(ip) {
+            return Boolean(ip && (ip.is_estimated || ["fallback_ipapi_is", "fallback_ip_api_ipinfo", "degraded_minimal"].includes(ip.data_source)));
+        },
+        capLabel(code) { return CAPS[code] ?? code; },
+        validatorType(type) {
+            return { ast_check: "AST", unit_test: "UNIT", format_check: "FMT", sandbox_state: "SBX" }[type] ?? type;
+        },
+        maskAddress(value) {
+            if (!value) return "—";
+            if (!this.masked) return value;
+            return value.includes(":") ? `${value.split(":").slice(0, 2).join(":")}::**`
+                : value.replace(/^(\d+\.\d+)\.\d+\.\d+$/, "$1.*.*");
+        },
+        proxyLabel(value) {
+            if (!value) return "—";
+            if (!this.masked) return value;
+            try {
+                const url = new URL(value);
+                const host = url.hostname.replace(/^\[|\]$/g, "");
+                return `${url.protocol}//${this.maskAddress(host)}${url.port ? `:${url.port}` : ""}`;
+            } catch {
+                return "已隐藏";
+            }
+        },
+        details(value) { return value && Object.keys(value).length ? JSON.stringify(value, null, 2) : ""; },
+        scoreTone(grade) { return grade === "S" || grade === "A" ? "good" : grade === "B" ? "info" : grade === "C" ? "warn" : "bad"; },
+
+        notify(text, tone = "good") { this.notice = { text, tone }; },
+        reportError(error, fallback) {
+            this.notify(error?.message && error.message !== "Failed to fetch" ? error.message : fallback, "bad");
+        },
+        addLog(module, message, timestamp = new Date().toISOString(), level = "info") {
+            this.logs.push({ id: ++logId, module, message: String(message ?? "").slice(0, 450), timestamp, level });
+            if (this.logs.length > 350) this.logs.splice(0, this.logs.length - 350);
+            if (this.autoScroll) this.$nextTick(() => {
+                const terminal = this.$refs.logWindow;
+                if (terminal) terminal.scrollTop = terminal.scrollHeight;
+            });
+        },
+
+        async refreshHealth() {
+            if (disposed || healthRequest) return healthRequest;
+            healthRequest = (async () => {
+                try {
+                    const health = await api("/api/health");
+                    if (disposed) return;
+                    this.health = health;
+                    this.updateDetectedModel(health.current_model, health.current_reasoning_effort);
+                    if (health.active_run_id && health.active_run_id !== this.activeId) {
+                        this.attachRun(health.active_run_id);
+                    } else if (!health.active_run_id && this.activeId) {
+                        const runId = this.activeId;
+                        const latest = await api(endpoint("/api/diagnostics", runId));
+                        if (latest.status !== "running") this.finishRun(latest);
+                    }
+                    if (health.sniffer_running !== this.sniffer.running) this.refreshSniffer(true);
+                } catch (error) {
+                    if (!this.health) this.reportError(error, "无法连接本地诊断服务");
+                }
+            })();
+            try { return await healthRequest; } finally { healthRequest = null; }
+        },
+
+        async loadConfig() {
+            this.config = await api("/api/config");
+            this.selectedModel = this.config.codex_model ?? "";
+        },
+        updateDetectedModel(model, effort) {
+            const previous = this.effectiveModel;
+            this.detectedModel = model ?? null;
+            this.detectedEffort = effort ?? null;
+            if (this.effectiveModel !== previous) this.modelChanged();
+        },
+        async refreshModels() {
+            if (this.refreshingModels) return;
+            this.refreshingModels = true;
+            try {
+                const catalog = await api("/api/codex/models");
+                this.codexModels = catalog.models;
+                this.updateDetectedModel(catalog.current_model, catalog.current_reasoning_effort);
+                if (this.selectedModel && !this.choosingManualModel
+                    && !this.modelOptions.some(model => model.slug === this.selectedModel)) {
+                    this.manualModel = this.selectedModel;
+                    this.selectedModel = MANUAL_MODEL;
+                }
+                this.modelChanged();
+            } catch (error) {
+                this.reportError(error, "加载 Codex 模型列表失败");
+            } finally {
+                this.refreshingModels = false;
+            }
+        },
+        modelChanged() {
+            if (this.reasoningEffort && !this.effortOptions.includes(this.reasoningEffort)) this.reasoningEffort = "";
+            this.loadBaseline();
+        },
+        async openSettings() {
+            this.settingsDraft = { ...DEFAULT_SETTINGS, ...this.config };
+            this.settingsError = "";
+            this.clipboardText = "";
+            this.$refs.settingsDialog.showModal();
+        },
+        async saveSettings() {
+            this.saving = true;
+            this.settingsError = "";
+            try {
+                const draft = { ...this.settingsDraft };
+                for (const name of ["proxy_override", "codex_binary", "codex_model"]) {
+                    draft[name] = String(draft[name] ?? "").trim() || null;
+                }
+                draft.sniffer_upstream_url = String(draft.sniffer_upstream_url).trim();
+                draft.sniffer_port = Number(draft.sniffer_port);
+                const previous = this.config.codex_model;
+                this.config = await api("/api/config", jsonRequest("PUT", draft));
+                if (this.config.codex_model !== previous) this.selectedModel = this.config.codex_model ?? "";
+                this.$refs.settingsDialog.close();
+                this.notify("设置已保存");
+                await Promise.all([this.refreshHealth(), this.refreshModels()]);
+            } catch (error) {
+                this.settingsError = error.fields?.map(item => `${item.loc?.join(" / ") ?? ""} ${item.msg}`).join("；") || error.message;
+            } finally {
+                this.saving = false;
+            }
+        },
+
+        async loadSuites() {
+            this.suites = await api("/api/suites");
+            if (!this.currentSuite) this.selectedSuite = this.suites[0]?.id ?? "";
+            this.loadBaseline();
+        },
+        selectSuite(id) {
+            this.selectedSuite = id;
+            this.loadBaseline();
+        },
+        async loadBaseline() {
+            const epoch = ++baselineEpoch;
+            const tier = this.currentSuite?.tier;
+            this.baseline = null;
+            if (!tier || !this.modelValid) return;
+            const query = new URLSearchParams({ tier });
+            if (this.effectiveModel) query.set("model", this.effectiveModel);
+            try {
+                const data = await api(`/api/baseline?${query}`);
+                if (epoch === baselineEpoch) this.baseline = data;
+            } catch {
+                // Baseline data has its own optional display and does not block evaluation.
+            }
+        },
+
+        openSuites() {
+            this.suiteError = "";
+            this.suiteNotice = "";
+            this.importErrors = [];
+            this.pendingDelete = null;
+            this.$refs.suiteDrawer.showModal();
+        },
+        async loadSuiteDetails(suite, opened) {
+            if (!opened || !suite || this.suiteDetails[suite.id]) return;
+            try {
+                this.suiteDetails[suite.id] = await api(endpoint("/api/suites", suite.id));
+            } catch (error) {
+                this.suiteError = error.message;
+            }
+        },
+        async importSuite(file) {
+            if (!file || this.uploading) return;
+            this.uploading = true;
+            this.importErrors = [];
+            this.suiteError = "";
+            this.suiteNotice = "";
+            try {
+                const form = new FormData();
+                form.append("file", file, file.name);
+                const suite = await api("/api/suites/import", { method: "POST", body: form });
+                delete this.suiteDetails[suite.id];
+                await this.loadSuites();
+                this.selectSuite(suite.id);
+                this.suiteNotice = `已导入 ${suite.name}`;
+            } catch (error) {
+                if (error.fields?.length) this.importErrors = error.fields;
+                else this.suiteError = error.message;
+            } finally {
+                this.uploading = false;
+                if (this.$refs.suiteFile) this.$refs.suiteFile.value = "";
+            }
+        },
+        async deleteSuite(suite) {
+            this.suiteError = "";
+            this.suiteNotice = "";
+            try {
+                await api(endpoint("/api/suites", suite.id), { method: "DELETE" });
+                delete this.suiteDetails[suite.id];
+                this.pendingDelete = null;
+                await this.loadSuites();
+                this.suiteNotice = `已删除 ${suite.name}`;
+            } catch (error) {
+                this.suiteError = error.message;
+            }
+        },
+        chooseFromDrawer(suite) {
+            this.selectSuite(suite.id);
+            this.$refs.suiteDrawer.close();
+        },
+
+        async probeNetwork() {
+            if (this.probing || this.activeId) return;
+            this.probing = true;
+            this.returnLive();
+            this.notice = null;
+            this.addLog("network", "正在测量出口与 OpenAI 网关");
+            try {
+                this.liveNetwork = await api("/api/probe/network", jsonRequest("POST", { force_refresh: this.forceRefresh }));
+                this.notify("网络测量完成");
+            } catch (error) {
+                this.reportError(error, "网络测量失败");
+                this.addLog("network", error.message, undefined, "error");
+            } finally {
+                this.probing = false;
+            }
+        },
+
+        async startRun() {
+            if (this.activeId) return this.cancelRun();
+            if (this.starting || this.probing || !this.selectedSuite || !this.modelValid) return;
+            this.starting = true;
+            this.notice = null;
+            try {
+                const record = await api("/api/diagnostics/run", jsonRequest("POST", {
+                    suite_id: this.selectedSuite, codex_model: this.effectiveModel,
+                    reasoning_effort: this.reasoningEffort || null,
+                    run_network: true, force_refresh: this.forceRefresh,
+                }));
+                if (this.activeId !== record.run_id) this.attachRun(record.run_id, record);
+            } catch (error) {
+                this.reportError(error, "无法启动诊断");
+                if (error.status === 409) this.refreshHealth();
+            } finally {
+                this.starting = false;
+            }
+        },
+
+        async cancelRun() {
+            const runId = this.activeId;
+            if (!runId || this.cancelling) return;
+            this.cancelling = true;
+            try {
+                await api(`${endpoint("/api/diagnostics", runId)}/cancel`, { method: "POST" });
+                if (this.activeId === runId) this.addLog("system", "已请求中止诊断", undefined, "warn");
+            } catch (error) {
+                this.reportError(error, "无法中止诊断");
+                if (this.activeId === runId) this.cancelling = false;
+                this.refreshHealth();
+            }
+        },
+
+        attachRun(runId, record = null) {
+            if (this.activeId === runId) return;
+            this.closeFeed("run");
+            feeds.run.seq = 0;
+            feeds.run.retry = 0;
+            this.activeId = runId;
+            this.liveRecord = record;
+            this.liveCases = [];
+            this.progress = null;
+            this.cancelling = false;
+            this.returnLive();
+            this.connectFeed("run");
+            if (!record) {
+                api(endpoint("/api/diagnostics", runId)).then(data => {
+                    if (this.activeId !== runId) return;
+                    if (data.status === "running") this.liveRecord = data;
+                    // A terminal snapshot is recovered by replay or the next health poll.
+                }).catch(() => {});
+            }
+        },
+
+        finishRun(record) {
+            if (record.run_id !== this.activeId) return;
+            if (record.network_report) this.liveNetwork = record.network_report;
+            this.liveRecord = record;
+            this.liveCases = record.benchmark_report?.case_results ?? this.liveCases;
+            this.activeId = null;
+            this.cancelling = false;
+            this.progress = null;
+            this.closeFeed("run");
+            this.updateWsStatus();
+            this.addLog("system", record.status === "completed"
+                ? "诊断完成，报告已写入历史" : record.error_message || this.statusLabel(record.status),
+            record.completed_at, record.status === "failed" ? "error" : "info");
+            this.cacheReport(record);
+            this.loadHistory();
+            this.loadBaseline();
+        },
+
+        closeFeed(name) {
+            const feed = feeds[name];
+            window.clearTimeout(feed.timer);
+            feed.timer = null;
+            const socket = feed.socket;
+            feed.socket = null;
+            socket?.close();
+        },
+
+        updateWsStatus() {
+            const main = this.activeId ? feeds.run : feeds.global;
+            this.wsStatus = main.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting";
+        },
+
+        connectFeed(name) {
+            this.closeFeed(name);
+            if (disposed || (name === "run" && !this.activeId)) return;
+            const feed = feeds[name];
+            const runId = name === "run" ? this.activeId : "";
+            const url = new URL("/ws/events", location.href);
+            url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+            url.search = new URLSearchParams({ run_id: runId, last_seq: String(feed.seq) });
+            const socket = new WebSocket(url);
+            feed.socket = socket;
+            this.updateWsStatus();
+            socket.onopen = () => {
+                if (feed.socket !== socket) return;
+                feed.seen = Date.now();
+                this.updateWsStatus();
+            };
+            socket.onmessage = ({ data }) => {
+                if (feed.socket !== socket) return;
+                feed.seen = Date.now();
+                feed.retry = 0;
+                let frame;
+                try { frame = JSON.parse(data); } catch { return; }
+                if (!frame || frame.event === "heartbeat" || !Number.isInteger(frame.seq) || frame.seq <= feed.seq) return;
+                feed.seq = frame.seq;
+                this.handleEvent(name, frame);
+            };
+            socket.onerror = () => socket.close();
+            socket.onclose = () => {
+                if (feed.socket !== socket || disposed) return;
+                feed.socket = null;
+                this.updateWsStatus();
+                const delay = BACKOFF[Math.min(feed.retry++, BACKOFF.length - 1)];
+                feed.timer = window.setTimeout(() => this.connectFeed(name), delay);
+            };
+        },
+
+        handleEvent(feed, frame) {
+            const { event, payload = {}, run_id: runId, timestamp } = frame;
+            if (feed === "global" && runId) {
+                // The scoped stream has the longer replay buffer for the active run.
+                if (!this.activeId && event === "run.started") this.refreshHealth();
+                return;
+            }
+            if (feed === "run" && runId !== this.activeId) return;
+            switch (event) {
+                case "log.line":
+                    this.addLog(Object.hasOwn(SECTIONS, payload.module) ? payload.module : "system",
+                        payload.module === "diagnostics" ? `诊断 · ${payload.message}` : payload.message, timestamp, payload.level);
+                    break;
+                case "run.started":
+                    this.addLog("system", `诊断开始 · ${this.tierName(payload.tier)}`, timestamp);
+                    break;
+                case "network.progress": {
+                    const stages = {
+                        detect_routing: "检测代理路由", probe_ip_and_gateways: "探测 IPPure 与 OpenAI 网关",
+                        compare_exits: "比对直连和代理出口",
+                    };
+                    this.addLog("network", stages[payload.stage] ?? payload.stage, timestamp);
+                    if (payload.fallback_reason) this.addLog("network", payload.fallback_reason, timestamp, "warn");
+                    break;
+                }
+                case "network.completed":
+                    if (feed === "run" || !this.activeId) this.liveNetwork = payload;
+                    this.addLog("network", `测量完成 · IPPure ${this.fmt(payload.ippure?.purity_score, 1)}%`, timestamp);
+                    break;
+                case "benchmark.case_started":
+                    this.progress = payload;
+                    this.addLog("benchmark", `第 ${payload.index} / ${payload.total} 题 · ${payload.title}`, timestamp);
+                    break;
+                case "benchmark.codex_event":
+                    this.addLog("codex", `第 ${payload.turn} 轮 · ${payload.item_type ?? payload.event?.type} · ${payload.preview ?? ""}`, timestamp);
+                    break;
+                case "benchmark.case_completed": {
+                    const index = this.liveCases.findIndex(item => item.case_id === payload.case_id);
+                    if (index >= 0) this.liveCases.splice(index, 1, payload);
+                    else this.liveCases.push(payload);
+                    this.addLog("benchmark", `${payload.title} · ${this.statusLabel(payload.status)} · ${this.fmt(payload.score, 1)} 分`, timestamp);
+                    break;
+                }
+                case "run.completed":
+                    this.finishRun(payload);
+                    break;
+                case "sniffer.metric":
+                    this.mergeSnifferEvents([payload]);
+                    this.addLog("sniffer", `${payload.path} · TTFT ${this.ms(payload.ttft_ms)}${payload.anomaly_flags.length ? ` · ${payload.anomaly_flags.join(" / ")}` : ""}`,
+                        timestamp, payload.anomaly_flags.length ? "warn" : "info");
+                    this.refreshSniffer();
+                    break;
+            }
+        },
+
+        async refreshSniffer(loadEvents = false) {
+            if (disposed) return;
+            if (!snifferRequest) {
+                const epoch = snifferEpoch;
+                snifferRequest = api("/api/sniffer/status").then(status => {
+                    if (epoch === snifferEpoch && !this.switchingSniffer) this.sniffer = status;
+                })
+                    .catch(() => {}).finally(() => { snifferRequest = null; });
+            }
+            await snifferRequest;
+            if (loadEvents) {
+                try { this.mergeSnifferEvents(await api("/api/sniffer/events?limit=50")); } catch {}
+            }
+        },
+        mergeSnifferEvents(events) {
+            this.sniffEvents = [...new Map([...events, ...this.sniffEvents].map(event => [event.event_id, event])).values()]
+                .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 50);
+            if (this.tab === "sniffer") this.queueChart();
+        },
+        async toggleSniffer() {
+            if (this.switchingSniffer) return;
+            this.switchingSniffer = true;
+            snifferEpoch++;
+            this.clipboardText = "";
+            try {
+                this.sniffer = this.sniffer.running
+                    ? await api("/api/sniffer/stop", { method: "POST" })
+                    : await api("/api/sniffer/start", jsonRequest("POST", {
+                        mode: "reverse_proxy", port: this.config.sniffer_port, upstream_base_url: this.config.sniffer_upstream_url,
+                    }));
+                this.notify(this.sniffer.running ? "本地嗅探代理已启用" : "本地嗅探代理已停止");
+                await this.refreshSniffer(true);
+                this.refreshHealth();
+            } catch (error) {
+                this.reportError(error, "无法切换嗅探代理");
+                this.refreshSniffer();
+            } finally {
+                this.switchingSniffer = false;
+            }
+        },
+        async copySnifferCommand() {
+            if (!this.snifferCommand) return;
+            try {
+                await navigator.clipboard.writeText(this.snifferCommand);
+                this.clipboardText = "";
+                this.notify("已复制启动命令");
+            } catch {
+                this.clipboardText = this.snifferCommand;
+                this.$nextTick(() => this.$refs.commandText?.select());
+            }
+        },
+
+        cacheReport(report) {
+            reportCache.set(report.run_id, report);
+            if (reportCache.size > 100) reportCache.delete(reportCache.keys().next().value);
+        },
+        async loadReport(id) {
+            if (reportCache.has(id)) return reportCache.get(id);
+            const report = await api(endpoint("/api/diagnostics", id));
+            if (report.status !== "running") this.cacheReport(report);
+            return report;
+        },
+        async loadHistory(offset = this.historyOffset) {
+            const epoch = ++historyEpoch;
+            this.historyLoading = true;
+            try {
+                const query = new URLSearchParams({ limit: String(HISTORY_SIZE), offset: String(offset) });
+                if (this.historyTier) query.set("tier", this.historyTier);
+                if (this.historyModel) query.set("model", this.historyModel);
+                const page = await api(`/api/history?${query}`);
+                if (epoch !== historyEpoch) return;
+                if (!page.runs.length && offset > 0 && page.total) {
+                    return this.loadHistory(Math.max(0, offset - HISTORY_SIZE));
+                }
+                this.historyOffset = offset;
+                this.historyTotal = page.total;
+                this.knownHistoryModels = [...new Set([
+                    ...this.knownHistoryModels, ...page.runs.map(row => row.codex_model).filter(Boolean),
+                ])];
+                this.historyRows = page.runs.map(row => ({
+                    ...row, purity: reportCache.get(row.run_id)?.network_report?.ippure?.purity_score ?? null,
+                }));
+                if (this.tab === "history") this.queueChart();
+                const completed = page.runs.filter(row => row.status !== "running");
+                for (let i = 0; i < completed.length; i += 6) {
+                    const results = await Promise.allSettled(completed.slice(i, i + 6).map(row => this.loadReport(row.run_id)));
+                    if (epoch !== historyEpoch) return;
+                    const reports = new Map(results.filter(item => item.status === "fulfilled")
+                        .map(({ value }) => [value.run_id, value]));
+                    for (const row of this.historyRows) {
+                        if (reports.has(row.run_id)) {
+                            row.purity = reports.get(row.run_id).network_report?.ippure?.purity_score ?? null;
+                        }
+                    }
+                }
+                if (this.tab === "history") this.queueChart();
+            } catch (error) {
+                if (epoch === historyEpoch) this.reportError(error, "历史记录加载失败");
+            } finally {
+                if (epoch === historyEpoch) this.historyLoading = false;
+            }
+        },
+        async openHistory(id) {
+            const epoch = ++selectionEpoch;
+            try {
+                // Fetch the selected snapshot even when a cached copy supplied a chart point.
+                const report = await api(endpoint("/api/diagnostics", id));
+                if (epoch !== selectionEpoch) return;
+                if (report.status !== "running") this.cacheReport(report);
+                this.selectedHistory = id;
+                this.historicalRecord = report;
+                this.viewMode = "history";
+                this.$nextTick(() => this.$refs.resultPanel.scrollIntoView({ behavior: "smooth", block: "start" }));
+            } catch (error) {
+                if (epoch === selectionEpoch) this.reportError(error, "诊断记录加载失败");
+            }
+        },
+        returnLive() {
+            selectionEpoch++;
+            this.viewMode = "live";
+            this.selectedHistory = null;
+        },
+
+        changeTab(tab) {
+            this.tab = tab;
+            if (tab === "sniffer") this.refreshSniffer(true);
+            this.queueChart();
+        },
+        queueChart() {
+            if (animation !== null) cancelAnimationFrame(animation);
+            this.$nextTick(() => {
+                if (disposed) return;
+                if (animation !== null) cancelAnimationFrame(animation);
+                animation = requestAnimationFrame(() => {
+                    animation = null;
+                    this.drawChart();
+                });
+            });
+        },
+        drawChart() {
+            if (!window.Chart || !this.$refs.trendCanvas) return;
+            const history = this.tab === "history";
+            const items = (history ? this.historyRows : this.sniffEvents).slice().reverse();
+            const values = keys => items.map(item => item[keys] ?? null);
+            const series = (label, color, data, type) => ({
+                label, type, data, borderColor: color, backgroundColor: type === "bar" ? `${color}55` : color,
+                borderWidth: type === "bar" ? 1 : 2, pointRadius: 3, pointHoverRadius: 5,
+                tension: 0.24, borderRadius: 4, maxBarThickness: 16,
+            });
+            chart?.destroy();
+            chart = new Chart(this.$refs.trendCanvas, {
+                type: "line",
+                data: {
+                    labels: items.map(item => this.time(history ? item.completed_at ?? item.started_at : item.timestamp, history)),
+                    datasets: history ? [
+                        series("Sanity Score", "#55bdff", values("sanity_score"), "line"),
+                        series("IPPure 纯净度", "#56dcbc", values("purity"), "line"),
+                    ] : [
+                        series("TTFT", "#55bdff", values("ttft_ms"), "bar"),
+                        series("思考耗时", "#b0a0ff", values("thinking_duration_ms"), "line"),
+                    ],
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false, animation: false,
+                    interaction: { mode: "index", intersect: false },
+                    plugins: { legend: { display: false }, tooltip: { displayColors: true } },
+                    scales: {
+                        x: { ticks: { color: "#91a3b9", maxTicksLimit: 5 }, grid: { color: "#203043" } },
+                        y: { min: 0, max: history ? 100 : undefined,
+                            suggestedMax: history ? undefined : 1000,
+                            ticks: { color: "#91a3b9", maxTicksLimit: 6 }, grid: { color: "#203043" } },
+                    },
+                    onHover: (event, elements) => { event.native.target.style.cursor = history && elements.length ? "pointer" : "default"; },
+                    onClick: (_event, elements) => {
+                        if (history && elements.length) this.openHistory(items[elements[0].index].run_id);
+                    },
+                },
+            });
+        },
+    };
+};

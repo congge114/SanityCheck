@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Packaging (PyInstaller)
+build/
+dist/
+
+# Local data & OS files
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+Thumbs.db

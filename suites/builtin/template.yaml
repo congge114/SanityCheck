@@ -1,0 +1,76 @@
+# 自定义题库模板。请改用唯一 id，保留 tier: custom。
+# fixtures 仅允许沙盒内相对文件路径。validators 每项有独立 id、权重（默认 1）和 required。
+# test_code 由隔离的 Python 子进程运行，所有 test_* 函数通过 assert 表达预期。
+# 删除 detection_confidence 可让加载器根据题目数量和判分器类型计算置信度。
+schema_version: '1.0'
+id: my-custom-suite
+name: 自定义题库模板
+description: 示例包含四类确定性判分器。
+tier: custom
+version: 1.0.0
+author: SanityCheck
+tags:
+- deterministic
+is_builtin: false
+metadata:
+  estimated_tokens: 800
+  estimated_duration_sec: 20
+  detection_confidence: 0.85
+cases:
+- id: square
+  title: 纯函数、自定义测试与文件约束
+  category: example
+  prompt: |
+    在 solution.py 实现 square(n) 返回整数 n 的平方。不要使用 eval 或 exec。
+    保持 contract.txt 不变，最终只返回 JSON {"status":"ready"}。
+  fixtures:
+  - path: contract.txt
+    content: |
+      square: int -> int
+  validators:
+  - type: ast_check
+    id: source
+    required: true
+    config:
+      target_file: solution.py
+      required_symbols:
+      - square
+      forbidden_calls:
+      - eval
+      - exec
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: |
+        from solution import square
+
+        def test_square():
+            assert square(-3) == 9
+            assert square(0) == 0
+            assert square(100) == 10000
+  - type: format_check
+    id: strict-json
+    required: true
+    config:
+      target: agent_message
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            const: ready
+  - type: sandbox_state
+    id: files
+    required: true
+    config:
+      files_must_exist:
+      - solution.py
+      files_must_be_unchanged:
+      - contract.txt
+      max_modified_files: 1
