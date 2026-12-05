@@ -74,7 +74,18 @@
         <aside class="sidebar" aria-label="工作区侧边栏">
             <div class="workspace-head">
                 <a href="/" class="brand">
-                    <span class="brand-mark"><svg class="icon"><use href="#i-pulse"/></svg></span>
+                    <span class="brand-mark" aria-hidden="true">
+                        <svg class="brand-svg" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+                            <defs>
+                                <linearGradient id="brand-pulse-grad" x1="14" y1="64" x2="86" y2="24" gradientUnits="userSpaceOnUse">
+                                    <stop offset="0%" stop-color="#5856d6"/>
+                                    <stop offset="50%" stop-color="#007aff"/>
+                                    <stop offset="100%" stop-color="#30d158"/>
+                                </linearGradient>
+                            </defs>
+                            <path d="M18 51 L30 51 L39 32 L51 72 L82 28" stroke="url(#brand-pulse-grad)" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                    </span>
                     <strong>SanityCheck</strong>
                 </a>
                 <span class="env-badge mono" x-text="health ? health.os : 'Local'"></span>
