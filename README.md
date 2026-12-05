@@ -15,7 +15,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-389%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-396%20Passed-10B981"/>
 </p>
 
 ---
@@ -73,7 +73,7 @@
 - **双通道防泄漏 + 三域名分流一致性**：对比直连与代理出口，同时零 Token 并发探测 `auth.openai.com`、`api.openai.com`、`chatgpt.com` 的出口 IP、ASN、`cf-ray` 边缘机房与 `cf-mitigated` 信号，发现分流漂移立即触发 `SPLIT_ROUTING_HIGH_RISK`。
 
 ### 6. 多软件适配、第三方自定义模型目录与本地认证缓存体检
-- 支持 **Codex CLI**、**Claude Code**、**Gemini CLI** 与 **OpenAI 兼容 API**。
+- 支持 **Codex CLI**、**Claude Code**、**Gemini / Antigravity CLI（原生兼容 `gemini` 与 `agy` 双协议，含多轮与 `--effort`）** 与 **OpenAI 兼容 API**；内置跨平台增强路径自动探测，设置栏支持直接粘贴带引号路径、目录或 macOS `.app`（如 `ChatGPT.app`、`Antigravity.app`、`Gemini.app`）。
 - 只读解析 `$CODEX_HOME/config.toml`、`models_cache.json` 与自定义 `model_catalog_json`（兼容 LiteLLM、`cc-switch` 接入的 Claude Opus / Sonnet / DeepSeek 等），评测时保留用户 `model_provider` 配置，严格阻断读取 `auth.json` 或任何密钥。
 - **本地认证缓存体检与原子备份重置**：仅读取认证文件元数据（绝不读取 Token 内容），连续同模型低分自动提示 `SESSION_POISONING_SUSPECTED`，支持 `O_NOFOLLOW | O_EXCL` + `0o600` + `fsync` 一键安全备份并清理。
 - **可选混合模型裁判 & 横向对比 & 本地嗅探代理**：支持配置独立裁判模型（OpenAI / Anthropic / Gemini）、勾选 2–4 次历史记录横向矩阵对比，以及可选的 `127.0.0.1` 无根证书本地 SSE 延迟嗅探代理（默认关闭）。
@@ -114,6 +114,8 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe main.py
 ```
+
+> **Windows 端提示**：日常使用建议优先下载 **Releases** 中的正式版免安装包 `SanityCheck-Windows-x64.zip`。由于主要开发与验收环境为 macOS，**在 Windows 端运行非正式版（预发布版或 `main` 分支源码）时，如遇到环境依赖、路径、沙盒或系统版本差异导致的报错，建议直接使用 AI 编程助手（如 Codex CLI、Antigravity、Claude Code 等）结合报错信息协助定位与处理**。
 
 默认绑定 `http://127.0.0.1:18920`（占用自动顺延）并打开原生桌面窗口（若未安装 `pywebview` 则自动降级到默认浏览器），关闭窗口时优雅退出不留僵尸进程。
 
@@ -201,7 +203,7 @@ SanityCheck/
 │   ├── styles.css              # 液态玻璃视觉样式系统
 │   ├── favicon.png             # 浏览器标签页图标
 │   └── vendor/                 # 本地化离线依赖（chart.umd.min.js / alpine.min.js，SHA-384 锁定）
-└── tests/                      # 389 项离线自动化测试（零真实 API 消耗）
+└── tests/                      # 396 项离线自动化测试（零真实 API 消耗）
 ```
 
 ---

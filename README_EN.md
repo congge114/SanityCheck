@@ -15,7 +15,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-389%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-396%20Passed-10B981"/>
 </p>
 
 ---
@@ -72,7 +72,7 @@ Evaluated locally by five deterministic validators by default; when the optional
 - **Dual-Channel + 3-Domain Split-Routing**: Verifies direct vs. proxied egress and concurrently probes `auth.openai.com`, `api.openai.com`, and `chatgpt.com` at zero token cost for IP, ASN, `cf-ray` PoP, and `cf-mitigated` headers (`SPLIT_ROUTING_HIGH_RISK`).
 
 ### 6. Multi-Agent Support, Custom Model Catalogs & Local Auth Cache Inspection
-- Supports **Codex CLI**, **Claude Code**, **Gemini CLI**, and **OpenAI-compatible APIs**.
+- Supports **Codex CLI**, **Claude Code**, **Gemini / Antigravity CLI (native dual-protocol support for `gemini` and `agy`, including multi-turn and `--effort`)**, and **OpenAI-compatible APIs**, with enhanced cross-platform CLI auto-discovery (accepting quoted paths, directories, and macOS `.app` bundles such as `ChatGPT.app`, `Antigravity.app`, and `Gemini.app`).
 - Read-only parsing of `$CODEX_HOME/config.toml`, `models_cache.json`, and custom `model_catalog_json` (compatible with LiteLLM / `cc-switch` catalogs hosting Claude Opus / Sonnet / DeepSeek) while preserving custom `model_provider` routing and strictly blocking reads of `auth.json`.
 - **Metadata-Only Auth Cache Inspection & Atomic Reset**: Detects `SESSION_POISONING_SUSPECTED` on repeated same-model low scores and offers one-click `O_NOFOLLOW | O_EXCL` + `0o600` + `fsync` backup and reset without ever reading token contents.
 - **Optional Hybrid LLM Judge, Cross-Run Comparison & Local Sniffer**: Compare 2–4 historical runs side by side or optionally enable the loopback-only (`127.0.0.1`) zero-MITM-cert SSE latency sniffer (off by default).
@@ -113,6 +113,8 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe main.py
 ```
+
+> **Windows Note**: For daily use, prefer the official portable release `SanityCheck-Windows-x64.zip` from **Releases**. Because primary development and verification take place on macOS, **when running non-official builds (pre-releases or `main` branch source) on Windows, we recommend using an AI coding assistant (such as Codex CLI, Antigravity, or Claude Code) to inspect logs and troubleshoot any environment- or OS-specific errors**.
 
 Binds `http://127.0.0.1:18920` (auto-incrementing if busy) and launches the native desktop window (falling back gracefully to your default browser if `pywebview` is absent). Closing the window cleanly shuts down the server and database.
 
@@ -200,14 +202,14 @@ SanityCheck/
 │   ├── styles.css              # Liquid Glass design system
 │   ├── favicon.png             # Browser tab icon
 │   └── vendor/                 # Vendored offline JS (chart.umd.min.js / alpine.min.js, SHA-384 pinned)
-└── tests/                      # 389 offline automated tests (zero real API usage)
+└── tests/                      # 396 offline automated tests (zero real API usage)
 ```
 
 ---
 
 ## Development & Testing
 
-All 389 tests run offline using `respx`, cross-platform mock CLI stubs, and headless launcher stubs—**zero real API keys or token spend required**:
+All 396 tests run offline using `respx`, cross-platform mock CLI stubs, and headless launcher stubs—**zero real API keys or token spend required**:
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
