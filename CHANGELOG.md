@@ -1,0 +1,222 @@
+# SanityCheck 版本更新记录与开发续接文档（CHANGELOG & Handoff）
+
+> 本文档同时作为 **版本更新日志** 与 **新对话 / Codex CLI 续接上下文**。开启新会话或交给 Codex 修改代码前，可直接引用本文件。
+
+---
+
+## 1. 当前项目状态速览
+
+- **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
+- **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
+- **分支与版本**：
+  - 主分支：`main`
+  - 远端最新 Tag：`v3.0.4`（commit `19b8ac5`）
+  - 本地最新 Commit：`c73160b`（2026-12-06，**尚未 `git push` 到 `origin/main`**，加上本文档后可一并推送）
+- **验证基线**：
+  - `pytest -q`：**396 passed**
+  - `scripts/build_app.py --check`：**6/6 PASS**
+  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（均含 `v3.0.4` / T10）
+- **本机 macOS 开发环境要点**：
+  - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
+  - 本机已验证 CLI：
+    - Codex CLI：`/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`（`codex-cli 0.173.0-alpha.4.1`）
+    - Antigravity CLI：`~/.local/bin/agy`（`1.5.25`）及 `/Applications/Gemini.app/Contents/Helpers/agy`（`1.5.5`）
+  - 注意：`/Applications/Antigravity.app` 本身只包含 Electron GUI 与 desktop helper，不含 `agy` 可执行文件，因此 T10 已做 `.app` → 伴随 `agy` 映射。
+
+### 核心目录职责
+
+| 目录 / 文件 | 职责 |
+| :--- | :--- |
+| `main.py` / `app.py` | 入口与 FastAPI 应用装配；支持 `--desktop`（默认 `pywebview`）、`--browser`、`--no-browser` |
+| `core/config.py` | `AppSettings` 配置持久化（含 `case_timeout_multiplier` 0.5–4.0 等） |
+| `core/models.py` | Pydantic v2 核心数据模型（评测结果、4D 维度分、标准规则、梯度报告等） |
+| `core/platform.py` | 跨平台代理探测、数据目录、CLI 路径自动发现（macOS `/etc/paths*`、`.app` 映射、Windows 常见目录） |
+| `core/profiles.py` | 模型画像 & 二维 `BUILTIN_MODEL_STANDARDS`（Model Family × Reasoning Effort）匹配引擎 |
+| `core/scorer.py` | 综合评分、4D 降智雷达、降智归因（含 `REASONING_BYPASS_WARNING`、`EFFORT_GRADIENT_FLAT` 等） |
+| `core/storage.py` | SQLite WAL 持久化、幂等 `ALTER TABLE` 迁移、WAL 并发锁指数退避重试 |
+| `probe/codex_runner.py` | Codex CLI JSONL 执行器、推理 token 遥测解析、空闲卡死看门狗、`cli_secrets()` 脱敏 |
+| `probe/codex_auth.py` | Codex 认证缓存元数据检测与 TOCTOU 安全的原子备份/重置 |
+| `probe/runners/base.py` | 多 CLI 通用 JSONL 执行器基类（支持多可执行文件名、流式事件、secrets 脱敏） |
+| `probe/runners/gemini_cli.py` | `GeminiCLIRunner` 双协议实现（标准 `gemini` CLI + Antigravity `agy` CLI） |
+| `probe/agent_models.py` | 各 Agent 模型列表发现（Codex 本地缓存、OpenAI API `/models`、Claude/Gemini 静态回退+本地 settings） |
+| `probe/benchmark.py` | 评测编排引擎、LLM/校验超时解耦、Turn-1 0-token 重试、A/B 梯度校验、用例间冷却 |
+| `probe/validators.py` | 单测校验器与 Windows AppContainer 沙箱（含只读 Python 运行时缓存） |
+| `probe/case_generator.py` | 基于固定种子的动态题目生成器（含 `schedule_state_v1`、`vision_captcha` 纯 stdlib PNG） |
+| `suites/builtin/` | 5 套内置题库：`lite` / `standard` / `deep` / `frontier` / `ultra` + `template.yaml` & `suites/schema.json` |
+| `api/routes.py` | REST API 与 WebSocket 实时事件流（含 `GET /api/agents`、`GET /api/standards`、`GET /api/suites`） |
+| `static/` | 离线前端（`index.html`、`app.js`、`styles.css`、`favicon.png`、`vendor/`） |
+| `scripts/build_app.py` / `sanitycheck.spec` | PyInstaller 打包脚本、资源校验（`--check`）、vendored 资源拉取（`--fetch-vendor`） |
+
+---
+
+## 2. 待办与下一步规划（Next Up）
+
+### P0 · T11：Antigravity (`agy`) 动态模型列表与标准矩阵补齐（刚发现）
+- **现状问题**：`probe/agent_models.py` 对 `gemini_cli` 仅静态写死了 3 个兜底模型（`gemini-2.5-pro`、`gemini-2.5-flash`、`gemini-3-pro-preview`），再补充读取 `~/.gemini/settings.json` 或 `~/.gemini/antigravity-cli/settings.json` 中的单个 `model` 字段；当这两个文件不存在时，下拉框只显示这 3 个旧模型。
+- **已验证能力**：本机实测 `agy models`（耗时约 4s，带旋转进度条输出）可直接返回账号全部可用模型（20 个），格式为 `<slug>  <Display Name>`，包括：
+  - `gemini-4-neon-{low,medium,high,xhigh}`
+  - `gemini-4-carbon-{low,medium,high}`
+  - `gemini-4-hydrogen-{low,medium,high,xhigh}`
+  - `gemini-pro-orchestrator` / `gemini-pro-orchestrator-neon` / `gemini-pro-orchestrator-argon`
+  - `claude-opus-5-5-{low,medium,high}` / `claude-sonnet-5-5-{low,medium,high}`
+- **建议改动范围**：
+  1. `probe/agent_models.py`：当 `gemini_cli` 解析到的可执行文件为 Antigravity `agy` 时，异步调用 `agy models`（短超时如 6–8s、内存短期 TTL 缓存、清理 `\r`/ANSI/spinner 动画行、透传代理环境、过滤无效 ID、失败静默回退静态列表），保留 `display_name`。
+  2. `core/profiles.py`：`claude-opus-5-5-*`、`claude-sonnet-5-5-*`、`gemini-pro-orchestrator*` 已可命中现有规则；需为 `gemini-4-*`（`neon` / `carbon` / `hydrogen`）补充标准匹配，并支持在 `reasoning_effort` 未显式指定时从 slug 末尾（`-low` / `-medium` / `-high` / `-xhigh`）推断默认强度。
+  3. `probe/runners/gemini_cli.py`：实测确认 `agy --model gemini-4-neon-high` 同时传 `--effort` 是否冲突或冗余，必要时做去重/保护。
+  4. `tests/`：为 `agy models` 解析（含 `\r` spinner、失败回退、缓存）和 `gemini-4-*` 标准解析补齐单测。
+  5. 验证通过后重打 `/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`。
+
+### P1 · 可选：GitHub Actions 跨平台自动 CI 与 Release 打包
+- 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
+
+### P2 · 待推送提交
+- 本地 commit `c73160b`（及本 `CHANGELOG.md`）尚未推送至 `origin/main`。
+
+---
+
+## 3. 版本更新记录（Changelog）
+
+### [Unreleased] — 2026-12-06（本地 commit `c73160b`，待 push）
+- **文档更新**（`README.md`、`README_EN.md`）：
+  - 新增 Windows 使用提示：普通用户优先下载正式版 `SanityCheck-Windows-x64.zip`；使用非正式版/源码在 Windows 运行时，建议配合 AI 编程助手定位和处理环境报错。
+  - 同步 T10 Antigravity CLI (`agy`) 支持说明与 `396 Passed` 测试徽章。
+
+---
+
+### `v3.0.4` — 2026-12-06（commit `19b8ac5` · T10）
+**主题：跨平台 CLI 自动发现增强 + Antigravity (`agy`) 原生支持 + SQLite WAL 并发重试**
+
+- **CLI 路径自动探测增强**（`core/platform.py`）：
+  - macOS 新增读取 `/etc/paths` 与 `/etc/paths.d/*`。
+  - 扩展 macOS / Windows 常见 CLI 安装路径（`pnpm`、`bun`、`yarn`、`fnm`、`mise`、`asdf`、`cargo`、`scoop`、`WinGet`、`.claude/local`、`Gemini.app/Contents/Helpers`、`Antigravity` 等）。
+  - 支持自动剥离路径首尾引号（`"..."` / `'...'`）、目录路径与 macOS `.app` bundle 自动解析，以及 `Antigravity.app` → 伴随 `agy` 映射。
+- **Antigravity (`agy`) 双协议执行器**（`probe/runners/base.py`、`probe/runners/gemini_cli.py`）：
+  - `GeminiCLIRunner` 扩展 `executables = ("gemini", "agy")`，同时兼容标准 Gemini CLI（`--approval-mode`）与 Antigravity CLI（`-p --output-format stream-json --input-format stream-json --mode plan|accept-edits --sandbox --disable-slash-commands --effort ... --conversation ...`）。
+  - 适配 `agy` 的 `event` 键 JSONL 信封格式，解析 `thinking_tokens` 与 `cache_read_tokens`。
+  - 提示：`agy` 在非支持地区直连会返回 `Eligibility check failed`，实测评测需确保代理/TUN 在支持地区。
+- **模型配置回退**（`probe/agent_models.py`）：
+  - `gemini_cli` 新增只读回退读取 `~/.gemini/antigravity-cli/settings.json`（含符号链接/目录安全校验）。
+- **设置页文案更新**（`static/index.html`）：
+  - 标签更新为 `Gemini / Antigravity CLI 路径`，补充自动探测、目录、`.app` 与 `~/.local/bin/agy` 占位提示。
+- **稳定性修复**（`core/storage.py`）：
+  - 修复并发 `init_db()` 偶发 `sqlite3.OperationalError: database is locked`，为 `PRAGMA journal_mode=WAL` 增加 5 次指数退避重试。
+- **测试**：`tests/test_multi_runners.py`、`tests/test_platform_proxy.py` 扩充；全量 **396 passed**。
+
+---
+
+### `v3.0.3` — 2026-12-05（commit `4a03185`）
+**主题：v3.0 正式版双语文档重写**
+
+- 全面更新 `README.md` 与 `README_EN.md`，对齐 v3.0 功能、二维标准矩阵、`frontier` 题库、4D 雷达、A/B 梯度校验与桌面版下载安装说明。
+
+---
+
+### `v3.0.2` — 2026-12-05（commit `a94691b`）
+**主题：修复 Codex CLI 推理 token 漏解析导致的误报「疑似跳过思考」**
+
+- **根因**：反查 `codex-cli 0.173.0-alpha.4.1` 二进制确认，`TurnCompletedEvent.usage` 实际序列化字段为 **`reasoning_output_tokens`**（而非 `reasoning_tokens`），导致此前每次 Codex 评测都误触 `REASONING_BYPASS_WARNING` 并被封顶 78.0 分。
+- **修复**（`probe/codex_runner.py`）：`_consume_event` 新增解析 `reasoning_output_tokens`、`thoughts_token_count`、`output_tokens_details.reasoning_output_tokens`，以及 `reasoning` item 的 `item.content`。
+- **测试**：`tests/test_benchmark_engine.py` 新增回归测试；全量 **389 passed**。
+
+---
+
+### `v3.0.1` — 2026-12-05（commit `aad9a59` · T9.6）
+**主题：评测抗卡死看门狗、0-token 重试与超时可观测性**
+
+- **改动文件**：`probe/benchmark.py`、`probe/codex_runner.py`、`probe/runners/base.py`、`tests/test_benchmark_engine.py`
+- **核心改动**：
+  - 新增空闲卡死看门狗（`idle_timeout_sec`、`CodexTurnOutput.stalled`），忽略仅握手事件（`thread.started` / `turn.started`）。
+  - 为 `CodexRunner` 增加 `cli_secrets()` 脱敏，超时时将脱敏后的 `stderr` 尾部信息透出到结果/事件流。
+  - 新增 Turn-1 `0-token` 单次新沙箱自动重试。
+  - 新增可中断的 `1.5s` 用例间冷却（仅上一题耗时 `>= 2000ms` 时触发，不影响 mock 单测速度）。
+- **测试**：全量 **385 passed**。
+
+---
+
+### `v3.0.0` — 2026-12-05（commit `70a9fa6` · T6–T9.5）
+**主题：二维 `模型 × 推理强度` 标准矩阵、`frontier` 旗舰题库、4D 降智雷达、A/B 梯度校验与超时/Windows 缓存架构升级**
+
+- **T6 · 二维标准矩阵**（`core/profiles.py`、`api/routes.py`、`suites/schema.json`、`suites/builtin/template.yaml`）：
+  - 新增 OpenAI / Claude / Gemini 二维 `(Model Family × Reasoning Effort)` 标准表 `BUILTIN_MODEL_STANDARDS` 与 `resolve_model_standard`（纯 `fnmatchcase` glob 匹配），提供 `GET /api/standards`。
+  - 支持题库级可选 `model_standards`（最多 32 条规则）。
+  - 架构修复：未指定 `reasoning_effort`（`None`）默认映射为 `"medium"`，`"minimal"` / `"none"` 映射为 `"low"`，避免退回泛化画像。
+- **T7 · 4D 降智雷达与 `frontier` 题库**（`core/scorer.py`、`core/models.py`、`core/storage.py`、`probe/case_generator.py`、`suites/builtin/frontier.yaml`、`probe/suite_loader.py`）：
+  - 新增 4 维评分 `DimensionScore`（`correctness` / `reasoning_depth` / `discipline` / `craft`）。
+  - 新增 `schedule_state_v1` 动态题目生成器与 `frontier.yaml`（4 道旗舰区分度题目 + 内置三家 `model_standards`）。
+  - SQLite 幂等迁移新增 `standard_label`、`dimensions_json` 字段。
+  - 架构修复：移除隐藏的 `include_frontier: bool = False`，`GET /api/suites` 默认返回全部 5 套内置题库。
+- **T8 · 可选 A/B 推理强度梯度校验**（`probe/benchmark.py`、`core/scorer.py`）：
+  - 共享固定随机种子，对比 `low` vs `high/xhigh/max` 表现；推送 `effort_gradient.phase` WS 事件；输出 `EffortGradientReport` 与 `EFFORT_GRADIENT_FLAT` 归因；带天花板保护（`>= 92` 判 `inconclusive`）。
+  - 架构修复：`core/scorer.py` 格式化 `dimension.score` 前增加 `None` 保护。
+- **T9 · Liquid Glass UI 升级**（`static/index.html`、`static/app.js`、`static/styles.css`）：
+  - 新增 `Frontier` 标签、防抖实时 `GET /api/standards` 预览胶囊、A/B 梯度校验开关、Chart.js 4D 雷达图 + 实际/目标对照表（`@container` 响应式 + 旧记录 3 柱回退）、题库抽屉 `model_standards` 表格。
+- **T9.5 · 超时解耦与 Windows 沙箱缓存**（`core/config.py`、`probe/benchmark.py`、`probe/validators.py`）：
+  - 将 LLM 轮次预算与本地单测校验宽限（`+45s`）分离，按推理强度与多轮次数动态缩放；新增用户可配 `AppSettings.case_timeout_multiplier`（`0.5–4.0`）。
+  - Windows AppContainer 新增按指纹缓存的只读 Python 运行时（`get_data_dir() / "windows_unit_runtime" / <fingerprint>`），消除每题复制 stdlib + `icacls /T` 带来的 10–30s 开销。
+  - 将 `status == "timeout"` 排除在 `reasoning_bypass_warning` 之外，避免超时误报跳过思考。
+- **测试**：全量 **364 passed**，`build_app.py --check` **6/6 PASS**。
+
+---
+
+### `v2.3.2` — 2026-12-05（commit `43adffb`）
+**主题：Windows 10/11 实机交接包 2 个根因 Bug 修复（解决 11 个失败用例）**
+
+- **AppContainer `WinError 203` 修复**（`probe/validators.py`）：
+  - 根因：`UnitTestValidator._run()` 剥离了中间启动器 `_WINDOWS_LAUNCHER` 的 `LOCALAPPDATA`/`APPDATA` 并覆盖 `USERPROFILE`，导致 `CreateProcessW` 报 `[WinError 203] ERROR_ENVVAR_NOT_FOUND`。
+  - 修复：为中间启动器保留宿主机 profile 变量（仍剥离 API keys），并通过 `GetAppContainerFolderPath`（配 `CoTaskMemFree`）为沙箱子进程构造排序后的双 `\0` 结尾 UTF-16LE `lpEnvironment`（`CREATE_UNICODE_ENVIRONMENT`）。
+- **Python 3.12 auth 缓存备份 409 修复**（`probe/codex_auth.py`）：
+  - 根因：Windows 上 CPython 3.12 的 `Path.lstat().st_ctime_ns` 返回 `CreationTime`，而 `os.fstat(fd).st_ctime_ns` 返回 `ChangeTime`，误触发 `Authentication cache changed during backup`。
+  - 修复：跨 API `_unchanged(..., same_stat_api=False)` 在 Windows 上跳过 `st_ctime_ns` 比对，保留 `samestat`、`S_ISREG`、非链接、`(st_size, st_mtime_ns, st_nlink)` 及同 API `st_birthtime_ns` 校验（POSIX 保持完整 `st_ctime_ns`）。
+- **测试**：全量 **285 passed**。
+
+---
+
+### 图标与桌面打包里程碑（`v2.3.1` → `fcb28a2` · 2026-12-05）
+- **`fcb28a2` / `d21d814`**：放弃初版 3D 玻璃盾牌图标，改为纯 Quartz 矢量 **苹果极简线稿 Pulse-Check 图标**（白底超椭圆 + `#5856D6` → `#007AFF` → `#30D158` 渐变脉冲对勾：`assets/SanityCheck.icns`、`assets/SanityCheck.ico`、`static/favicon.png` 及侧边栏 `.brand-mark` SVG）；新增英文 `README_EN.md`。
+- **`v2.3.1` (`d046863` · T5)**：`pywebview>=5.3,<6.0` 原生桌面窗口、禁用非主线程 uvicorn 信号处理、`stdout/stderr is None` 时设 `log_config=None`、离线本地化 `chart.umd.min.js` (4.4.9) & `alpine.min.js` (3.14.9)（SHA-384 校验）、`scripts/build_app.py`、`sanitycheck.spec`（补齐 `collect_data_files('webview', subdir='js')` 解决 PyInstaller hook 漏文件问题）。验证 **271 passed**。
+- **`fb8a962` (T4.5)**：支持 Codex `model_catalog_json`（兼容 LiteLLM / `cc-switch`）并保留自定义 `model_provider` 路由。
+
+---
+
+### 早期基础版本（2026-12-04 ~ 2026-12-05）
+- **`v2.3.0` (`3635e04`)**：模型画像、混合 LLM 裁判、历史评测对比。
+- **`fd0b619` (v2.2)**：`ultra` 题库与固定种子动态题目生成器。
+- **`9ac1f74` (v2.1)**：多 Agent 执行器（Codex / Claude Code / Gemini CLI / OpenAI API）与厂商网关探测。
+- **`v2.0.0-rc1` (`3065fc1` · T1–T4)**：0-token 三域名分流检测（`auth.openai.com` / `api.openai.com` / `chatgpt.com` + `cf-mitigated`）、推理遥测与 `state-aliasing-micro`、纯 stdlib PNG `vision_captcha` 多模态题、Codex auth 缓存元数据检查与 `O_NOFOLLOW | O_EXCL` (`0o600`) 原子备份/重置、Liquid Glass UI。
+- **`b273183`**：初始版本。
+
+---
+
+## 4. 开发与验收硬性约束（新对话 / Codex 必读）
+
+1. **安全与隐私**：绝不读取 `auth.json` 凭据内容；日志、报错、超时 `stderr`、模型列表均不得泄露 API Key / Token / 自定义 `base_url`。
+2. **100% 离线前端**：禁止引入任何外部 CDN 资源，所有 JS/CSS 必须放在 `static/vendor/` 并通过 `scripts/build_app.py --check`。
+3. **视觉风格一致性**：保持 **Linear 左侧边栏 × Apple 白色 Liquid Glass + 大号水印 + 极简 Pulse-Check 图标**。
+4. **数据库向后兼容**：SQLite 表结构变更必须使用幂等 `ALTER TABLE` 迁移，兼容旧版用户数据库；保留 WAL 并发锁退避重试。
+5. **跨平台隔离**：Mac 为唯一主开发源头；所有 Windows 专属逻辑严格包裹在 `is_windows()` / `os.name == "nt"` 分支内，避免双向破坏。
+6. **发布包形式**：GitHub Release 统一采用 **便携免安装 `onedir` 压缩包**（`SanityCheck-macOS-arm64.zip` / `SanityCheck-Windows-x64.zip`），不打 `onefile` 单文件 EXE。
+7. **Git 操作习惯**：默认由用户在终端手动执行 `git push` 与发布 tag，AI 除非被明确要求不要代推远端。
+8. **macOS 覆盖安装注意事项**：重新覆盖 `/Applications/SanityCheck.app` 后，运行中的旧进程不会自动切换，需 **`Cmd + Q`** 彻底退出或 `killall SanityCheck` 后再重开。
+
+---
+
+## 5. 常用命令速查（macOS）
+
+```bash
+PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3
+
+# 1. 全量单元测试（当前基线：396 passed）
+$PY -m pytest -q
+
+# 2. 打包前检查（当前基线：6/6 PASS）
+$PY scripts/build_app.py --check
+
+# 3. 重打 macOS App、安装到 /Applications 并生成发布 ZIP
+$PY scripts/build_app.py
+rm -rf /Applications/SanityCheck.app
+ditto dist/SanityCheck.app /Applications/SanityCheck.app
+ditto -c -k --sequesterRsrc --keepParent dist/SanityCheck.app dist/SanityCheck-macOS-arm64.zip
+
+# 4. 彻底退出旧进程并重启新版 App
+killall SanityCheck 2>/dev/null; sleep 1; open /Applications/SanityCheck.app
+```
