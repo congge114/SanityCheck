@@ -427,6 +427,9 @@ async def test_mock_required_failures(
 @pytest.mark.parametrize(("usage", "expected"), [
     ({"reasoning_tokens": 0, "output_tokens_details": {"reasoning_tokens": 9}}, 0),
     ({"reasoning_tokens": True, "output_tokens_details": {"reasoning_tokens": 9}}, 9),
+    ({"reasoning_output_tokens": 312}, 312),
+    ({"thoughts_token_count": 128}, 128),
+    ({"output_tokens_details": {"reasoning_output_tokens": 45}}, 45),
     ({"output_tokens_details": {"reasoning_tokens": -1},
       "completion_tokens_details": {"reasoning_tokens": 7}}, 7),
     ({"output_tokens_details": []}, 0),
@@ -435,6 +438,12 @@ def test_reasoning_usage_precedence(usage: dict[str, Any], expected: int) -> Non
     output = CodexTurnOutput()
     _consume_event({"type": "turn.completed", "usage": usage}, output)
     assert output.reasoning_tokens == expected
+
+
+def test_reasoning_item_extracts_content_when_text_and_summary_missing() -> None:
+    output = CodexTurnOutput()
+    _consume_event({"type": "item.completed", "item": {"type": "reasoning", "content": [{"text": "step 1"}, "step 2"]}}, output)
+    assert (output.reasoning_events_count, output.reasoning_chars) == (1, 12)
 
 
 @pytest.mark.asyncio

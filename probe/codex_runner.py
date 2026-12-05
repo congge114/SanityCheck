@@ -582,7 +582,9 @@ def _consume_event(event: dict[str, Any], result: CodexTurnOutput) -> None:
                 elif item.get("type") == "reasoning":
                     result.reasoning_events_count += 1
                     result.reasoning_chars += (
-                        _reasoning_length(item.get("text")) or _reasoning_length(item.get("summary"))
+                        _reasoning_length(item.get("text"))
+                        or _reasoning_length(item.get("summary"))
+                        or _reasoning_length(item.get("content"))
                     )
         case "turn.completed":
             usage = event.get("usage")
@@ -591,11 +593,16 @@ def _consume_event(event: dict[str, Any], result: CodexTurnOutput) -> None:
                     value = usage.get(token_type)
                     if type(value) is int and value >= 0:
                         setattr(result, token_type, getattr(result, token_type) + value)
-                candidates = [usage.get("reasoning_tokens")]
+                candidates = [
+                    usage.get("reasoning_tokens"),
+                    usage.get("reasoning_output_tokens"),
+                    usage.get("thoughts_token_count"),
+                ]
                 for key in ("output_tokens_details", "completion_tokens_details"):
                     details = usage.get(key)
                     if isinstance(details, dict):
                         candidates.append(details.get("reasoning_tokens"))
+                        candidates.append(details.get("reasoning_output_tokens"))
                 result.reasoning_tokens += next(
                     (value for value in candidates if type(value) is int and value >= 0), 0,
                 )
