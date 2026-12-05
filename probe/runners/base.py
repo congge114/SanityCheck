@@ -61,6 +61,7 @@ def cli_secrets(*additional_names: str) -> tuple[str, ...]:
 
 class JSONLCLIRunner(BaseAgentRunner):
     executable: str
+    executables: tuple[str, ...] | None = None
     required_flags: frozenset[str]
 
     def __init__(self, override: str | None = None, *, secret_env: str = "OPENAI_API_KEY") -> None:
@@ -71,9 +72,9 @@ class JSONLCLIRunner(BaseAgentRunner):
     async def detect_cli(self, override: str | None = None) -> CodexCLIInfo:
         from probe.codex_runner import CodexCLIInfo, SandboxContext, _flags, _inspect_cli
 
-        binary = find_cli_binary((self.executable,), override if override is not None else self.override)
+        binary = find_cli_binary(self.executables or (self.executable,), override if override is not None else self.override)
         if binary is None:
-            self.cli_info = CodexCLIInfo(error=f"{self.display_name} CLI was not found")
+            self.cli_info = CodexCLIInfo(error=f"{self.display_name} was not found")
             return self.cli_info
         try:
             async with SandboxContext() as sandbox:
@@ -84,7 +85,7 @@ class JSONLCLIRunner(BaseAgentRunner):
                 raise ValueError("CLI inspection failed")
             (version_code, version), (help_code, help_text) = inspected
             flags = _flags(help_text)
-            missing = self.required_flags - flags
+            missing = self.missing_flags(flags)
             if version_code or help_code or missing:
                 message = f"Missing CLI flags: {', '.join(sorted(missing))}" if missing else "CLI inspection failed"
                 self.cli_info = CodexCLIInfo(binary=binary, error=message)
@@ -94,13 +95,23 @@ class JSONLCLIRunner(BaseAgentRunner):
                     binary=binary, version=redact_secrets(version.strip()[:200], secrets),
                     supported_flags=flags,
                 )
-                self.supports_multi_turn = "--resume" in flags
+                self.supports_multi_turn = self.resume_flag(flags) is not None
+                self.supports_reasoning_effort = bool(self.effort_args(flags, "high"))
         except (OSError, ValueError):
             self.cli_info = CodexCLIInfo(binary=binary, error=f"Could not inspect {self.display_name}")
         return self.cli_info
 
     def _secrets(self) -> tuple[str, ...]:
         return cli_secrets(self.secret_env)
+
+    def missing_flags(self, flags: frozenset[str]) -> set[str]:
+        return set(self.required_flags - flags)
+
+    def resume_flag(self, flags: frozenset[str]) -> str | None:
+        return "--resume" if "--resume" in flags else None
+
+    def effort_args(self, flags: frozenset[str], reasoning_effort: str | None) -> list[str]:
+        return []
 
     @abstractmethod
     def arguments(self, flags: frozenset[str], mode: SandboxMode) -> list[str]: ...
@@ -116,7 +127,7 @@ class JSONLCLIRunner(BaseAgentRunner):
         image_paths: list[Path] | None = None,
         idle_timeout_sec: float | None = None,
     ) -> CodexTurnOutput:
-        from probe.codex_models import MODEL_ID_PATTERN
+        from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN
         from probe.codex_runner import CodexTurnOutput, SandboxContext, run_cli_turn
 
         started = perf_counter()
@@ -132,22 +143,40 @@ class JSONLCLIRunner(BaseAgentRunner):
             raise ValueError("Unsupported sandbox mode")
         if codex_model is not None and not MODEL_ID_PATTERN.fullmatch(codex_model):
             raise ValueError("Invalid model ID")
-        if thread_id is not None and (not MODEL_ID_PATTERN.fullmatch(thread_id) or "--resume" not in cli.supported_flags):
+        resume_flag = self.resume_flag(cli.supported_flags)
+        if thread_id is not None and (not MODEL_ID_PATTERN.fullmatch(thread_id) or resume_flag is None):
             raise ValueError("Unsupported session ID or resume option")
+        if reasoning_effort and not REASONING_EFFORT_PATTERN.fullmatch(reasoning_effort):
+            raise ValueError("Invalid reasoning effort")
         args = self.arguments(cli.supported_flags, sandbox_mode)
         if codex_model is not None:
             if "--model" not in cli.supported_flags:
                 raise ValueError("CLI lacks --model")
             args.extend(["--model", codex_model])
         if thread_id is not None:
-            args.extend(["--resume", thread_id])
+            assert resume_flag is not None
+            args.extend([resume_flag, thread_id])
+        args.extend(self.effort_args(cli.supported_flags, reasoning_effort))
+        # NDJSON protocols with a different envelope are decoded from the captured stream.
+        wire_prompt = self.prompt_payload(args, cli.supported_flags, prompt)
+        custom_stream = wire_prompt != prompt
         async with SandboxContext() as controls:
             self.configure(args, cli.supported_flags, controls.sandbox_dir)
-            return await run_cli_turn(
-                cli.binary, args, prompt, sandbox_dir.resolve(strict=True), result,
+            output = await run_cli_turn(
+                cli.binary, args, wire_prompt, sandbox_dir.resolve(strict=True), result,
                 started, timeout_sec, cancel_event, on_event, self.consume_event, secrets=self._secrets(),
-                idle_timeout_sec=idle_timeout_sec,
+                idle_timeout_sec=None if custom_stream else idle_timeout_sec,
             )
+        await self.complete_output(cli.supported_flags, output, on_event)
+        return output
+
+    def prompt_payload(self, args: list[str], flags: frozenset[str], prompt: str) -> str:
+        return prompt
+
+    async def complete_output(
+        self, flags: frozenset[str], output: CodexTurnOutput, on_event: EventCallback | None,
+    ) -> None:
+        """Process vendor event envelopes that the shared CLI transport does not dispatch."""
 
     def configure(self, args: list[str], flags: frozenset[str], directory: Path) -> None:
         """Add optional vendor policy flags and files in a separate temporary directory."""

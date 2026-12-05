@@ -23,12 +23,13 @@ from core.models import (
 )
 from core.platform import is_windows
 from core.storage import StorageManager, _SCHEMA
-from probe.agent_models import discover_agent_models
+from probe.agent_models import _local_models, discover_agent_models
 from probe.codex_runner import SandboxContext
 from probe.network import (
     ANTHROPIC_URL, CHATGPT_URL, CLAUDE_WEB_URL, GEMINI_MODELS_URL, OPENAI_MODELS_URL, NetworkProbe,
 )
 from probe.runners import create_runner
+from probe.runners.gemini_cli import GeminiCLIRunner
 from probe.runners.openai_api import OpenAIAPIRunner
 
 _CLI = r'''
@@ -85,11 +86,11 @@ else:
 
 @pytest.fixture
 def make_vendor_cli(tmp_path: Path):
-    def create(name: str) -> Path:
+    def create(name: str, source: str = _CLI) -> Path:
         folder = tmp_path / f"{name} test"
         folder.mkdir()
         script = folder / "mock.py"
-        script.write_text(_CLI, encoding="utf-8")
+        script.write_text(source, encoding="utf-8")
         if is_windows():
             entry = folder / f"{name}.cmd"
             entry.write_text(f'@echo off\n"{sys.executable}" "%~dp0mock.py" {name} %*\n', encoding="utf-8")
@@ -290,3 +291,119 @@ async def test_agent_storage_isolates_agents_and_migrates_legacy_rows(tmp_path: 
     assert total == 1 and rows[0]["agent_id"] == "claude_code"
     assert [row["bench_score"] for row in await storage.get_baseline_samples("lite", "shared")] == [91]
     assert [row["bench_score"] for row in await storage.get_baseline_samples("lite", "shared", agent_id="claude_code")] == [70]
+
+
+_AGY = r'''
+import json
+from pathlib import Path
+import sys
+
+name, *args = sys.argv[1:]
+native = NATIVE
+if args == ["--version"]:
+    print("Antigravity 1.0-test")
+    raise SystemExit
+if args == ["--help"]:
+    print("-p --print --output-format --mode --sandbox --disable-slash-commands --effort --conversation --model"
+          + (" --input-format" if native else ""))
+    raise SystemExit
+assert args[:5] == ["-p=" if native else "-p", "--output-format", "stream-json", "--mode",
+                   "plan" if "--conversation" in args else "accept-edits"], args
+assert "--sandbox" in args and "--disable-slash-commands" in args
+assert args[args.index("--effort") + 1] == "high"
+if "--conversation" in args:
+    assert args[args.index("--conversation") + 1] == "agy-session"
+else:
+    assert args[args.index("--model") + 1] == "gemini-test"
+assert Path.cwd().name.startswith("sanitycheck_sbx_")
+wire = sys.stdin.buffer.read().decode("utf-8")
+if native:
+    assert args[args.index("--input-format") + 1] == "stream-json"
+    request = json.loads(wire)
+    assert request["event"] == "user"
+    prompt = request["message"]["content"]
+else:
+    prompt = wire
+assert prompt not in args and prompt.startswith("中文")
+def emit(kind, **data):
+    print(json.dumps({"event" if native else "type": kind, **data}, ensure_ascii=False), flush=True)
+emit("init", conversation_id="agy-session")
+usage = {"input_tokens": 31, "output_tokens": 10, "thinking_tokens": 7, "cached_input_tokens": 3}
+if native:
+    emit("step_update", step_update={"conversation_id": "agy-session", "text_delta": prompt[:2]})
+    emit("step_update", step_update={"text_delta": prompt[2:]})
+    emit("result", result={"status": "SUCCESS", "conversation_id": "agy-session", "usage": usage})
+else:
+    emit("message", message={"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "思考细节"}, {"type": "text", "text": prompt[:2]},
+    ]})
+    emit("text_delta", text=prompt[2:])
+    if "--conversation" in args:
+        emit("result", status="success", result=prompt, usage=usage)
+    else:
+        emit("result", result={"status": "success", "usage": usage})
+'''
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["type-envelope", "event-envelope"])
+async def test_antigravity_discovery_effort_resume_and_stream_events(
+    native: bool, make_vendor_cli, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = make_vendor_cli("agy", _AGY.replace("NATIVE", repr(native), 1))
+    monkeypatch.setattr("core.platform.build_augmented_env", lambda: {"PATH": str(entry.parent)})
+    runner = GeminiCLIRunner()
+    cli = await runner.detect_cli()
+    assert cli.available and cli.binary == entry and cli.version == "Antigravity 1.0-test"
+    assert runner.supports_multi_turn and runner.supports_reasoning_effort
+    assert runner.resume_flag(cli.supported_flags) == "--conversation"
+    async with SandboxContext() as box:
+        events = []
+        output = await runner.execute_turn(
+            "中文首轮", box.sandbox_dir, codex_model="gemini-test", reasoning_effort="high", on_event=events.append,
+        )
+        assert output.exit_code == 0 and not output.failed, output.stderr
+        assert output.thread_id == "agy-session" and output.agent_message == "中文首轮"
+        assert (output.input_tokens, output.output_tokens, output.reasoning_tokens, output.cached_input_tokens) == (31, 10, 7, 3)
+        if not native:
+            assert output.reasoning_events_count == 1 and output.reasoning_chars == 4
+        assert [event["type"] for event in events] == (
+            ["init", "step_update", "step_update", "result"] if native else ["init", "message", "text_delta", "result"]
+        )
+        resumed = await runner.execute_turn(
+            "中文续轮", box.sandbox_dir, "read-only", thread_id=output.thread_id, reasoning_effort="high",
+        )
+        assert resumed.exit_code == 0 and resumed.agent_message == "中文续轮"
+        with pytest.raises(ValueError, match="Invalid reasoning effort"):
+            await runner.execute_turn("中文", box.sandbox_dir, reasoning_effort="high;invalid")
+
+
+def test_antigravity_diagnostics_for_unknown_protocol_and_error_usage() -> None:
+    from probe.codex_runner import CodexTurnOutput
+
+    runner = GeminiCLIRunner()
+    reasons = runner.missing_flags(frozenset({"--output-format", "--mode"}))
+    assert any("--approval-mode" in reason and "--print" in reason for reason in reasons)
+    output = CodexTurnOutput()
+    runner.consume_event({
+        "type": "result", "result": {"is_error": True, "usage": {"thoughts_token_count": 9, "cached": 4}},
+    }, output)
+    assert output.failed and (output.reasoning_tokens, output.cached_input_tokens) == (9, 4)
+
+
+def test_gemini_model_discovery_falls_back_to_antigravity_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    gemini = tmp_path / ".gemini"
+    agy = gemini / "antigravity-cli"
+    agy.mkdir(parents=True)
+    (gemini / "settings.json").write_text('{"model":{"name":null}}', encoding="utf-8")
+    (agy / "settings.json").write_text('{"model":"gemini-hydrogen","api_key":"secret-ignored"}', encoding="utf-8")
+    models = _local_models("gemini_cli")
+    assert models.source_available and models.current_model == "gemini-hydrogen"
+    assert models.models[0].slug == "gemini-hydrogen" and models.models[0].is_current
+    assert any(model.slug == "gemini-2.5-pro" for model in models.models)
+    assert "secret-ignored" not in models.model_dump_json()
+    (gemini / "settings.json").write_text('{"model":{"name":"gemini-preferred"}}', encoding="utf-8")
+    assert _local_models("gemini_cli").current_model == "gemini-preferred"

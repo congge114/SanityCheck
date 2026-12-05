@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -70,7 +72,14 @@ class StorageManager:
     async def init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         async with self._connect() as db:
-            await db.execute("PRAGMA journal_mode=WAL")
+            for attempt in range(5):
+                try:
+                    await db.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or attempt == 4:
+                        raise
+                    await asyncio.sleep(0.05 * (attempt + 1))
             await db.executescript(_SCHEMA)
             await self._apply_migrations(db)
 

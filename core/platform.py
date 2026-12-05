@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+_MACOS_PATHS_FILE = Path("/etc/paths")
+_MACOS_PATHS_DIR = Path("/etc/paths.d")
+_BUNDLE_CLI_DIRS = (
+    Path("Contents/Resources/codex-cli/bin"), Path("Contents/Helpers"),
+    Path("Contents/Resources/bin"), Path("Contents/MacOS"),
+)
 
 
 def is_macos() -> bool:
@@ -16,6 +24,25 @@ def is_macos() -> bool:
 
 def is_windows() -> bool:
     return sys.platform == "win32"
+
+
+def _macos_system_paths() -> list[Path]:
+    try:
+        sources = [_MACOS_PATHS_FILE, *sorted(_MACOS_PATHS_DIR.iterdir())]
+    except OSError:
+        sources = [_MACOS_PATHS_FILE]
+    directories = []
+    for source in sources:
+        try:
+            if not source.is_file():
+                continue
+            for line in source.read_text(encoding="utf-8").splitlines():
+                candidate = Path(line.strip())
+                if candidate.is_absolute() and candidate.is_dir():
+                    directories.append(candidate)
+        except (OSError, ValueError):
+            continue
+    return directories
 
 
 def build_augmented_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -32,10 +59,16 @@ def build_augmented_env(extra_env: dict[str, str] | None = None) -> dict[str, st
     if is_macos():
         home = Path.home()
         additions = [
-            Path("/opt/homebrew/bin"), Path("/usr/local/bin"),
-            home / ".npm-global" / "bin", home / ".volta" / "bin", home / ".local" / "bin",
+            *_macos_system_paths(),
+            Path("/opt/homebrew/bin"), Path("/opt/homebrew/sbin"), Path("/usr/local/bin"),
+            *(home / entry for entry in (
+                ".local/bin", ".claude/local", ".npm-global/bin", ".volta/bin", ".bun/bin", "Library/pnpm",
+                ".pnpm-global/bin", ".yarn/bin", ".cargo/bin", ".asdf/shims", ".mise/shims", ".fnm/current/bin",
+            )),
             Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin"),
             Path("/Applications/Codex.app/Contents/Resources/codex-cli/bin"),
+            Path("/Applications/Gemini.app/Contents/Helpers"),
+            Path("/Applications/Antigravity.app/Contents/Resources/bin"),
         ]
         node_bins = [
             path for path in (home / ".nvm" / "versions" / "node").glob("*/bin")
@@ -52,6 +85,19 @@ def build_augmented_env(extra_env: dict[str, str] | None = None) -> dict[str, st
             ("APPDATA", ("npm",)),
             ("LOCALAPPDATA", ("Volta", "bin")),
             ("USERPROFILE", (".local", "bin")),
+            ("USERPROFILE", (".claude", "local")),
+            ("LOCALAPPDATA", ("Programs", "Antigravity", "bin")),
+            ("LOCALAPPDATA", ("Programs", "Antigravity")),
+            ("LOCALAPPDATA", ("Antigravity", "bin")),
+            ("LOCALAPPDATA", ("pnpm",)),
+            ("APPDATA", ("pnpm",)),
+            ("USERPROFILE", (".bun", "bin")),
+            ("USERPROFILE", (".cargo", "bin")),
+            ("USERPROFILE", ("scoop", "shims")),
+            ("LOCALAPPDATA", ("Microsoft", "WinGet", "Links")),
+            ("NVM_SYMLINK", ()),
+            ("PROGRAMFILES", ("nodejs",)),
+            ("LOCALAPPDATA", ("Programs", "nodejs")),
         ):
             if env.get(variable):
                 additions.append(Path(env[variable]).joinpath(*parts))
@@ -71,25 +117,79 @@ def find_codex_binary(override: str | None = None) -> Path | None:
     return find_cli_binary(("codex",), override)
 
 
-def find_cli_binary(names: tuple[str, ...], override: str | None = None) -> Path | None:
-    path = build_augmented_env()["PATH"]
-    if override:
-        candidate = Path(os.path.expandvars(override)).expanduser()
-        if candidate.is_file() and (is_windows() or os.access(candidate, os.X_OK)):
-            return candidate.resolve()
-        if candidate.name == str(candidate):
-            found = shutil.which(str(candidate), path=path)
-            if found:
-                return Path(found).absolute()
+def _cli_names(names: tuple[str, ...], windows: bool) -> tuple[str, ...]:
+    if not windows:
+        return names
+    return tuple(dict.fromkeys(variant for name in names for variant in (
+        (name,) if Path(name).suffix else (name, f"{name}.exe", f"{name}.cmd", f"{name}.bat")
+    )))
 
-    if is_windows():
-        names = tuple(dict.fromkeys(variant for name in names for variant in (
-            (name,) if Path(name).suffix else (name, f"{name}.exe", f"{name}.cmd", f"{name}.bat")
-        )))
+
+def _which_cli(names: tuple[str, ...], path: str) -> Path | None:
     for name in names:
-        found = shutil.which(name, path=path)
-        if found:
+        if found := shutil.which(name, path=path):
             return Path(found).absolute()
+    return None
+
+
+def _executable(path: Path, windows: bool) -> bool:
+    return path.is_file() and (windows or os.access(path, os.X_OK))
+
+
+def find_cli_binary(names: tuple[str, ...], override: str | None = None) -> Path | None:
+    windows, macos = is_windows(), is_macos()
+    names = _cli_names(names, windows)
+    entered = (override or "").strip()
+    if len(entered) >= 2 and entered[0] in {"'", '"'} and entered[-1] == entered[0]:
+        entered = entered[1:-1]
+    if not entered:
+        return _which_cli(names, build_augmented_env()["PATH"])
+    if "\x00" in entered:
+        return None
+
+    try:
+        candidate = Path(os.path.expandvars(entered)).expanduser()
+        if not windows and "\\" in entered and not candidate.exists():
+            # Finder/terminal drag-and-drop may escape spaces instead of quoting the path.
+            parts = shlex.split(entered)
+            if len(parts) == 1:
+                candidate = Path(os.path.expandvars(parts[0])).expanduser()
+        bundle = None
+        if macos:
+            bundle = next((parent for parent in candidate.parents if parent.suffix.casefold() == ".app"
+                           and candidate.relative_to(parent).parts[:2] == ("Contents", "MacOS")), None)
+            if candidate.suffix.casefold() == ".app":
+                bundle = candidate
+        windows_desktop = windows and candidate.name.casefold() == "antigravity.exe" and "agy" in names
+        root = bundle or (candidate.parent if windows_desktop else candidate)
+        if bundle is not None or windows_desktop or candidate.is_dir():
+            directories = (root, *(root / subdir for subdir in _BUNDLE_CLI_DIRS)) if macos else (
+                (root, root / "bin") if windows_desktop else (root,)
+            )
+            antigravity = windows_desktop or (bundle is not None and bundle.name.casefold() == "antigravity.app")
+            search_names = _cli_names(("agy",), windows) if antigravity and "agy" in names else names
+            for directory in directories:
+                for name in search_names:
+                    binary = directory / name
+                    if _executable(binary, windows):
+                        return binary.resolve()
+            if antigravity and "agy" in names:
+                locations = [Path.home() / ".local/bin"]
+                if macos:
+                    locations.append(Path("/Applications/Gemini.app/Contents/Helpers"))
+                for directory in locations:
+                    for name in search_names:
+                        binary = directory / name
+                        if _executable(binary, windows):
+                            return binary.resolve()
+                return _which_cli(search_names, build_augmented_env()["PATH"])
+            return None
+        if _executable(candidate, windows):
+            return candidate.resolve()
+        if not any(separator in entered for separator in ("/", "\\")) and str(candidate) == entered:
+            return _which_cli(_cli_names((entered,), windows), build_augmented_env()["PATH"])
+    except (OSError, RuntimeError, ValueError):
+        return None
     return None
 
 

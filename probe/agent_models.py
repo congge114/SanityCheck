@@ -22,21 +22,28 @@ def _local_models(agent_id: AgentId) -> CodexModelsResponse:
     folder, candidates = _LOCAL_MODELS[agent_id]
     current = None
     available = False
-    try:
-        directory = Path.home() / folder
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise OSError("Model settings directory is a link or not a directory")
-        config = json.loads(_read_local_file(directory / "settings.json"))
-        if isinstance(config, dict):
+    directory = Path.home() / folder
+    sources = [(directory,)]
+    if agent_id == "gemini_cli":
+        sources.append((directory, directory / "antigravity-cli"))
+    for parents in sources:
+        try:
+            for parent in parents:
+                info = parent.lstat()
+                if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise OSError("Model settings directory is a link or not a directory")
+            config = json.loads(_read_local_file(parents[-1] / "settings.json", max_bytes=2 * 1024 * 1024))
+            if not isinstance(config, dict):
+                continue
             available = True
             model = config.get("model")
             if agent_id == "gemini_cli" and isinstance(model, dict):
                 model = model.get("name")
             if isinstance(model, str) and MODEL_ID_PATTERN.fullmatch(model):
                 current = model
-    except (OSError, ValueError, RuntimeError):
-        pass
+                break
+        except (OSError, ValueError, RuntimeError):
+            continue
     names = dict.fromkeys((current, *candidates) if current else candidates)
     return CodexModelsResponse(
         current_model=current, source_available=available,

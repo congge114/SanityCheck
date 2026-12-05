@@ -153,6 +153,17 @@ def test_augmented_macos_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setattr(platform, "is_macos", lambda: True)
     monkeypatch.setattr(platform, "is_windows", lambda: False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    path_file = tmp_path / "paths"
+    path_dir = tmp_path / "paths.d"
+    path_dir.mkdir()
+    system_bin, package_bin = tmp_path / "system tools", tmp_path / "package-bin"
+    for directory in (system_bin, package_bin):
+        directory.mkdir()
+    path_file.write_text(f"  {system_bin}  \nrelative\n# comment\n{tmp_path / 'missing'}\n", encoding="utf-8")
+    (path_dir / "20-local").write_text(f"{package_bin}\n{system_bin}\n", encoding="utf-8")
+    (path_dir / "10-invalid").write_bytes(b"\xff")
+    monkeypatch.setattr(platform, "_MACOS_PATHS_FILE", path_file)
+    monkeypatch.setattr(platform, "_MACOS_PATHS_DIR", path_dir)
     bins = [tmp_path / ".nvm" / "versions" / "node" / version / "bin"
             for version in ["v9.0.0", "v20.2.0", "v20.10.0"]]
     for node_bin in bins:
@@ -165,6 +176,11 @@ def test_augmented_macos_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     assert entries.count(str(Path("/usr/local/bin"))) == 1
     assert entries.count(str(chatgpt_bin)) == 1
     assert str(codex_bin) in entries
+    assert entries.count(str(system_bin)) == 1 and entries.index(str(system_bin)) < entries.index(str(package_bin))
+    assert str(tmp_path / "missing") not in entries and "relative" not in entries
+    assert str(tmp_path / ".claude/local") in entries and str(tmp_path / "Library/pnpm") in entries
+    assert str(tmp_path / ".mise/shims") in entries
+    assert str(Path("/Applications/Antigravity.app/Contents/Resources/bin")) in entries
     assert entries[-3:] == list(map(str, reversed(bins)))
     assert env["PYTHONUTF8"] == "1"
 
@@ -175,14 +191,81 @@ def test_augmented_windows_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     app_data = tmp_path / "AppData" / "Roaming"
     local = tmp_path / "AppData" / "Local"
     npm = str(app_data / "npm")
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    nvm = tmp_path / "nvm-node"
+    programs = tmp_path / "Program Files"
     env = platform.build_augmented_env({
         "Path": npm.upper(), "AppData": str(app_data),
         "LocalAppData": str(local), "UserProfile": str(tmp_path),
+        "NVM_SYMLINK": str(nvm), "ProgramFiles": str(programs),
     })
     assert env["PATH"].split(";") == [
         npm.upper(), str(local / "Volta" / "bin"), str(tmp_path / ".local" / "bin"),
+        str(tmp_path / ".claude/local"),
+        str(local / "Programs/Antigravity/bin"), str(local / "Programs/Antigravity"), str(local / "Antigravity/bin"),
+        str(local / "pnpm"), str(app_data / "pnpm"), str(tmp_path / ".bun/bin"), str(tmp_path / ".cargo/bin"),
+        str(tmp_path / "scoop/shims"), str(local / "Microsoft/WinGet/Links"), str(nvm),
+        str(programs / "nodejs"), str(local / "Programs/nodejs"),
     ]
     assert env["PYTHONUTF8"] == "1"
+
+
+def _fake_binary(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    path.chmod(0o700)
+    return path.resolve()
+
+
+def test_cli_override_accepts_quotes_directories_and_macos_bundles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(platform, "is_windows", lambda: False)
+    monkeypatch.setattr(platform, "is_macos", lambda: True)
+    directory = tmp_path / "My CLI"
+    standalone = _fake_binary(directory / "codex")
+    assert platform.find_codex_binary(f'  "{standalone}"  ') == standalone
+    assert platform.find_codex_binary(f"'{directory}'") == standalone
+    assert platform.find_codex_binary(standalone.as_posix().replace(" ", "\\ ")) == standalone
+
+    chatgpt = tmp_path / "ChatGPT.app"
+    bundled = _fake_binary(chatgpt / "Contents/Resources/codex-cli/bin/codex")
+    desktop = _fake_binary(chatgpt / "Contents/MacOS/ChatGPT")
+    assert platform.find_codex_binary(str(chatgpt)) == bundled
+    assert platform.find_codex_binary(f'"{desktop}"') == bundled
+    gemini = tmp_path / "Gemini.app"
+    agy = _fake_binary(gemini / "Contents/Helpers/agy")
+    assert platform.find_cli_binary(("gemini", "agy"), str(gemini)) == agy
+
+
+def test_antigravity_app_uses_companion_and_explicit_missing_file_does_not_fall_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(platform, "is_windows", lambda: False)
+    monkeypatch.setattr(platform, "is_macos", lambda: True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    agy = _fake_binary(tmp_path / ".local/bin/agy")
+    bundle = tmp_path / "Antigravity.app"
+    desktop = _fake_binary(bundle / "Contents/MacOS/Antigravity")
+    assert platform.find_cli_binary(("gemini", "agy"), str(bundle)) == agy
+    assert platform.find_cli_binary(("gemini", "agy"), str(desktop)) == agy
+    monkeypatch.setattr(platform, "build_augmented_env", lambda: {"PATH": str(agy.parent)})
+    assert platform.find_cli_binary(("gemini", "agy"), str(tmp_path / "missing-command")) is None
+
+
+def test_windows_cli_directory_suffixes_and_antigravity_desktop_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(platform, "is_windows", lambda: True)
+    monkeypatch.setattr(platform, "is_macos", lambda: False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    cli = _fake_binary(tmp_path / "npm/codex.cmd")
+    assert platform.find_codex_binary(f'"{cli.parent}"') == cli
+    desktop = _fake_binary(tmp_path / "desktop/Antigravity.exe")
+    agy = _fake_binary(tmp_path / ".local/bin/agy.exe")
+    assert platform.find_cli_binary(("gemini", "agy"), f'"{desktop}"') == agy
+    bundled = _fake_binary(desktop.parent / "bin" / "agy.bat")
+    assert platform.find_cli_binary(("gemini", "agy"), str(desktop)) == bundled
 
 
 def test_proxy_detection_priority(monkeypatch: pytest.MonkeyPatch) -> None:

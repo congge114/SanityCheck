@@ -899,15 +899,15 @@
                     </select>
                 </label>
                 <label>代理覆盖地址<input class="control" x-model="settingsDraft.proxy_override" placeholder="留空则自动检测" spellcheck="false" autocomplete="off"></label>
-                <label>Codex CLI 路径<input class="control" x-model="settingsDraft.codex_binary" placeholder="留空则在 PATH 中查找" spellcheck="false"></label>
+                <label>Codex CLI 路径<input class="control" x-model="settingsDraft.codex_binary" placeholder="留空自动探测；可执行文件、目录或 ChatGPT.app" spellcheck="false"></label>
                 <label>Codex 模型<input class="control" x-model="settingsDraft.codex_model" list="codex-model-options" placeholder="留空则自动跟随本地模型" spellcheck="false" autocomplete="off"></label>
                 <datalist id="codex-model-options">
                     <template x-for="model in (agentCatalogs.codex ?? [])" :key="model.slug">
                         <option :value="model.slug"></option>
                     </template>
                 </datalist>
-                <label>Claude CLI 路径<input class="control" x-model="settingsDraft.claude_binary" placeholder="留空则在 PATH 中查找" spellcheck="false"></label>
-                <label>Gemini CLI 路径<input class="control" x-model="settingsDraft.gemini_binary" placeholder="留空则在 PATH 中查找" spellcheck="false"></label>
+                <label>Claude CLI 路径<input class="control" x-model="settingsDraft.claude_binary" placeholder="留空自动探测；可执行文件、目录或 macOS .app" spellcheck="false"></label>
+                <label>Gemini / Antigravity CLI 路径<input class="control" x-model="settingsDraft.gemini_binary" placeholder="留空自动探测；支持目录、Antigravity.app 或 ~/.local/bin/agy" spellcheck="false"></label>
                 <label>OpenAI 兼容 API Base URL<input class="control" type="url" required x-model="settingsDraft.openai_api_base_url" spellcheck="false"></label>
                 <label>API Key 环境变量名<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.openai_api_key_env" spellcheck="false"></label>
                 <label>OpenAI 兼容 API Key<input class="control" type="password" x-model="settingsDraft.openai_api_key"
