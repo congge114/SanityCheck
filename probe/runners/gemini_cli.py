@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from core.profiles import _model_slug, infer_effort_from_slug
 from probe.codex_runner import CodexTurnOutput, EventCallback, SandboxMode
 from probe.runners.base import JSONLCLIRunner
 
@@ -33,8 +34,13 @@ class GeminiCLIRunner(JSONLCLIRunner):
             return "--conversation" if "--conversation" in flags else None
         return super().resume_flag(flags)
 
-    def effort_args(self, flags: frozenset[str], reasoning_effort: str | None) -> list[str]:
+    def effort_args(
+        self, flags: frozenset[str], reasoning_effort: str | None, model: str | None = None,
+    ) -> list[str]:
         if reasoning_effort and self._is_antigravity(flags) and "--effort" in flags:
+            slug = _model_slug(model)
+            if infer_effort_from_slug(model) or (slug.endswith("-max") and len(slug) > 4):
+                return []
             return ["--effort", reasoning_effort]
         return []
 

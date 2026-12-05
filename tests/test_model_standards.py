@@ -12,7 +12,7 @@ with warnings.catch_warnings():
 
 from app import create_app
 from core.models import BenchmarkSuite, ModelStandardRule
-from core.profiles import BUILTIN_MODEL_STANDARDS, resolve_model_profile, resolve_model_standard
+from core.profiles import BUILTIN_MODEL_STANDARDS, infer_effort_from_slug, resolve_model_profile, resolve_model_standard
 from probe.suite_loader import SuiteLoader, SuiteValidationError
 
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -33,6 +33,9 @@ def loader(tmp_path: Path) -> SuiteLoader:
     ("claude-sonnet-4-5", "claude_sonnet", "duration_or_density"),
     ("claude-haiku", "claude_haiku", "none"),
     ("gemini-2.5-pro", "gemini_pro", "tokens_and_duration"),
+    ("gemini-4-neon", "gemini_pro", "tokens_and_duration"),
+    ("gemini-4-hydrogen", "gemini_pro", "tokens_and_duration"),
+    ("gemini-4-carbon", "gemini_balanced", "tokens_and_duration"),
     ("gemini-2.5-flash", "gemini_flash", "tokens_and_duration"),
 ])
 def test_builtin_matrix(model: str, family: str, mode: str) -> None:
@@ -47,7 +50,7 @@ def test_builtin_matrix(model: str, family: str, mode: str) -> None:
         rows.append((rule.correctness_pass, rule.min_reasoning_tokens, rule.min_reasoning_duration_ms))
     for column in zip(*rows):
         assert list(column) == sorted(column)
-    if family in {"openai_flagship", "openai_balanced", "gemini_pro", "gemini_flash"}:
+    if family in {"openai_flagship", "openai_balanced", "gemini_pro", "gemini_balanced", "gemini_flash"}:
         assert rows[-1][1] > rows[0][1] and rows[-1][2] > rows[0][2]
     if family in {"claude_opus", "claude_sonnet"}:
         assert rows[-1][2] > rows[0][2] and all(row[1] == 0 for row in rows)
@@ -171,3 +174,42 @@ def test_standards_api(tmp_path: Path, loader: SuiteLoader) -> None:
         assert client.get("/api/standards", params={**params, "suite_id": "missing"}).status_code == 404
         assert client.get("/api/standards", params={"agent_id": "unknown"}).status_code == 422
         assert isinstance(client.get("/api/profiles").json(), list)
+
+
+@pytest.mark.parametrize(("model", "effort", "profile"), [
+    *((f"gemini-4-{family}-{effort}", effort, "fast_lightweight" if effort == "low" else "flagship_reasoning")
+      for family in ("neon", "hydrogen") for effort in _EFFORTS[:-1]),
+    ("gemini-4-carbon-low", "low", "fast_lightweight"),
+    ("gemini-4-carbon-medium", "medium", "balanced_coding"),
+    ("gemini-4-carbon-high", "high", "flagship_reasoning"),
+    ("claude-opus-5-5-high", "high", "flagship_reasoning"),
+    ("claude-sonnet-5-5-low", "low", "fast_lightweight"),
+    ("google/GEMINI_4_NEON_XHIGH", "xhigh", "flagship_reasoning"),
+])
+def test_reasoning_effort_inferred_from_model(model: str, effort: str, profile: str) -> None:
+    assert infer_effort_from_slug(model) == effort
+    assert resolve_model_profile("auto", "gemini_cli", model, None).id == profile
+    assert resolve_model_profile("auto", "gemini_cli", model, "  ").id == profile
+    assert resolve_model_standard("auto", "gemini_cli", model, None)[1].matched_effort == effort
+
+
+@pytest.mark.parametrize(("explicit", "matched"), [(" medium ", "medium"), ("HIGH", "high"),
+                                                   ("minimal", "low"), ("none", "low")])
+def test_explicit_effort_overrides_model_slug(explicit: str, matched: str) -> None:
+    _, rule = resolve_model_standard("auto", "gemini_cli", "gemini-4-carbon-xhigh", explicit)
+    assert rule.matched_effort == matched
+    assert resolve_model_profile("auto", "gemini_cli", "gemini-4-carbon-xhigh", " medium ").id == "balanced_coding"
+
+
+def test_codex_max_slug_defaults_to_medium() -> None:
+    model = "gpt-5.1-codex-max"
+    assert infer_effort_from_slug(model) is None
+    assert infer_effort_from_slug("-high") is None
+    _, rule = resolve_model_standard("auto", "codex", model, None)
+    assert (rule.vendor_family, rule.matched_effort) == ("openai_flagship", "medium")
+
+
+@pytest.mark.parametrize("model", ["gemini-4-neon-high", "gemini-4-hydrogen-xhigh"])
+def test_frontier_gemini_models_match_suite_rule(loader: SuiteLoader, model: str) -> None:
+    _, standard = resolve_model_standard("auto", "gemini_cli", model, None, loader.get_suite("frontier"))
+    assert (standard.source, standard.label) == ("suite", "Frontier · Gemini Pro")

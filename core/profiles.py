@@ -42,7 +42,8 @@ MODEL_PROFILES = {
     ),
 }
 _LIGHT = re.compile(r"\b(?:mini|flash|haiku|nano|lite|luna)\b")
-_FLAGSHIP = re.compile(r"\b(?:o[134]|opus|gpt-6|sol|pro)\b")
+_FLAGSHIP = re.compile(r"\b(?:o[134]|opus|gpt-6|sol|pro|neon|hydrogen)\b")
+_EFFORT_SUFFIX = re.compile(r".+-(low|medium|high|xhigh)")
 
 
 def resolve_model_profile(
@@ -50,8 +51,8 @@ def resolve_model_profile(
 ) -> ModelProfileSpec:
     if requested != "auto":
         return MODEL_PROFILES[requested]
-    name = (model or "").casefold().replace("_", "-").rsplit("/", 1)[-1]
-    effort = (reasoning_effort or "").casefold()
+    name = _model_slug(model)
+    effort = (reasoning_effort or "").strip().lower() or infer_effort_from_slug(model)
     if effort in {"high", "xhigh", "max", "ultra"}:
         return MODEL_PROFILES["flagship_reasoning"]
     if effort == "low" or _LIGHT.search(name):
@@ -109,12 +110,21 @@ BUILTIN_MODEL_STANDARDS: tuple[tuple[str, ModelStandardRule], ...] = (
         ),
     ),
     *_family_standards(
-        "gemini_pro", "Gemini Pro", "*gemini*pro*", "tokens_and_duration", 0.48, 1.60, (
+        "gemini_pro", "Gemini Pro", "*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*",
+        "tokens_and_duration", 0.48, 1.60, (
             ("max", 89, 96, 95, 89, 700, 3600, "ultra"),
             ("xhigh", 87, 95, 94, 87, 550, 2800, "ultra"),
             ("high", 85, 93, 92, 85, 400, 2100, "deep"),
             ("medium", 79, 88, 87, 79, 150, 800, "standard"),
             ("low", 72, 82, 83, 73, 0, 0, "standard"),
+        ),
+    ),
+    *_family_standards(
+        "gemini_balanced", "Gemini 均衡", "*gemini-4-carbon*", "tokens_and_duration", 0.42, 1.45, (
+            ("xhigh/max", 82, 91, 90, 82, 320, 1600, "deep"),
+            ("high", 80, 89, 88, 80, 220, 1100, "deep"),
+            ("medium", 75, 85, 85, 75, 80, 500, "standard"),
+            ("low", 69, 80, 82, 71, 0, 0, "lite"),
         ),
     ),
     *_family_standards(
@@ -156,6 +166,11 @@ def _model_slug(model: str | None) -> str:
     return (model or "").casefold().replace("_", "-").rsplit("/", 1)[-1]
 
 
+def infer_effort_from_slug(model: str | None) -> str | None:
+    match = _EFFORT_SUFFIX.fullmatch(_model_slug(model))
+    return match[1] if match else None
+
+
 def _pattern_parts(pattern: str) -> list[str]:
     return pattern.casefold().replace("_", "-").split("|")
 
@@ -193,7 +208,8 @@ def resolve_model_standard(
     model still takes precedence. An unspecified effort matches wildcard rules.
     """
     profile = resolve_model_profile(requested, agent_id, model, reasoning_effort)
-    effort = (reasoning_effort or "").lower()
+    explicit_effort = (reasoning_effort or "").strip().lower()
+    effort = explicit_effort or (infer_effort_from_slug(model) or "")
     family = next((
         name for name, rule in BUILTIN_MODEL_STANDARDS if _matches_model_pattern(model, rule.model_pattern)
     ), "generic")

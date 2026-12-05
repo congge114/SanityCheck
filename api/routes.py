@@ -27,7 +27,7 @@ from core.profiles import (
 from core.proxy_detect import ProxyDetector
 from core.scorer import SanityScorer, evaluate_effort_gradient
 from core.storage import StorageManager
-from probe.agent_models import discover_agent_models
+from probe.agent_models import clear_agent_models_cache, discover_agent_models
 from probe.benchmark import BenchmarkEngine
 from probe.case_generator import MAX_SEED, resolve_seed
 from probe.codex_auth import inspect_codex_auth_cache, reset_codex_auth_cache
@@ -136,6 +136,7 @@ class AppServices:
         }
 
     async def invalidate_health_cache(self) -> None:
+        clear_agent_models_cache()
         async with self._health_lock:
             self._health_cli = self._health_route = None
         async with self._agents_lock:

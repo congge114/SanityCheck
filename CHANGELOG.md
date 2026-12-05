@@ -11,11 +11,11 @@
 - **分支与版本**：
   - 主分支：`main`
   - 远端最新 Tag：`v3.0.4`（commit `19b8ac5`）
-  - 本地最新 Commit：`c73160b`（2026-12-06，**尚未 `git push` 到 `origin/main`**，加上本文档后可一并推送）
+  - 远端 `origin/main` 最新 Commit：`be886da`（2026-12-06，含 `c73160b` 与本 `CHANGELOG.md`）；本地工作区含 **T11** 改动（**待 `git commit` / `git push`**）
 - **验证基线**：
-  - `pytest -q`：**396 passed**
+  - `pytest -q`：**431 passed**
   - `scripts/build_app.py --check`：**6/6 PASS**
-  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（均含 `v3.0.4` / T10）
+  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（均含 T11）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -38,7 +38,7 @@
 | `probe/codex_auth.py` | Codex 认证缓存元数据检测与 TOCTOU 安全的原子备份/重置 |
 | `probe/runners/base.py` | 多 CLI 通用 JSONL 执行器基类（支持多可执行文件名、流式事件、secrets 脱敏） |
 | `probe/runners/gemini_cli.py` | `GeminiCLIRunner` 双协议实现（标准 `gemini` CLI + Antigravity `agy` CLI） |
-| `probe/agent_models.py` | 各 Agent 模型列表发现（Codex 本地缓存、OpenAI API `/models`、Claude/Gemini 静态回退+本地 settings） |
+| `probe/agent_models.py` | 各 Agent 模型列表发现（Codex 本地缓存、OpenAI API `/models`、Antigravity `agy models` 动态拉取与缓存、Claude/Gemini 静态回退+本地 settings） |
 | `probe/benchmark.py` | 评测编排引擎、LLM/校验超时解耦、Turn-1 0-token 重试、A/B 梯度校验、用例间冷却 |
 | `probe/validators.py` | 单测校验器与 Windows AppContainer 沙箱（含只读 Python 运行时缓存） |
 | `probe/case_generator.py` | 基于固定种子的动态题目生成器（含 `schedule_state_v1`、`vision_captcha` 纯 stdlib PNG） |
@@ -51,35 +51,42 @@
 
 ## 2. 待办与下一步规划（Next Up）
 
-### P0 · T11：Antigravity (`agy`) 动态模型列表与标准矩阵补齐（刚发现）
-- **现状问题**：`probe/agent_models.py` 对 `gemini_cli` 仅静态写死了 3 个兜底模型（`gemini-2.5-pro`、`gemini-2.5-flash`、`gemini-3-pro-preview`），再补充读取 `~/.gemini/settings.json` 或 `~/.gemini/antigravity-cli/settings.json` 中的单个 `model` 字段；当这两个文件不存在时，下拉框只显示这 3 个旧模型。
-- **已验证能力**：本机实测 `agy models`（耗时约 4s，带旋转进度条输出）可直接返回账号全部可用模型（20 个），格式为 `<slug>  <Display Name>`，包括：
-  - `gemini-4-neon-{low,medium,high,xhigh}`
-  - `gemini-4-carbon-{low,medium,high}`
-  - `gemini-4-hydrogen-{low,medium,high,xhigh}`
-  - `gemini-pro-orchestrator` / `gemini-pro-orchestrator-neon` / `gemini-pro-orchestrator-argon`
-  - `claude-opus-5-5-{low,medium,high}` / `claude-sonnet-5-5-{low,medium,high}`
-- **建议改动范围**：
-  1. `probe/agent_models.py`：当 `gemini_cli` 解析到的可执行文件为 Antigravity `agy` 时，异步调用 `agy models`（短超时如 6–8s、内存短期 TTL 缓存、清理 `\r`/ANSI/spinner 动画行、透传代理环境、过滤无效 ID、失败静默回退静态列表），保留 `display_name`。
-  2. `core/profiles.py`：`claude-opus-5-5-*`、`claude-sonnet-5-5-*`、`gemini-pro-orchestrator*` 已可命中现有规则；需为 `gemini-4-*`（`neon` / `carbon` / `hydrogen`）补充标准匹配，并支持在 `reasoning_effort` 未显式指定时从 slug 末尾（`-low` / `-medium` / `-high` / `-xhigh`）推断默认强度。
-  3. `probe/runners/gemini_cli.py`：实测确认 `agy --model gemini-4-neon-high` 同时传 `--effort` 是否冲突或冗余，必要时做去重/保护。
-  4. `tests/`：为 `agy models` 解析（含 `\r` spinner、失败回退、缓存）和 `gemini-4-*` 标准解析补齐单测。
-  5. 验证通过后重打 `/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`。
+### P1 · 可选：Antigravity (`agy`) 手动推理强度透传与 A/B 梯度校验联动
+- **现状**：`api/routes.py` L255–267 仍将非 `codex` / `openai_api` 的 `reasoning_effort` 置为 `None`，且梯度校验检查 `supports_reasoning_effort` 前未调用 `detect_cli()`。由于 `agy models` 已按 `-low` / `-medium` / `-high` / `-xhigh` 变体列出模型且 T11 已支持从 slug 推断标准强度，日常评测不受影响；后续如需对基础模型名（如 `gemini-4-neon`）在 UI 手动切换 `--effort` 或开启 A/B 梯度校验，可单独放开。
 
 ### P1 · 可选：GitHub Actions 跨平台自动 CI 与 Release 打包
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
-### P2 · 待推送提交
-- 本地 commit `c73160b`（及本 `CHANGELOG.md`）尚未推送至 `origin/main`。
+### P2 · 待提交/推送改动
+- 本次 **T11** 改动位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（必要时顺手打 `v3.0.5` tag）。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地 commit `c73160b`，待 push）
-- **文档更新**（`README.md`、`README_EN.md`）：
+### [Unreleased] — 2026-12-06（本地工作区 · T11，待 commit / push）
+**主题：Antigravity (`agy`) 动态模型列表、`gemini-4-*` 二维标准矩阵与 `--effort` 冲突保护**
+
+- **Antigravity 动态模型发现**（`probe/agent_models.py`、`api/routes.py`）：
+  - 当 `gemini_cli` 解析到的可执行文件为 `agy`（含符号链接 `resolve()` 与 Windows `.exe`/`.cmd`/`.bat` 判定）时，在隔离临时目录异步调用 `agy models`（8s 超时、1 MiB `stdout` 上限、`stderr=DEVNULL`、复用进程树清理与 Windows `child_job` 竞态保护）。
+  - 兼容 Tab (`\t`) 与多空格（`\s{2,}`）两列格式，清洗 ANSI CSI/OSC、`\r` 覆写片段与 spinner 动画行，过滤表头、`Loading...` / `Note:` 等非模型行及含敏感凭据的条目，保留 `display_name` 并填充 `default_reasoning_level`；失败/超时/空输出静默回退静态列表。
+  - 透传 `proxy_override` 及未设置环境代理时探测到的系统代理（覆盖双击 `.app` 无 shell 环境变量场景），代理 URL 同步纳入脱敏集合。
+  - 新增 60s 短期内存 TTL 缓存（仅缓存成功的模型元组，按 `(binary, proxy_override, detected_proxy)` 分键；`_cache_generation` 防 in-flight 竞态写回；按 event loop 弱引用隔离 `asyncio.Lock`；每次合并实时读取本地 `settings.json` 的 `current_model` 并重新脱敏）；`AppServices.invalidate_health_cache()` 联动清理缓存。
+  - 本机实测 `agy 1.5.25` 首次拉取约 4.8s 返回全部 20 个模型，缓存命中约 24ms。
+- **`gemini-4-*` 标准矩阵与 slug 强度推断**（`core/profiles.py`、`suites/builtin/frontier.yaml`）：
+  - 新增 `infer_effort_from_slug()`，在 `reasoning_effort` 未显式指定时从 slug 末尾 `-low` / `-medium` / `-high` / `-xhigh` 推断默认强度（显式值优先，刻意排除 `-max` 以避免误伤 `gpt-5.1-codex-max`），同时作用于 `resolve_model_profile` 与 `resolve_model_standard`。
+  - `gemini_pro`（及 `frontier.yaml` 的 `Frontier · Gemini Pro`）扩展匹配 `*gemini-4-neon*|*gemini-4-hydrogen*`（同步加入 `_FLAGSHIP`）；新增 `gemini_balanced`（`Gemini 均衡`，`*gemini-4-carbon*`）5 档标准。
+- **`--effort` 冲突保护**（`probe/runners/base.py`、`probe/runners/gemini_cli.py`）：
+  - 核实 `agy 1.5.25` 在 `--model` 带强度后缀且 `--effort` 冲突时会报错 `--model %s conflicts with --effort=%s`。
+  - `JSONLCLIRunner.effort_args` 新增可选参数 `model: str | None = None`；`GeminiCLIRunner` 在 `model` 末尾已含 `-(low|medium|high|xhigh|max)` 时省略 `--effort`，基础模型名与续轮保持透传。
+- **测试**：`tests/test_multi_runners.py`、`tests/test_model_standards.py` 扩充（+35 用例）；全量 **431 passed**，`scripts/build_app.py --check` **6/6 PASS**。
+
+---
+
+### 文档同步 — 2026-12-06（commits `c73160b`、`be886da`，已推至 `origin/main`）
+- **文档更新**（`README.md`、`README_EN.md`、`CHANGELOG.md`）：
   - 新增 Windows 使用提示：普通用户优先下载正式版 `SanityCheck-Windows-x64.zip`；使用非正式版/源码在 Windows 运行时，建议配合 AI 编程助手定位和处理环境报错。
-  - 同步 T10 Antigravity CLI (`agy`) 支持说明与 `396 Passed` 测试徽章。
+  - 同步 T10 Antigravity CLI (`agy`) 支持说明与 `396 Passed` 测试徽章；新增 `CHANGELOG.md`。
 
 ---
 
@@ -205,7 +212,7 @@
 ```bash
 PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3
 
-# 1. 全量单元测试（当前基线：396 passed）
+# 1. 全量单元测试（当前基线：431 passed）
 $PY -m pytest -q
 
 # 2. 打包前检查（当前基线：6/6 PASS）

@@ -23,7 +23,8 @@ from core.models import (
 )
 from core.platform import is_windows
 from core.storage import StorageManager, _SCHEMA
-from probe.agent_models import _local_models, discover_agent_models
+from probe import agent_models
+from probe.agent_models import _local_models, _parse_agy_models, clear_agent_models_cache, discover_agent_models
 from probe.codex_runner import SandboxContext
 from probe.network import (
     ANTHROPIC_URL, CHATGPT_URL, CLAUDE_WEB_URL, GEMINI_MODELS_URL, OPENAI_MODELS_URL, NetworkProbe,
@@ -310,11 +311,13 @@ if args == ["--help"]:
 assert args[:5] == ["-p=" if native else "-p", "--output-format", "stream-json", "--mode",
                    "plan" if "--conversation" in args else "accept-edits"], args
 assert "--sandbox" in args and "--disable-slash-commands" in args
-assert args[args.index("--effort") + 1] == "high"
+model = args[args.index("--model") + 1] if "--model" in args else None
+if model and model.rsplit("-", 1)[-1] in {"low", "medium", "high", "xhigh", "max"}:
+    assert "--effort" not in args
+else:
+    assert args[args.index("--effort") + 1] == "high"
 if "--conversation" in args:
     assert args[args.index("--conversation") + 1] == "agy-session"
-else:
-    assert args[args.index("--model") + 1] == "gemini-test"
 assert Path.cwd().name.startswith("sanitycheck_sbx_")
 wire = sys.stdin.buffer.read().decode("utf-8")
 if native:
@@ -407,3 +410,200 @@ def test_gemini_model_discovery_falls_back_to_antigravity_settings(
     assert "secret-ignored" not in models.model_dump_json()
     (gemini / "settings.json").write_text('{"model":{"name":"gemini-preferred"}}', encoding="utf-8")
     assert _local_models("gemini_cli").current_model == "gemini-preferred"
+
+
+@pytest.mark.asyncio
+async def test_antigravity_execute_turn_omits_effort_for_model_variants(make_vendor_cli) -> None:
+    runner = GeminiCLIRunner(str(make_vendor_cli("agy", _AGY.replace("NATIVE", "False", 1))))
+    assert (await runner.detect_cli()).available
+    flags = runner.cli_info.supported_flags
+    async with SandboxContext() as box:
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            slug = f"gemini-4-neon-{effort}"
+            assert runner.effort_args(flags, "low", slug) == []
+            output = await runner.execute_turn("中文请求", box.sandbox_dir, codex_model=slug, reasoning_effort="high")
+            assert output.exit_code == 0, output.stderr
+    assert runner.effort_args(flags, "high", "Google/GEMINI_4_NEON_MAX") == []
+    for model in ("gemini-4-neon", "gemini-test", None):
+        assert runner.effort_args(flags, "high", model) == ["--effort", "high"]
+
+
+def test_parse_agy_models_strips_terminal_noise_and_secrets() -> None:
+    raw = (
+        "\x1b[?25l⠋ Loading...\r⠙ Fetching...\r\x1b[32mModel\tName\x1b[0m\n"
+        "\x1b]0;catalog\x07⠹ Loading...\r⠸ gemini-4-neon-high\tGemini \x00 4 Neon\n"
+        "\x1b7gemini-4-neon-high  Duplicate\n"
+        "vendor/claude-opus-low  Claude  fake-key\n"
+        "gemini-4-carbon-low\nLoading...\nFetching...\nError:\nNote:  ignored\nmy-fake-key-model\tHidden\n"
+        f"vendor/long-label\t{'x' * 140}\n"
+    )
+    assert _parse_agy_models(raw, ("fake-key",)) == (
+        ("gemini-4-neon-high", "Gemini 4 Neon"),
+        ("vendor/claude-opus-low", "Claude [redacted]"),
+        ("gemini-4-carbon-low", "gemini-4-carbon-low"),
+        ("vendor/long-label", "x" * 128),
+    )
+
+
+def test_agy_binary_detection_uses_platform_suffixes_and_resolved_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_models, "is_windows", lambda: True)
+    assert all(agent_models._is_agy_binary(Path(name)) for name in ("agy", "AGY.EXE", "agy.cmd", "agy.bat"))
+    monkeypatch.setattr(agent_models, "is_windows", lambda: False)
+    monkeypatch.setattr(Path, "resolve", lambda self: Path("/installed/agy"))
+    assert agent_models._is_agy_binary(Path("antigravity-alias"))
+
+
+_CATALOG_CLI = r'''
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+assert sys.argv[2:] == ["models"]
+assert sys.stdin.read() == ""
+assert not list(Path.cwd().iterdir())
+with Path(os.environ["T11_CATALOG_AUDIT"]).open("a", encoding="utf-8") as audit:
+    audit.write(json.dumps({
+        "cwd": os.getcwd(),
+        "proxy": [os.environ.get(key) for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")],
+    }) + "\n")
+mode = os.environ.get("T11_CATALOG_MODE")
+if mode == "timeout":
+    time.sleep(30)
+if mode == "oversized":
+    while True:
+        sys.stdout.write("x" * 65536)
+        sys.stdout.flush()
+if mode == "failure":
+    print("gemini-unusable")
+    raise SystemExit(1)
+if mode == "empty":
+    raise SystemExit(0)
+print("gemini-4-neon-high\tGemini 4 Neon")
+print("gemini-4-carbon-low  Gemini Carbon")
+print("unsafe-canary-api-key\tThis row should not appear")
+print("gemini-pro-orchestrator\tProxy " + os.environ.get("HTTPS_PROXY", "") + " canary-api-key")
+'''
+
+
+@pytest.fixture
+def agy_catalog(make_vendor_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    home = tmp_path / "home"
+    config = home / ".gemini" / "antigravity-cli" / "settings.json"
+    config.parent.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    audit = tmp_path / "catalog-audit.jsonl"
+    monkeypatch.setenv("T11_CATALOG_AUDIT", str(audit))
+    monkeypatch.setenv("T11_CATALOG_KEY", "canary-api-key")
+    monkeypatch.delenv("T11_CATALOG_MODE", raising=False)
+    for variable in agent_models._PROXY_KEYS:
+        monkeypatch.delenv(variable, raising=False)
+        monkeypatch.delenv(variable.lower(), raising=False)
+    binary = make_vendor_cli("agy", _CATALOG_CLI)
+    monkeypatch.setattr(agent_models, "find_cli_binary", lambda names, override: binary)
+    system_proxy = "http://system.proxy.test:7890"
+
+    def detect(self, override):
+        return ProxyDetectResult(
+            routing_mode=RoutingMode.MANUAL_PROXY if override else RoutingMode.SYSTEM_PROXY,
+            proxy_url=override or system_proxy,
+        )
+
+    monkeypatch.setattr(agent_models.ProxyDetector, "detect", detect)
+    clear_agent_models_cache()
+    yield config, audit, system_proxy
+    clear_agent_models_cache()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_agy_models_merge_cache_proxy_and_redaction(agy_catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, audit, system_proxy = agy_catalog
+    config.write_text('{"model":"gemini-4-neon-high"}', encoding="utf-8")
+    clock = [100.0]
+    monkeypatch.setattr(agent_models, "monotonic", lambda: clock[0])
+    settings = AppSettings(openai_api_key_env="T11_CATALOG_KEY")
+
+    def calls():
+        return [json.loads(row) for row in audit.read_text(encoding="utf-8").splitlines()]
+
+    first, concurrent = await asyncio.gather(*(discover_agent_models("gemini_cli", settings) for _ in range(2)))
+    assert first == concurrent and first.source_available
+    assert len(calls()) == 1 and calls()[0]["proxy"] == [system_proxy] * 3
+    assert first.current_model == "gemini-4-neon-high"
+    assert [(row.slug, row.display_name, row.default_reasoning_level, row.is_current) for row in first.models] == [
+        ("gemini-4-neon-high", "Gemini 4 Neon", "high", True),
+        ("gemini-4-carbon-low", "Gemini Carbon", "low", False),
+        ("gemini-pro-orchestrator", "Proxy [redacted] [redacted]", None, False),
+    ]
+    config.write_text('{"model":"vendor/missing-xhigh"}', encoding="utf-8")
+    clock[0] += 59.99
+    hit = await discover_agent_models("gemini_cli", settings)
+    assert len(calls()) == 1
+    assert hit.current_model == hit.models[0].slug == "vendor/missing-xhigh"
+    assert hit.models[0].is_current and hit.models[0].default_reasoning_level == "xhigh"
+    clock[0] += 0.02
+    await discover_agent_models("gemini_cli", settings)
+    assert len(calls()) == 2
+    clear_agent_models_cache()
+    await discover_agent_models("gemini_cli", settings)
+    assert len(calls()) == 3
+
+    proxy = "http://user:proxy-canary@proxy.test:8080"
+    monkeypatch.setenv("HTTPS_PROXY", "http://inherited.proxy.test")
+    manual = await discover_agent_models("gemini_cli", settings.model_copy(update={"proxy_override": proxy}))
+    assert len(calls()) == 4 and calls()[-1]["proxy"] == [proxy] * 3
+    assert "proxy-canary" not in manual.model_dump_json() and "canary-api-key" not in manual.model_dump_json()
+    assert all(not Path(call["cwd"]).exists() for call in calls())
+
+
+@pytest.mark.asyncio
+async def test_agy_catalog_does_not_replace_an_inherited_proxy(agy_catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, audit, _ = agy_catalog
+    inherited = "http://inherited.proxy.test"
+    monkeypatch.setenv("HTTPS_PROXY", inherited)
+    await discover_agent_models("gemini_cli", AppSettings())
+    assert json.loads(audit.read_text(encoding="utf-8"))["proxy"] == [None, inherited, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["failure", "empty", "timeout", "oversized", "gemini"])
+async def test_agy_catalog_failure_falls_back_and_is_never_cached(
+    mode: str, agy_catalog, make_vendor_cli, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, audit, _ = agy_catalog
+    if mode == "gemini":
+        binary = make_vendor_cli("gemini", _CATALOG_CLI)
+        monkeypatch.setattr(agent_models, "find_cli_binary", lambda *args: binary)
+    elif mode == "timeout":
+        monkeypatch.setattr(agent_models, "_AGY_TIMEOUT", 0.4)
+    elif mode == "oversized":
+        monkeypatch.setattr(agent_models, "_AGY_OUTPUT_LIMIT", 1024)
+    monkeypatch.setenv("T11_CATALOG_MODE", mode)
+    async with asyncio.timeout(4):
+        for _ in range(2):
+            result = await discover_agent_models("gemini_cli", AppSettings())
+            assert result == _local_models("gemini_cli") and not result.source_available
+    if mode == "gemini":
+        assert not audit.exists()
+    else:
+        calls = [json.loads(row) for row in audit.read_text(encoding="utf-8").splitlines()]
+        assert len(calls) == 2 and all(not Path(call["cwd"]).exists() for call in calls)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_agy_catalog_stops_and_reaps_child(agy_catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, audit, _ = agy_catalog
+    monkeypatch.setenv("T11_CATALOG_MODE", "timeout")
+    finish = AsyncMock(wraps=agent_models.finish_child)
+    monkeypatch.setattr(agent_models, "finish_child", finish)
+    async with asyncio.timeout(4):
+        task = asyncio.create_task(discover_agent_models("gemini_cli", AppSettings()))
+        while not audit.exists() or not audit.stat().st_size:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finish.assert_awaited_once()
+    assert finish.await_args.kwargs["stop"] is True and finish.await_args.args[0].returncode is not None
+    assert not Path(json.loads(audit.read_text(encoding="utf-8"))["cwd"]).exists()

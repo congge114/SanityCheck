@@ -110,7 +110,9 @@ class JSONLCLIRunner(BaseAgentRunner):
     def resume_flag(self, flags: frozenset[str]) -> str | None:
         return "--resume" if "--resume" in flags else None
 
-    def effort_args(self, flags: frozenset[str], reasoning_effort: str | None) -> list[str]:
+    def effort_args(
+        self, flags: frozenset[str], reasoning_effort: str | None, model: str | None = None,
+    ) -> list[str]:
         return []
 
     @abstractmethod
@@ -156,7 +158,7 @@ class JSONLCLIRunner(BaseAgentRunner):
         if thread_id is not None:
             assert resume_flag is not None
             args.extend([resume_flag, thread_id])
-        args.extend(self.effort_args(cli.supported_flags, reasoning_effort))
+        args.extend(self.effort_args(cli.supported_flags, reasoning_effort, codex_model))
         # NDJSON protocols with a different envelope are decoded from the captured stream.
         wire_prompt = self.prompt_payload(args, cli.supported_flags, prompt)
         custom_stream = wire_prompt != prompt
