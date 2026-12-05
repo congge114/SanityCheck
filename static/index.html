@@ -7,15 +7,15 @@
     <meta name="description" content="SanityCheck 本地诊断面板（Linear × Apple 液态玻璃白色新版），查看 IPPure、OpenAI 网关、Codex 算力评测与代理延迟。">
     <title>SanityCheck · Liquid Glass Studio</title>
     <link rel="stylesheet" href="/static/styles.css">
-    <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.9/dist/chart.umd.min.js"
-            integrity="sha384-b0GXujLkk9eYYSmcSfoyZbfyElGAQnDyY0skCHSG6w3JgTMFnz11ggrTAr7seu9f" crossorigin="anonymous"></script>
+    <script defer src="/static/vendor/chart.umd.min.js"
+            integrity="sha384-b0GXujLkk9eYYSmcSfoyZbfyElGAQnDyY0skCHSG6w3JgTMFnz11ggrTAr7seu9f"></script>
     <script defer src="/static/app.js"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"
-            integrity="sha384-9Ax3MmS9AClxJyd5/zafcXXjxmwFhZCdsT6HJoJjarvCaAkJlk5QDzjLJm+Wdx5F" crossorigin="anonymous"></script>
+    <script defer src="/static/vendor/alpine.min.js"
+            integrity="sha384-9Ax3MmS9AClxJyd5/zafcXXjxmwFhZCdsT6HJoJjarvCaAkJlk5QDzjLJm+Wdx5F"></script>
 </head>
 <body>
     <noscript><div class="boot-note">SanityCheck 诊断面板需要启用 JavaScript。<a href="/docs">打开 API 文档</a></div></noscript>
-    <div id="cdn-error" class="boot-note" hidden>无法加载 Alpine.js。请检查网络连接后刷新，或<a href="/docs">打开 API 文档</a>。</div>
+    <div id="cdn-error" class="boot-note" hidden>本地前端资源加载失败。请检查应用文件是否完整，或<a href="/docs">打开 API 文档</a>。</div>
 
     <svg xmlns="http://www.w3.org/2000/svg" class="symbol-library" aria-hidden="true">
         <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3.2-7 3.5 14 2.8-7H22"/></symbol>

@@ -166,6 +166,8 @@ def test_dashboard_static_files(api_client) -> None:
         ("/", ("SanityCheck", "多域名分流一致性", "认证缓存体检", "疑似跳过思考", "筛选历史软件")),
         ("/static/app.js", ("/ws/events", "/api/codex/auth/status", "/api/codex/auth/reset", 'vision_captcha: "VIS"', "/api/agents")),
         ("/static/styles.css", (".app-shell", ".domain-routing", ".auth-cache-card", ".agent-switch")),
+        ("/static/vendor/chart.umd.min.js", ("Chart.js v4.4.9",)),
+        ("/static/vendor/alpine.min.js", ("3.14.9",)),
     ):
         response = client.get(url)
         assert response.status_code == 200

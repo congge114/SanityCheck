@@ -1,11 +1,24 @@
 # -*- mode: python ; coding: utf-8 -*-
 from __future__ import annotations
 
+import sys
+from PyInstaller.utils.hooks import collect_data_files
+
+desktop_imports = ['webview']
+desktop_excludes = []
+desktop_datas = collect_data_files('webview', subdir='js')
+if sys.platform == 'darwin':
+    desktop_imports += ['webview.platforms.cocoa', 'objc', 'Foundation', 'AppKit', 'WebKit']
+    desktop_excludes = ['winforms', 'edgechromium', 'mshtml', 'cef', 'gtk', 'qt', 'android']
+elif sys.platform == 'win32':
+    desktop_imports += ['webview.platforms.winforms', 'webview.platforms.edgechromium', 'clr', 'pythonnet']
+    desktop_excludes = ['cocoa', 'cef', 'gtk', 'qt', 'android']
+
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('static', 'static'), ('suites', 'suites')],
+    datas=[('static', 'static'), ('suites', 'suites')] + desktop_datas,
     hiddenimports=[
         'aiosqlite',
         'httpx', 'httpcore', 'h2', 'hpack', 'hyperframe', 'socksio',
@@ -17,11 +30,11 @@ a = Analysis(
         'uvicorn.lifespan.on',
         'yaml', 'jsonschema', 'referencing', 'platformdirs',
         'multipart', 'python_multipart',
-    ],
+    ] + desktop_imports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[f'webview.platforms.{backend}' for backend in desktop_excludes],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
@@ -38,10 +51,24 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=True,
+    console=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
 )
 bundle = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='SanityCheck')
+
+if sys.platform == 'darwin':
+    app = BUNDLE(
+        bundle,
+        name='SanityCheck.app',
+        bundle_identifier='com.sanitycheck.app',
+        info_plist={
+            'CFBundleName': 'SanityCheck',
+            'CFBundleDisplayName': 'SanityCheck',
+            'NSHighResolutionCapable': True,
+            'LSMinimumSystemVersion': '12.0',
+            'NSAppTransportSecurity': {'NSAllowsLocalNetworking': True},
+        },
+    )
