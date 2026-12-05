@@ -296,6 +296,7 @@ class AppServices:
         record, cancel = active.record, active.cancel
         run_id = record.run_id
         evaluator = LLMJudgeEvaluator(settings) if record.judge_enabled else None
+        effective_proxy = (args.proxy_override if args.proxy_override is not None else settings.proxy_override)
         low_report = None
         try:
             await self.event_bus.publish("run.started", {
@@ -317,8 +318,14 @@ class AppServices:
                     await asyncio.gather(probe, stopper, return_exceptions=True)
 
             if suite is not None and not cancel.is_set():
-                runner = self.runner_for(record.agent_id, settings)
-                secrets = judge_secrets(settings)
+                run_settings = settings.model_copy(update={"proxy_override": args.proxy_override}) if (
+                    args.proxy_override is not None
+                ) else settings
+                runner = self.runner_for(record.agent_id, run_settings)
+                secrets = tuple(sorted({
+                    value for value in (*judge_secrets(settings), (effective_proxy or "").strip(),
+                                        settings.openai_api_base_url, settings.judge_base_url) if value
+                }, key=len, reverse=True))
                 engine = BenchmarkEngine(
                     runner, self.suites, self.event_bus, secrets=secrets, judge_evaluator=evaluator,
                     timeout_multiplier=settings.case_timeout_multiplier,
@@ -346,10 +353,14 @@ class AppServices:
                         report = record.benchmark_report = await run_phase(active.reasoning_effort, "high")
                 if not cancel.is_set() and all(case.status == "error" for case in report.case_results):
                     cli = runner.cli_info
-                    record.error_message = redact_secrets(
-                        cli.error if cli is not None and cli.error else f"{runner.display_name} benchmark could not run",
-                        secrets,
+                    case_error = next(
+                        (case.error_message for case in report.case_results if case.error_message and case.error_message.strip()),
+                        None,
                     )
+                    message = (cli.error if cli is not None else None) or case_error or (
+                        f"{runner.display_name} benchmark could not run"
+                    )
+                    record.error_message = " ".join(redact_secrets(message, secrets).split())[:400]
                     record.status = "failed"
 
             if cancel.is_set():
@@ -368,7 +379,7 @@ class AppServices:
                 else:
                     recent = self.sniffer.get_recent_anomalies() if self.sniffer.get_status().running else []
                     network = record.network_report
-                    target_proxy = settings.proxy_override if record.agent_id == "openai_api" else None
+                    target_proxy = effective_proxy if record.agent_id == "openai_api" else None
                     if target_proxy is None and network is not None:
                         target_proxy = network.proxy_info.proxy_url
                     self_judging = evaluator is not None and evaluator.is_self_judging(
@@ -523,7 +534,8 @@ async def update_config(request: Request, response: Response, patch: dict[str, A
         settings = await asyncio.to_thread(services.config.update, patch)
     except ValidationError as exc:
         raise HTTPException(422, exc.errors(include_url=False, include_input=False, include_context=False)) from None
-    await services.invalidate_health_cache()
+    if set(patch) - {"theme", "notifications_enabled"}:
+        await services.invalidate_health_cache()
     response.headers["Cache-Control"] = "no-store"
     return ConfigManager.public_dump(settings)
 

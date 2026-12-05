@@ -10,12 +10,12 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 远端最新 Tag：`v3.0.4`（commit `19b8ac5`）
-  - 远端 `origin/main` 最新 Commit：`be886da`（2026-12-06，含 `c73160b` 与本 `CHANGELOG.md`）；本地工作区含 **T11** 改动（**待 `git commit` / `git push`**）
+  - 最新 Tag：`v3.0.5`（commit `049e08a`，`origin/main` 已同步）
+  - 本地工作区：含 **T12 + 亮暗主题切换** 改动（**待 `git commit` / `git push`**）
 - **验证基线**：
-  - `pytest -q`：**431 passed**
+  - `pytest -q`：**450 passed**
   - `scripts/build_app.py --check`：**6/6 PASS**
-  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（均含 T11）
+  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（均含 T12 与亮暗主题切换）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -58,13 +58,34 @@
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
 ### P2 · 待提交/推送改动
-- 本次 **T11** 改动位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（必要时顺手打 `v3.0.5` tag）。
+- 本次 **T12 + 亮暗主题切换** 改动位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（必要时顺手打 `v3.0.6` tag）。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地工作区 · T11，待 commit / push）
+### [Unreleased] — 2026-12-06（本地工作区 · T12 + 亮暗主题，待 commit / push）
+**主题：全 CLI 跑题代理透传与脱敏 + `agy` 报错可观测性/硬错误止损 + 液态玻璃亮/暗/跟随系统主题切换**
+
+- **公共 CLI 代理透传与 JSON 转义脱敏**（`probe/runners/base.py`、`probe/codex_runner.py`、`probe/agent_models.py`、`api/routes.py`）：
+  - 抽取 `build_cli_proxy_env()` 统一服务 `agy models` 与 `Codex` / `Claude Code` / `Gemini (agy)` 跑题子进程；拦截 `\r`/`\n`/`\x00` 控制字符；区分 Windows（仅大写）/ POSIX（大小写）环境变量；未设 `proxy_override` 时不覆盖已继承环境代理。
+  - 单次诊断请求的 `args.proxy_override` 同步透传给 runner 与自裁判检测并纳入脱敏集合。
+  - `run_cli_turn` 新增 `wire_secrets`（覆盖 JSON 转义后的 URL/凭据）与结构化事件重序列化脱敏，防原始 JSONL 泄密。
+- **事件流与报错可观测性**（`probe/benchmark.py`、`api/routes.py`、`static/app.js`、`static/index.html`、`static/styles.css`）：
+  - `_codex_event_preview` 支持 `agy` 嵌套载荷（`result.error` 优先于 `status`、`step_update.text_delta`）；空 `stderr` 时自动回退事件内捕获的 `event_error` 与 `agent_message`。
+  - 新增 0-token 账号/地区/认证硬错误快速止损（如 `Eligibility check failed`、`authentication required`），首题命中即记录红色日志并中止剩余题目。
+  - 全题 `error` 时 `record.error_message` 优先透出脱敏单行化的首题 `case.error_message`（截断 400 字），替代泛化报错。
+  - 事件流保留 `codex` 过滤键兼容，下拉显示「执行器」，日志行按 `agent_id` 显示 `Codex` / `Claude` / `Gemini` / `API`（`.log-row` 第二列宽调整至 `50px`）；单题 `error` 以红色附带截断摘要。
+- **液态玻璃亮/暗/跟随系统主题切换**（`core/config.py`、`api/routes.py`、`static/index.html`、`static/styles.css`、`static/app.js`）：
+  - 新增 **Obsidian Liquid Glass** 暗色主题（`:root[data-theme="dark"]`，默认仍为白色 Liquid Glass），覆盖全部面板、玻璃折射边框、控件、下拉箭头、徽章、弹窗、抽屉、终端、圆环、水印与 SVG 设置图标。
+  - 新增 3 处联动入口：侧边栏顶部一键亮/暗切换按钮、侧边栏底部「外观：`浅 | 深 | 自动`」分段开关、偏好设置弹窗「外观主题」下拉框；支持监听系统 `prefers-color-scheme: dark` 实时切换。
+  - **双层持久化**：`localStorage`（`<head>` 同步防闪烁）+ `AppSettings.theme`（`PUT /api/config`，解决 `pywebview` 默认 `private_mode=True` 重启丢 `localStorage` 问题）；仅修改 `theme`/`notifications_enabled` 时不误清 `agy models` 缓存。
+  - Chart.js（历史趋势、嗅探延迟、横向对比、4D 雷达图）随亮/暗主题实时重绘，并同步优化浅色模式原本偏暗的网格线（`#203043` → 柔和半透明灰）。
+- **测试**：`tests/test_multi_runners.py`、`tests/test_benchmark_engine.py`、`tests/test_api_ws.py` 扩充（+19 用例）；全量 **450 passed**，`scripts/build_app.py --check` **6/6 PASS**。
+
+---
+
+### `v3.0.5` — 2026-12-06（commit `049e08a` · T11）
 **主题：Antigravity (`agy`) 动态模型列表、`gemini-4-*` 二维标准矩阵与 `--effort` 冲突保护**
 
 - **Antigravity 动态模型发现**（`probe/agent_models.py`、`api/routes.py`）：
@@ -212,7 +233,7 @@
 ```bash
 PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3
 
-# 1. 全量单元测试（当前基线：431 passed）
+# 1. 全量单元测试（当前基线：450 passed）
 $PY -m pytest -q
 
 # 2. 打包前检查（当前基线：6/6 PASS）

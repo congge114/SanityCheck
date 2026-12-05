@@ -252,6 +252,54 @@ def test_codex_event_preview_truncates_text_and_uses_command() -> None:
         "type": "item.started", "item": {"type": "command_execution", "command": "python main.py"},
     }) == ("command_execution", "python main.py")
     assert _codex_event_preview({"type": "turn.completed"}) == ("turn.completed", "turn.completed")
+    assert _codex_event_preview({
+        "type": "result", "result": {"status": "ERROR", "error": {"message": "Eligibility check failed"}},
+    }) == ("result", "Eligibility check failed")
+    assert _codex_event_preview({
+        "type": "step_update", "step_update": {"text_delta": "新进度"},
+    }) == ("step_update", "新进度")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("message", "tokens", "stops"), [
+    ("Eligibility check failed", 0, True), ("Authentication required", 0, True),
+    ("Eligibility check failed", 2, False), ("Temporary service error", 0, False),
+])
+async def test_benchmark_short_circuits_only_fatal_zero_token_cli_errors(
+    message, tokens, stops, tmp_data_dir, event_bus, monkeypatch,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = suite.cases[:2]
+    runner = CodexRunner()
+    runner.agent_id = "gemini_cli"
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    secret = "http://user:synthetic@proxy.test:8080"
+
+    async def turn(*args, on_event, **kwargs):
+        await on_event({"type": "result", "result": {"status": "ERROR", "error": f"{message} {secret}"}})
+        return CodexTurnOutput(exit_code=1, input_tokens=tokens)
+
+    execute = AsyncMock(side_effect=turn)
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    report = await BenchmarkEngine(runner, loader, event_bus, secrets=(secret,)).run_suite(suite, "fatal")
+    assert execute.await_count == report.total_cases == (1 if stops else 2)
+    assert report.case_results[0].error_message == f"{message} [redacted]"
+    stream = event_bus.subscribe("fatal")
+    async with asyncio.timeout(2):
+        try:
+            frames = [await anext(stream) for _ in range(4 if stops else 6)]
+        finally:
+            await stream.aclose()
+    for frame in frames:
+        assert secret not in frame.model_dump_json()
+        if frame.event == "benchmark.codex_event":
+            assert frame.payload["agent_id"] == "gemini_cli"
+    logs = [frame.payload for frame in frames if frame.event == "log.line"]
+    assert len(logs) == int(stops)
+    if stops:
+        assert logs[0]["level"] == "error" and logs[0]["module"] == "benchmark"
+        assert "中止剩余 1 题" in logs[0]["message"]
 
 
 def audit_calls(path: Path) -> list[dict[str, Any]]:

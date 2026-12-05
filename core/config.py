@@ -18,6 +18,7 @@ class AppSettings(BaseModel):
     codex_binary: str | None = None
     codex_model: str | None = None
     notifications_enabled: bool = True
+    theme: Literal["light", "dark", "system"] = "light"
     case_timeout_multiplier: float = Field(default=1.0, ge=0.5, le=4.0)
     sniffer_upstream_url: str = "https://api.openai.com/v1"
     sniffer_port: int = Field(default=18921, ge=1, le=65535)

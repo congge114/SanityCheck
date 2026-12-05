@@ -3,10 +3,20 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="light">
-    <meta name="description" content="SanityCheck 本地诊断面板（Linear × Apple 液态玻璃白色新版），查看 IPPure、OpenAI 网关、Codex 算力评测与代理延迟。">
+    <meta name="color-scheme" content="light dark">
+    <meta name="description" content="SanityCheck 本地诊断面板（Linear × Apple 液态玻璃），查看 IPPure、厂商网关、多 Agent 算力评测与代理延迟。">
     <title>SanityCheck · Liquid Glass Studio</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script>
+        try {
+            const saved = localStorage.getItem("sanitycheck-theme");
+            const mode = saved === "dark" || saved === "light" || saved === "system" ? saved : "light";
+            const resolved = mode === "system"
+                ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+                : mode;
+            document.documentElement.dataset.theme = resolved;
+        } catch {}
+    </script>
     <link rel="stylesheet" href="/static/styles.css">
     <script defer src="/static/vendor/chart.umd.min.js"
             integrity="sha384-b0GXujLkk9eYYSmcSfoyZbfyElGAQnDyY0skCHSG6w3JgTMFnz11ggrTAr7seu9f"></script>
@@ -21,7 +31,9 @@
     <svg xmlns="http://www.w3.org/2000/svg" class="symbol-library" aria-hidden="true">
         <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3.2-7 3.5 14 2.8-7H22"/></symbol>
         <symbol id="i-network" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 4.5 5 13.5 0 18-5-4.5-5-13.5 0-18z"/></symbol>
-        <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5" fill="#f8faff"/><circle cx="15" cy="17" r="2.5" fill="#f8faff"/></symbol>
+        <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5" fill="var(--bg-app)"/><circle cx="15" cy="17" r="2.5" fill="var(--bg-app)"/></symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2 12h2.5M19.5 12H22M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></symbol>
+        <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.4 14.5A8.5 8.5 0 0 1 9.5 3.6a8.5 8.5 0 1 0 10.9 10.9z"/></symbol>
         <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
         <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/></symbol>
         <symbol id="i-scan" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M8 12h8m-4-4v8"/></symbol>
@@ -60,7 +72,7 @@
             <!-- Outer Rounded Squircle Shell -->
             <rect x="44" y="44" width="424" height="424" rx="116" fill="url(#codex-shell-grad)" stroke="url(#codex-stroke-grad)" stroke-width="5"/>
             <!-- Inner Glass Ring -->
-            <rect x="76" y="76" width="360" height="360" rx="88" fill="none" stroke="rgba(255,255,255,0.65)" stroke-width="3"/>
+            <rect class="codex-watermark-ring" x="76" y="76" width="360" height="360" rx="88" fill="none" stroke="rgba(255,255,255,0.65)" stroke-width="3"/>
             <!-- Subtle Hexagonal Neural Orbit -->
             <polygon points="256,104 388,180 388,332 256,408 124,332 124,180" fill="none" stroke="url(#codex-stroke-grad)" stroke-width="3" stroke-dasharray="10 10"/>
             <!-- Iconic Codex Prompt Glyph: >_ -->
@@ -88,7 +100,16 @@
                     </span>
                     <strong>SanityCheck</strong>
                 </a>
-                <span class="env-badge mono" x-text="health ? health.os : 'Local'"></span>
+                <div class="workspace-meta">
+                    <button class="icon-btn theme-toggle" type="button"
+                            :aria-label="resolvedTheme === 'dark' ? '切换为浅色主题' : '切换为深色主题'"
+                            :aria-pressed="resolvedTheme === 'dark'"
+                            :title="resolvedTheme === 'dark' ? '切换为浅色主题（当前深色）' : '切换为深色主题（当前浅色）'"
+                            @click="toggleTheme()">
+                        <svg class="icon"><use :href="resolvedTheme === 'dark' ? '#i-sun' : '#i-moon'"/></svg>
+                    </button>
+                    <span class="env-badge mono" x-text="health ? health.os : 'Local'"></span>
+                </div>
             </div>
 
             <!-- Environment Telemetry -->
@@ -264,6 +285,20 @@
 
             <!-- Bottom Utility Actions -->
             <div class="sidebar-footer">
+                <div class="theme-row">
+                    <span class="side-action-left">
+                        <svg class="icon"><use :href="resolvedTheme === 'dark' ? '#i-moon' : '#i-sun'"/></svg>
+                        <span>外观</span>
+                    </span>
+                    <div class="theme-segmented" role="radiogroup" aria-label="页面主题">
+                        <button type="button" role="radio" :aria-checked="theme === 'light'"
+                                :class="theme === 'light' && 'current'" @click="setTheme('light')">浅</button>
+                        <button type="button" role="radio" :aria-checked="theme === 'dark'"
+                                :class="theme === 'dark' && 'current'" @click="setTheme('dark')">深</button>
+                        <button type="button" role="radio" :aria-checked="theme === 'system'"
+                                :class="theme === 'system' && 'current'" @click="setTheme('system')">自动</button>
+                    </div>
+                </div>
                 <button class="side-action" type="button" role="switch"
                         :aria-checked="sniffer.running" :disabled="switchingSniffer" @click="toggleSniffer()">
                     <span class="side-action-left">
@@ -654,11 +689,11 @@
 
                             <div class="terminal" role="log" aria-live="off" tabindex="0" x-ref="logWindow">
                                 <div class="empty-text" x-show="!filteredLogs.length"
-                                     x-text="logs.length ? '该模块暂无日志' : '启动诊断后，网络探针与 Codex 实时事件将在此输出。'"></div>
+                                     x-text="logs.length ? '该模块暂无日志' : '启动诊断后，网络探针与执行器实时事件将在此输出。'"></div>
                                 <template x-for="log in filteredLogs" :key="log.id">
                                     <div class="log-row" :class="'log-' + log.level">
                                         <time class="mono" x-text="time(log.timestamp)"></time>
-                                        <span class="log-module" :class="'module-' + log.module" x-text="sections[log.module]"></span>
+                                        <span class="log-module" :class="'module-' + log.module" x-text="log.label || sections[log.module]"></span>
                                         <span class="log-message" x-text="log.message"></span>
                                     </div>
                                 </template>
@@ -951,6 +986,13 @@
                     </datalist>
                 </label>
                 <label>嗅探代理监听端口<input class="control" type="number" min="1" max="65535" required x-model.number="settingsDraft.sniffer_port"></label>
+                <label>外观主题
+                    <select class="control select-control" x-model="settingsDraft.theme">
+                        <option value="light">浅色（Liquid Glass 白）</option>
+                        <option value="dark">深色（Obsidian Glass 黑）</option>
+                        <option value="system">跟随系统</option>
+                    </select>
+                </label>
                 <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>
                 <section class="auth-cache-card" aria-label="偏好设置认证缓存体检">
                     <div class="auth-cache-head">

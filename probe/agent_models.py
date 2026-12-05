@@ -12,12 +12,12 @@ import httpx
 
 from core.config import AppSettings
 from core.models import AgentId, CodexModelOption, CodexModelsResponse
-from core.platform import build_augmented_env, find_cli_binary, get_subprocess_creation_kwargs, is_windows
+from core.platform import find_cli_binary, get_subprocess_creation_kwargs, is_windows
 from core.profiles import infer_effort_from_slug
 from core.proxy_detect import ProxyDetector
 from probe.codex_models import MODEL_ID_PATTERN, _read_local_file, discover_codex_models
 from probe.codex_runner import SandboxContext, _process_command, child_job, finish_child
-from probe.runners.base import cli_secrets, redact_secrets
+from probe.runners.base import _PROXY_KEYS, build_cli_proxy_env, cli_secrets, redact_secrets
 from probe.runners.openai_api import api_client, api_key, api_secrets, valid_api_model
 
 _LOCAL_MODELS = {
@@ -27,7 +27,6 @@ _LOCAL_MODELS = {
 _AGY_TIMEOUT = 8.0
 _AGY_OUTPUT_LIMIT = 1024 * 1024
 _AGY_CACHE_TTL = 60.0
-_PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
 _ANSI_CONTROL = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
 _SPINNER = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒|/\\-]\s+")
 _AGY_CACHE: dict[tuple[str, str, str], tuple[float, tuple[tuple[str, str], ...]]] = {}
@@ -203,15 +202,8 @@ async def _gemini_models(settings: AppSettings) -> CodexModelsResponse:
         binary = await asyncio.to_thread(find_cli_binary, ("gemini", "agy"), settings.gemini_binary)
         if binary is None or not _is_agy_binary(binary):
             return _merge_gemini_models(local, (), secrets)
-        env = build_augmented_env()
-        proxy = await asyncio.to_thread(ProxyDetector().detect, settings.proxy_override)
-        detected_proxy = proxy.proxy_url or ""
-        proxy_keys = (*_PROXY_KEYS, *(key.lower() for key in _PROXY_KEYS))
-        secrets = tuple(sorted({
-            value for value in (*secrets, detected_proxy, *(env.get(key) for key in proxy_keys)) if value
-        }, key=len, reverse=True))
-        if detected_proxy and (override or not any(env.get(key, "").strip() for key in proxy_keys)):
-            env.update(dict.fromkeys(_PROXY_KEYS if is_windows() else proxy_keys, detected_proxy))
+        env, detected_proxy, proxy_secrets = await asyncio.to_thread(build_cli_proxy_env, settings.proxy_override)
+        secrets = tuple(sorted(set(secrets).union(proxy_secrets), key=len, reverse=True))
         rows = await _cached_agy_models(binary, override, detected_proxy, env, secrets)
     except (OSError, TimeoutError, ValueError):
         rows = ()

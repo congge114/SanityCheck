@@ -9,7 +9,8 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from core.models import AgentId
-from core.platform import find_cli_binary
+from core.platform import build_augmented_env, find_cli_binary, is_windows
+from core.proxy_detect import ProxyDetector
 
 if TYPE_CHECKING:
     from core.config import AppSettings
@@ -59,15 +60,37 @@ def cli_secrets(*additional_names: str) -> tuple[str, ...]:
     return tuple(sorted({value for name in names if (value := os.environ.get(name))}, key=len, reverse=True))
 
 
+_PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+
+
+def build_cli_proxy_env(proxy_override: str | None = None) -> tuple[dict[str, str], str, tuple[str, ...]]:
+    env = build_augmented_env()
+    override = (proxy_override or "").strip()
+    proxy = ProxyDetector().detect(proxy_override)
+    detected_proxy = (proxy.proxy_url or "").strip()
+    keys = (*_PROXY_KEYS, *(key.lower() for key in _PROXY_KEYS))
+    secrets = tuple(sorted({
+        value for value in (override, detected_proxy, *(env.get(key, "").strip() for key in keys)) if value
+    }, key=len, reverse=True))
+    invalid = any(char in value for value in (proxy_override or "", proxy.proxy_url or "") for char in "\r\n\x00")
+    if detected_proxy and not invalid and (override or not any(env.get(key, "").strip() for key in keys)):
+        env.update(dict.fromkeys(_PROXY_KEYS if is_windows() else keys, detected_proxy))
+    return env, detected_proxy, secrets
+
+
 class JSONLCLIRunner(BaseAgentRunner):
     executable: str
     executables: tuple[str, ...] | None = None
     required_flags: frozenset[str]
 
-    def __init__(self, override: str | None = None, *, secret_env: str = "OPENAI_API_KEY") -> None:
+    def __init__(
+        self, override: str | None = None, *, secret_env: str = "OPENAI_API_KEY",
+        proxy_override: str | None = None,
+    ) -> None:
         self.override = override
         self.cli_info = None
         self.secret_env = secret_env
+        self.proxy_override = proxy_override
 
     async def detect_cli(self, override: str | None = None) -> CodexCLIInfo:
         from probe.codex_runner import CodexCLIInfo, SandboxContext, _flags, _inspect_cli
@@ -168,6 +191,7 @@ class JSONLCLIRunner(BaseAgentRunner):
                 cli.binary, args, wire_prompt, sandbox_dir.resolve(strict=True), result,
                 started, timeout_sec, cancel_event, on_event, self.consume_event, secrets=self._secrets(),
                 idle_timeout_sec=None if custom_stream else idle_timeout_sec,
+                proxy_override=self.proxy_override,
             )
         await self.complete_output(cli.supported_flags, output, on_event)
         return output
@@ -186,17 +210,19 @@ class JSONLCLIRunner(BaseAgentRunner):
 
 def _codex(settings: AppSettings) -> BaseAgentRunner:
     from probe.codex_runner import CodexRunner
-    return CodexRunner(settings.codex_binary)
+    return CodexRunner(settings.codex_binary, proxy_override=settings.proxy_override)
 
 
 def _claude(settings: AppSettings) -> BaseAgentRunner:
     from probe.runners.claude_code import ClaudeCodeRunner
-    return ClaudeCodeRunner(settings.claude_binary, secret_env=settings.openai_api_key_env)
+    return ClaudeCodeRunner(settings.claude_binary, secret_env=settings.openai_api_key_env,
+                            proxy_override=settings.proxy_override)
 
 
 def _gemini(settings: AppSettings) -> BaseAgentRunner:
     from probe.runners.gemini_cli import GeminiCLIRunner
-    return GeminiCLIRunner(settings.gemini_binary, secret_env=settings.openai_api_key_env)
+    return GeminiCLIRunner(settings.gemini_binary, secret_env=settings.openai_api_key_env,
+                           proxy_override=settings.proxy_override)
 
 
 def _compatible(settings: AppSettings) -> BaseAgentRunner:

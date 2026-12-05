@@ -21,7 +21,7 @@ from core.platform import (
     get_subprocess_creation_kwargs, is_windows, terminate_process_tree,
 )
 from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN
-from probe.runners.base import BaseAgentRunner, cli_secrets, redact_secrets
+from probe.runners.base import BaseAgentRunner, build_cli_proxy_env, cli_secrets, redact_secrets
 
 SandboxMode = Literal["read-only", "workspace-write"]
 EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
@@ -310,8 +310,9 @@ class CodexRunner(BaseAgentRunner):
     display_name = "Codex CLI"
     supports_reasoning_effort = True
 
-    def __init__(self, override: str | None = None) -> None:
+    def __init__(self, override: str | None = None, *, proxy_override: str | None = None) -> None:
         self.override = override
+        self.proxy_override = proxy_override
         self.cli_info: CodexCLIInfo | None = None
 
     async def detect_cli(self, override: str | None = None) -> CodexCLIInfo:
@@ -424,6 +425,7 @@ class CodexRunner(BaseAgentRunner):
             cli.binary, args, prompt, root, result, started, timeout_sec,
             cancel_event, on_event, _consume_event,
             secrets=cli_secrets(), idle_timeout_sec=idle_timeout_sec,
+            proxy_override=self.proxy_override,
         )
 
 
@@ -432,15 +434,26 @@ async def run_cli_turn(
     started: float, timeout_sec: float, cancel_event: asyncio.Event | None,
     on_event: EventCallback | None, consume: Callable[[dict[str, Any], CodexTurnOutput], None],
     *, secrets: tuple[str, ...] = (), idle_timeout_sec: float | None = None,
+    proxy_override: str | None = None,
 ) -> CodexTurnOutput:
     if cancel_event is not None and cancel_event.is_set():
         result.cancelled = True
         return result
+    env, _, proxy_secrets = await asyncio.to_thread(build_cli_proxy_env, proxy_override)
+    if cancel_event is not None and cancel_event.is_set():
+        result.cancelled = True
+        return result
+    secrets = tuple(sorted({secret for secret in (*secrets, *proxy_secrets) if secret}, key=len, reverse=True))
+    # JSON writers may escape characters in a URL before it reaches the raw stream.
+    wire_secrets = tuple(sorted({
+        *secrets, *(json.dumps(secret, ensure_ascii=ascii_only)[1:-1]
+                    for secret in secrets for ascii_only in (True, False)),
+    }, key=len, reverse=True))
     turn_started = perf_counter()
     last_activity = turn_started
     idle_interval = idle_timeout_sec if idle_timeout_sec is not None and idle_timeout_sec > 0 else None
     proc = await asyncio.create_subprocess_exec(
-        *_process_command(binary, args), cwd=root, env=build_augmented_env(),
+        *_process_command(binary, args), cwd=root, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, limit=4 * 1024 * 1024,
         **get_subprocess_creation_kwargs(),
@@ -466,20 +479,25 @@ async def run_cli_turn(
         async for line in proc.stdout:
             received_at = perf_counter()
             text = line.decode("utf-8", errors="replace")
-            raw.append(redact_secrets(text, secrets))
+            safe_text = redact_secrets(text, wire_secrets)
             try:
                 event = json.loads(text)
             except (ValueError, RecursionError):
+                raw.append(safe_text)
                 if text.strip():
                     last_activity = received_at
-                fallback.append(redact_secrets(text, secrets))
+                fallback.append(safe_text)
                 continue
+            safe_event = redact_secrets(event, secrets)
+            if safe_event != event:
+                safe_text = json.dumps(safe_event, ensure_ascii=False) + ("\n" if text.endswith("\n") else "")
+            raw.append(safe_text)
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                fallback.append(redact_secrets(text, secrets))
+                fallback.append(safe_text)
                 continue
             if event["type"] not in {"thread.started", "turn.started"}:
                 last_activity = received_at
-            event = redact_secrets(event, secrets)
+            event = safe_event
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "reasoning":
                 item_id = item.get("id")
@@ -552,9 +570,8 @@ async def run_cli_turn(
 
     result.exit_code = proc.returncode
     result.raw_stdout = "".join(raw)
-    result.stderr = redact_secrets(b"".join(errors).decode("utf-8", errors="replace"), secrets)
-    if not result.agent_message:
-        result.agent_message = "".join(fallback)
+    result.stderr = redact_secrets(b"".join(errors).decode("utf-8", errors="replace"), wire_secrets)
+    result.agent_message = redact_secrets(result.agent_message or "".join(fallback), secrets)
     result.duration_ms = (perf_counter() - started) * 1000
     return result
 

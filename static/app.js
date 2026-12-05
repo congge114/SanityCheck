@@ -57,9 +57,19 @@ const COMPARISON_METRICS = [
     ["sanity_score", "满血指数"], ["deterministic_score", "客观确定性分"], ["judge_score", "模型裁判分"],
     ["ip_component", "IP 纯净度"], ["latency_component", "耗时基线"],
 ];
-const SECTIONS = { system: "系统", network: "网络", benchmark: "评测", codex: "Codex", sniffer: "嗅探" };
+const SECTIONS = { system: "系统", network: "网络", benchmark: "评测", codex: "执行器", sniffer: "嗅探" };
+const RUNNER_LOG_LABELS = { codex: "Codex", claude_code: "Claude", gemini_cli: "Gemini", openai_api: "API" };
+const THEME_STORAGE_KEY = "sanitycheck-theme";
+const VALID_THEMES = new Set(["light", "dark", "system"]);
+const normalizeTheme = value => VALID_THEMES.has(value) ? value : "light";
+const readStoredTheme = () => {
+    try { return normalizeTheme(window.localStorage.getItem(THEME_STORAGE_KEY)); } catch { return "light"; }
+};
+const writeStoredTheme = mode => {
+    try { window.localStorage.setItem(THEME_STORAGE_KEY, mode); } catch {}
+};
 const DEFAULT_SETTINGS = {
-    proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true, case_timeout_multiplier: 1,
+    proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true, theme: "light", case_timeout_multiplier: 1,
     sniffer_upstream_url: "https://api.openai.com/v1", sniffer_port: 18921,
     default_agent: "codex", claude_binary: null, gemini_binary: null,
     openai_api_base_url: "https://api.openai.com/v1", openai_api_key_env: "OPENAI_API_KEY", openai_api_key_set: false,
@@ -140,10 +150,15 @@ window.sanityDashboard = function () {
     let standardTimer = null;
     let standardRequest = null;
     let logId = 0;
+    let themeEpoch = 0;
+    let themeTouched = false;
+    const colorSchemeQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    let onColorSchemeChange = null;
     let disposed = false;
 
     return {
         health: null, config: { ...DEFAULT_SETTINGS }, settingsDraft: {}, settingsError: "", saving: false,
+        theme: readStoredTheme(), systemDark: Boolean(colorSchemeQuery?.matches),
         agent: "codex", historyAgent: "", agents: [], agentCatalogs: {}, clearApiKey: false,
         profiles: [], modelProfile: "auto", judgeOverride: null, clearJudgeKey: false, judgeTest: null, testingJudge: false,
         codexModels: [], detectedModel: null, detectedEffort: null, refreshingModels: false,
@@ -167,6 +182,19 @@ window.sanityDashboard = function () {
         sections: SECTIONS,
 
         init() {
+            this.applyTheme(this.theme);
+            if (colorSchemeQuery) {
+                onColorSchemeChange = event => {
+                    this.systemDark = Boolean(event.matches);
+                    if (this.theme === "system") {
+                        this.applyTheme("system");
+                        this.queueChart();
+                        this.queueRadar();
+                    }
+                };
+                if (colorSchemeQuery.addEventListener) colorSchemeQuery.addEventListener("change", onColorSchemeChange);
+                else if (colorSchemeQuery.addListener) colorSchemeQuery.addListener(onColorSchemeChange);
+            }
             this.$watch("sessionPoisoning", suspected => {
                 if (suspected) this.refreshAuthStatus();
             });
@@ -196,6 +224,10 @@ window.sanityDashboard = function () {
 
         destroy() {
             disposed = true;
+            if (colorSchemeQuery && onColorSchemeChange) {
+                if (colorSchemeQuery.removeEventListener) colorSchemeQuery.removeEventListener("change", onColorSchemeChange);
+                else if (colorSchemeQuery.removeListener) colorSchemeQuery.removeListener(onColorSchemeChange);
+            }
             window.clearInterval(poll);
             this.closeFeed("global");
             this.closeFeed("run");
@@ -205,6 +237,35 @@ window.sanityDashboard = function () {
             standardRequest?.abort();
             chart?.destroy();
             radar?.destroy();
+        },
+
+        get resolvedTheme() {
+            return this.theme === "dark" || (this.theme === "system" && this.systemDark) ? "dark" : "light";
+        },
+        applyTheme(mode) {
+            const normalized = normalizeTheme(mode);
+            this.theme = normalized;
+            const resolved = normalized === "dark" || (normalized === "system" && this.systemDark) ? "dark" : "light";
+            document.documentElement.dataset.theme = resolved;
+            writeStoredTheme(normalized);
+        },
+        async setTheme(mode) {
+            const normalized = normalizeTheme(mode);
+            if (this.theme === normalized && this.config.theme === normalized) return;
+            themeTouched = true;
+            const epoch = ++themeEpoch;
+            this.applyTheme(normalized);
+            this.config = { ...this.config, theme: normalized };
+            if (this.settingsDraft && "theme" in this.settingsDraft) this.settingsDraft.theme = normalized;
+            this.queueChart();
+            this.queueRadar();
+            try {
+                const updated = await api("/api/config", jsonRequest("PUT", { theme: normalized }));
+                if (epoch === themeEpoch) this.config = updated;
+            } catch {}
+        },
+        toggleTheme() {
+            return this.setTheme(this.resolvedTheme === "dark" ? "light" : "dark");
         },
 
         get record() { return this.viewMode === "history" ? this.historicalRecord : this.liveRecord; },
@@ -431,8 +492,8 @@ window.sanityDashboard = function () {
         reportError(error, fallback) {
             this.notify(error?.message && error.message !== "Failed to fetch" ? error.message : fallback, "bad");
         },
-        addLog(module, message, timestamp = new Date().toISOString(), level = "info") {
-            this.logs.push({ id: ++logId, module, message: String(message ?? "").slice(0, 450), timestamp, level });
+        addLog(module, message, timestamp = new Date().toISOString(), level = "info", label = null) {
+            this.logs.push({ id: ++logId, module, message: String(message ?? "").slice(0, 450), timestamp, level, label });
             if (this.logs.length > 350) this.logs.splice(0, this.logs.length - 350);
             if (this.autoScroll) this.$nextTick(() => {
                 const terminal = this.$refs.logWindow;
@@ -465,6 +526,11 @@ window.sanityDashboard = function () {
 
         async loadConfig() {
             this.config = await api("/api/config");
+            if (!themeTouched) {
+                this.applyTheme(this.config.theme ?? "light");
+                this.queueChart();
+                this.queueRadar();
+            }
             this.agent = this.config.default_agent ?? "codex";
             this.selectedModel = this.agent === "codex" ? this.config.codex_model ?? "" : "";
         },
@@ -612,6 +678,7 @@ window.sanityDashboard = function () {
                 draft.sniffer_upstream_url = String(draft.sniffer_upstream_url).trim();
                 draft.sniffer_port = Number(draft.sniffer_port);
                 draft.case_timeout_multiplier = Number(draft.case_timeout_multiplier);
+                draft.theme = normalizeTheme(draft.theme ?? this.theme);
                 draft.openai_api_base_url = String(draft.openai_api_base_url).trim();
                 draft.openai_api_key_env = String(draft.openai_api_key_env).trim();
                 draft.openai_api_key = this.clearApiKey ? "" : String(draft.openai_api_key ?? "").trim() || null;
@@ -623,6 +690,10 @@ window.sanityDashboard = function () {
                 delete draft.judge_api_key_set;
                 const previous = this.config.codex_model;
                 this.config = await api("/api/config", jsonRequest("PUT", draft));
+                themeTouched = true;
+                this.applyTheme(this.config.theme ?? "light");
+                this.queueChart();
+                this.queueRadar();
                 this.settingsDraft.openai_api_key = "";
                 this.settingsDraft.judge_api_key = "";
                 if (this.agent === "codex" && this.config.codex_model !== previous) this.selectedModel = this.config.codex_model ?? "";
@@ -930,14 +1001,20 @@ window.sanityDashboard = function () {
                     this.progress = payload;
                     this.addLog("benchmark", `第 ${payload.index} / ${payload.total} 题 · ${payload.title}`, timestamp);
                     break;
-                case "benchmark.codex_event":
-                    this.addLog("codex", `第 ${payload.turn} 轮 · ${payload.item_type ?? payload.event?.type} · ${payload.preview ?? ""}`, timestamp);
+                case "benchmark.codex_event": {
+                    const label = RUNNER_LOG_LABELS[payload.agent_id ?? this.record?.agent_id ?? this.agent];
+                    this.addLog("codex", `第 ${payload.turn} 轮 · ${payload.item_type ?? payload.event?.type} · ${payload.preview ?? ""}`,
+                        timestamp, "info", label);
                     break;
+                }
                 case "benchmark.case_completed": {
                     const index = this.liveCases.findIndex(item => item.case_id === payload.case_id);
                     if (index >= 0) this.liveCases.splice(index, 1, payload);
                     else this.liveCases.push(payload);
-                    this.addLog("benchmark", `${payload.title} · ${this.statusLabel(payload.status)} · ${this.fmt(payload.score, 1)} 分`, timestamp);
+                    const failed = payload.status === "error";
+                    const error = failed ? String(payload.error_message ?? "").replace(/\s+/g, " ").trim().slice(0, 160) : "";
+                    const summary = `${payload.title} · ${this.statusLabel(payload.status)} · ${this.fmt(payload.score, 1)} 分`;
+                    this.addLog("benchmark", error ? `${summary} · ${error}` : summary, timestamp, failed ? "error" : "info");
                     break;
                 }
                 case "run.completed":
@@ -1116,6 +1193,8 @@ window.sanityDashboard = function () {
             const canvas = this.$refs.dimensionRadar;
             const dimensions = this.dimensions;
             if (!window.Chart || !canvas || !dimensions.length) return;
+            const dark = this.resolvedTheme === "dark";
+            const accent = dark ? "#818cf8" : "#4f5bd5";
             const unmeasured = dimension => dimension.status === "na" || dimension.score == null;
             radar = new Chart(canvas, {
                 type: "radar",
@@ -1126,13 +1205,14 @@ window.sanityDashboard = function () {
                         {
                             label: "本次实测", data: dimensions.map(dimension =>
                                 unmeasured(dimension) ? dimension.pass_target : dimension.score),
-                            borderColor: "#4f5bd5", backgroundColor: "rgba(79, 91, 213, 0.17)", fill: true,
-                            pointBackgroundColor: dimensions.map(dimension => unmeasured(dimension) ? "#cbd5e1" : "#4f5bd5"),
-                            pointBorderColor: "#fff", pointRadius: 3, borderWidth: 2,
+                            borderColor: accent,
+                            backgroundColor: dark ? "rgba(129, 140, 248, 0.24)" : "rgba(79, 91, 213, 0.17)", fill: true,
+                            pointBackgroundColor: dimensions.map(dimension => unmeasured(dimension) ? (dark ? "#475569" : "#cbd5e1") : accent),
+                            pointBorderColor: dark ? "#0f172a" : "#ffffff", pointRadius: 3, borderWidth: 2,
                         },
                         {
                             label: "当前模型×强度达标线", data: dimensions.map(dimension => dimension.pass_target),
-                            borderColor: "#64748b", borderDash: [5, 4], pointRadius: 0, borderWidth: 1.5, fill: false,
+                            borderColor: dark ? "#94a3b8" : "#64748b", borderDash: [5, 4], pointRadius: 0, borderWidth: 1.5, fill: false,
                         },
                     ],
                 },
@@ -1142,8 +1222,10 @@ window.sanityDashboard = function () {
                     scales: {
                         r: {
                             min: 0, max: 100, ticks: { display: false, stepSize: 25 },
-                            grid: { color: "rgba(79, 91, 213, 0.18)" }, angleLines: { color: "rgba(15, 23, 42, 0.10)" },
-                            pointLabels: { color: context => unmeasured(dimensions[context.index]) ? "#64748b" : "#334155",
+                            grid: { color: dark ? "rgba(129, 140, 248, 0.28)" : "rgba(79, 91, 213, 0.18)" },
+                            angleLines: { color: dark ? "rgba(148, 163, 184, 0.18)" : "rgba(15, 23, 42, 0.10)" },
+                            pointLabels: { color: context => unmeasured(dimensions[context.index])
+                                ? (dark ? "#94a3b8" : "#64748b") : (dark ? "#e2e8f0" : "#334155"),
                                 font: { size: 11 } },
                         },
                     },
@@ -1174,9 +1256,14 @@ window.sanityDashboard = function () {
             if (!window.Chart || !this.$refs.trendCanvas) return;
             chart?.destroy();
             chart = null;
+            const dark = this.resolvedTheme === "dark";
+            const tickColor = dark ? "#94a3b8" : "#64748b";
+            const gridColor = dark ? "rgba(148, 163, 184, 0.14)" : "rgba(15, 23, 42, 0.08)";
             if (this.tab === "compare") {
                 if (!this.comparison?.runs.length) return;
-                const colors = ["#6366f1", "#059669", "#a855f7", "#d97706"];
+                const colors = dark
+                    ? ["#818cf8", "#34d399", "#c084fc", "#fbbf24"]
+                    : ["#6366f1", "#059669", "#a855f7", "#d97706"];
                 chart = new Chart(this.$refs.trendCanvas, {
                     type: "bar",
                     data: {
@@ -1187,8 +1274,14 @@ window.sanityDashboard = function () {
                             backgroundColor: colors[index % colors.length], borderRadius: 4,
                         })),
                     },
-                    options: { responsive: true, maintainAspectRatio: false, animation: false,
-                        scales: { y: { min: 0, max: 100 } } },
+                    options: {
+                        responsive: true, maintainAspectRatio: false, animation: false,
+                        plugins: { legend: { labels: { color: dark ? "#cbd5e1" : "#334155" } } },
+                        scales: {
+                            x: { ticks: { color: tickColor }, grid: { color: gridColor } },
+                            y: { min: 0, max: 100, ticks: { color: tickColor }, grid: { color: gridColor } },
+                        },
+                    },
                 });
                 return;
             }
@@ -1200,16 +1293,19 @@ window.sanityDashboard = function () {
                 borderWidth: type === "bar" ? 1 : 2, pointRadius: 3, pointHoverRadius: 5,
                 tension: 0.24, borderRadius: 4, maxBarThickness: 16,
             });
+            const primarySeries = dark ? "#60a5fa" : "#3b82f6";
+            const puritySeries = dark ? "#34d399" : "#10b981";
+            const thinkingSeries = dark ? "#a78bfa" : "#8b5cf6";
             chart = new Chart(this.$refs.trendCanvas, {
                 type: "line",
                 data: {
                     labels: items.map(item => this.time(history ? item.completed_at ?? item.started_at : item.timestamp, history)),
                     datasets: history ? [
-                        series("Sanity Score", "#55bdff", values("sanity_score"), "line"),
-                        series("IPPure 纯净度", "#56dcbc", values("purity"), "line"),
+                        series("Sanity Score", primarySeries, values("sanity_score"), "line"),
+                        series("IPPure 纯净度", puritySeries, values("purity"), "line"),
                     ] : [
-                        series("TTFT", "#55bdff", values("ttft_ms"), "bar"),
-                        series("思考耗时", "#b0a0ff", values("thinking_duration_ms"), "line"),
+                        series("TTFT", primarySeries, values("ttft_ms"), "bar"),
+                        series("思考耗时", thinkingSeries, values("thinking_duration_ms"), "line"),
                     ],
                 },
                 options: {
@@ -1217,10 +1313,10 @@ window.sanityDashboard = function () {
                     interaction: { mode: "index", intersect: false },
                     plugins: { legend: { display: false }, tooltip: { displayColors: true } },
                     scales: {
-                        x: { ticks: { color: "#91a3b9", maxTicksLimit: 5 }, grid: { color: "#203043" } },
+                        x: { ticks: { color: tickColor, maxTicksLimit: 5 }, grid: { color: gridColor } },
                         y: { min: 0, max: history ? 100 : undefined,
                             suggestedMax: history ? undefined : 1000,
-                            ticks: { color: "#91a3b9", maxTicksLimit: 6 }, grid: { color: "#203043" } },
+                            ticks: { color: tickColor, maxTicksLimit: 6 }, grid: { color: gridColor } },
                     },
                     onHover: (event, elements) => { event.native.target.style.cursor = history && elements.length ? "pointer" : "default"; },
                     onClick: (_event, elements) => {

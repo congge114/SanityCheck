@@ -576,7 +576,7 @@ async def test_agy_catalog_failure_falls_back_and_is_never_cached(
         binary = make_vendor_cli("gemini", _CATALOG_CLI)
         monkeypatch.setattr(agent_models, "find_cli_binary", lambda *args: binary)
     elif mode == "timeout":
-        monkeypatch.setattr(agent_models, "_AGY_TIMEOUT", 0.4)
+        monkeypatch.setattr(agent_models, "_AGY_TIMEOUT", 1.0)
     elif mode == "oversized":
         monkeypatch.setattr(agent_models, "_AGY_OUTPUT_LIMIT", 1024)
     monkeypatch.setenv("T11_CATALOG_MODE", mode)
@@ -607,3 +607,98 @@ async def test_cancelling_agy_catalog_stops_and_reaps_child(agy_catalog, monkeyp
     finish.assert_awaited_once()
     assert finish.await_args.kwargs["stop"] is True and finish.await_args.args[0].returncode is not None
     assert not Path(json.loads(audit.read_text(encoding="utf-8"))["cwd"]).exists()
+
+
+_PROXY_CLI = r'''
+import json
+import os
+import sys
+
+runner, *args = sys.argv[1:]
+assert sys.stdin.buffer.read()
+actual = [os.environ.get(key) for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")]
+expected = json.loads(os.environ["T12_EXPECTED_PROXY"])
+assert actual == expected
+value = next((item for item in actual if item), "direct")
+print(value, file=sys.stderr, flush=True)
+if runner == "codex":
+    event = {"type": "item.completed", "item": {"type": "agent_message", "text": value}}
+else:
+    event = {"type": "message", "role": "assistant", "content": value}
+print(json.dumps(event), flush=True)
+'''
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_type", ["codex", "gemini_cli"])
+@pytest.mark.parametrize("routing", ["manual", "system", "inherited", "invalid"])
+async def test_cli_turn_proxies_and_redacts_all_output(
+    runner_type: AgentId, routing: str, make_vendor_cli, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from probe.codex_runner import CodexCLIInfo
+
+    for key in agent_models._PROXY_KEYS:
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(key.lower(), raising=False)
+    proxy = "http://user:synthetic-secret@proxy.test:8080"
+    discovered = "http://system-user:synthetic-other@proxy.test:3128"
+    inherited = "http://env-user:synthetic-env@proxy.test:1080"
+    override = proxy if routing == "manual" else proxy + "\r\n\x00" if routing == "invalid" else None
+    if routing in {"manual", "inherited"}:
+        monkeypatch.setenv("HTTPS_PROXY", inherited)
+    monkeypatch.setattr(agent_models.ProxyDetector, "detect", lambda self, override: ProxyDetectResult(
+        routing_mode=RoutingMode.SYSTEM_PROXY, proxy_url=override or discovered,
+    ))
+    values = {
+        "manual": [proxy] * 3, "system": [discovered] * 3,
+        "inherited": [None, inherited, None], "invalid": [None] * 3,
+    }[routing]
+    monkeypatch.setenv("T12_EXPECTED_PROXY", json.dumps(values))
+    binary = make_vendor_cli("codex" if runner_type == "codex" else "gemini", _PROXY_CLI)
+    settings = AppSettings(codex_binary=str(binary), gemini_binary=str(binary), proxy_override=override)
+    runner = create_runner(runner_type, settings)
+    flags = {"--json", "--cd", "--sandbox", "--skip-git-repo-check", "-a"} if runner_type == "codex" else {
+        "--approval-mode", "--output-format",
+    }
+    runner.cli_info = CodexCLIInfo(binary=binary, supported_flags=frozenset(flags))
+    events = []
+    async with SandboxContext() as box:
+        output = await runner.execute_turn("test", box.sandbox_dir, on_event=events.append)
+    assert output.exit_code == 0, output.stderr
+    visible = "direct" if routing == "invalid" else "[redacted]"
+    assert output.agent_message == visible and output.stderr.strip() == visible
+    assert visible in output.raw_stdout and visible in json.dumps(events)
+    assert all("synthetic-" not in value for value in (output.raw_stdout, output.stderr, json.dumps(events)))
+
+
+@pytest.mark.parametrize("control", ["\r", "\n", "\x00"])
+def test_cli_proxy_rejects_control_characters_without_injecting(control: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from probe.runners import base
+
+    override = f"http://user:synthetic{control}@proxy.test:8080"
+    monkeypatch.setattr(base, "build_augmented_env", lambda: {"PATH": "mock"})
+    monkeypatch.setattr(base.ProxyDetector, "detect", lambda self, value: ProxyDetectResult(
+        routing_mode=RoutingMode.MANUAL_PROXY, proxy_url=value,
+    ))
+    env, detected, secrets = base.build_cli_proxy_env(override)
+    assert env == {"PATH": "mock"}
+    assert detected == override and secrets == (override,)
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_cli_proxy_sets_platform_specific_environment_keys(windows: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from probe.runners import base
+
+    inherited = "http://user:old@proxy.test:8080"
+    override = "http://user:new@proxy.test:8081"
+    monkeypatch.setattr(base, "is_windows", lambda: windows)
+    monkeypatch.setattr(base, "build_augmented_env", lambda: {"HTTPS_PROXY": inherited})
+    monkeypatch.setattr(base.ProxyDetector, "detect", lambda self, value: ProxyDetectResult(
+        routing_mode=RoutingMode.MANUAL_PROXY, proxy_url=value,
+    ))
+    env, detected, secrets = base.build_cli_proxy_env(f" {override} ")
+    keys = set(agent_models._PROXY_KEYS)
+    if not windows:
+        keys.update(key.lower() for key in agent_models._PROXY_KEYS)
+    assert env == dict.fromkeys(keys, override)
+    assert detected == override and set(secrets) == {override, inherited}

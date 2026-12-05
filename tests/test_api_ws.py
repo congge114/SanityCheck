@@ -776,3 +776,51 @@ def test_effort_gradient_does_not_start_high_after_failed_or_cancelled_low(
     result = events[-1]["payload"]
     assert result["status"] == ("failed" if low_outcome == "failed" else "cancelled")
     assert result["benchmark_report"] is None and result["effort_gradient"] is None
+
+
+def test_failed_run_reports_first_cli_error_with_request_proxy_redacted(api_client, monkeypatch) -> None:
+    client, _, runner = api_client
+    proxy = "http://agent:synthetic-proxy-key@proxy.test:8080"
+    configured = "http://configured.proxy.test:9000"
+    assert client.put("/api/config", json={"proxy_override": configured}).status_code == 200
+    actual_runner_for = api_routes.AppServices.runner_for
+    settings_seen = []
+
+    def spy(self, agent_id, settings):
+        settings_seen.append(settings.proxy_override)
+        return actual_runner_for(self, agent_id, settings)
+
+    monkeypatch.setattr(api_routes.AppServices, "runner_for", spy)
+    monkeypatch.setattr(runner, "execute_turn", AsyncMock(side_effect=[
+        CodexTurnOutput(exit_code=1, stderr=f"Proxy transport refused\n\n endpoint {proxy}"),
+        CodexTurnOutput(exit_code=1, stderr="another error"),
+        CodexTurnOutput(exit_code=1, stderr="last error"),
+    ]))
+    response = client.post("/api/diagnostics/run", json={
+        "suite_id": "lite", "run_network": False, "proxy_override": proxy,
+    })
+    assert response.status_code == 202
+    run_id = response.json()["run_id"]
+    events = _diagnostic_events(client, run_id)
+    result = events[-1]["payload"]
+    assert proxy in settings_seen
+    assert client.get("/api/config").json()["proxy_override"] == configured
+    assert result["status"] == "failed"
+    assert result["error_message"] == "Proxy transport refused endpoint [redacted]"
+    assert all("synthetic-proxy-key" not in json.dumps(event) for event in events)
+    assert client.get(f"/api/diagnostics/{run_id}").json() == result
+
+
+def test_config_validates_and_persists_theme_without_clearing_model_cache(api_client, monkeypatch) -> None:
+    client, _, _ = api_client
+    invalidated = []
+    monkeypatch.setattr(api_routes, "clear_agent_models_cache", lambda: invalidated.append(True))
+    assert client.get("/api/config").json()["theme"] == "light"
+    for mode in ("dark", "system", "light"):
+        response = client.put("/api/config", json={"theme": mode})
+        assert response.status_code == 200 and response.json()["theme"] == mode
+        assert client.get("/api/config").json()["theme"] == mode
+    assert invalidated == []
+    assert client.put("/api/config", json={"theme": "midnight"}).status_code == 422
+    assert client.put("/api/config", json={"proxy_override": "http://127.0.0.1:7890"}).status_code == 200
+    assert invalidated == [True]

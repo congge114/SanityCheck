@@ -55,6 +55,11 @@ async def _wait_or_cancel(seconds: float, cancel_event: asyncio.Event | None) ->
     return True
 
 
+def _error_text(error: Any) -> str:
+    value = error.get("message") if isinstance(error, dict) else error
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
     event_type = event.get("type")
     if not isinstance(event_type, str):
@@ -64,14 +69,26 @@ def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
     item_type = item.get("type")
     if not isinstance(item_type, str) or not item_type:
         item_type = event_type
-    error = event.get("error")
-    error_message = error.get("message") if isinstance(error, dict) else error
+    nested = event.get(event_type)
+    nested = nested if isinstance(nested, dict) else {}
     for value in (item.get("text"), item.get("command"), item.get("message"),
                   item.get("aggregated_output"), item.get("name"), event.get("message"),
-                  event.get("content"), event.get("tool_name"), error_message):
+                  event.get("content"), event.get("tool_name"), _error_text(event.get("error")),
+                  _error_text(nested.get("error")), nested.get("text_delta"), nested.get("delta"),
+                  nested.get("text"), nested.get("response"), nested.get("message"),
+                  nested.get("content"), nested.get("result"), nested.get("status")):
         if isinstance(value, str) and (preview := value.strip()):
             return item_type, preview[:200]
     return item_type, item_type[:200]
+
+
+def _is_fatal_cli_error(message: str | None) -> bool:
+    text = " ".join((message or "").lower().split())
+    return any(marker in text for marker in (
+        "eligibility check failed", "not eligible", "not currently available in your location",
+        "authentication required", "not logged in", "please log in", "login required",
+        "invalid api key", "api key is not set", "unauthorized",
+    ))
 
 
 def _redact_captcha_codes(value: Any, pattern: re.Pattern[str]) -> Any:
@@ -150,6 +167,13 @@ class BenchmarkEngine:
             weights.append(max(0.0, case.weight))
             await self.event_bus.publish("benchmark.case_completed", result.model_dump(mode="json"), run_id)
             if result.status == "cancelled":
+                break
+            if (index < total and result.status == "error" and result.input_tokens == result.output_tokens == 0
+                    and _is_fatal_cli_error(result.error_message)):
+                summary = redact_secrets(result.error_message, self.secrets)[:300]
+                await self.event_bus.log(
+                    "error", "benchmark", f"检测到账号/地区/认证错误，已中止剩余 {total - index} 题：{summary}", run_id,
+                )
                 break
             if (index < total and result.duration_ms >= 2000 and self.case_cooldown_sec > 0
                     and (cancel_event is None or not cancel_event.is_set())):
@@ -248,12 +272,23 @@ class BenchmarkEngine:
                         await mark_model_timeout()
                         return False
 
+                    event_error = ""
+
                     async def on_event(event: dict[str, Any]) -> None:
+                        nonlocal event_error
                         event = redact(event)
                         item_type, preview = _codex_event_preview(event)
+                        kind = event.get("type")
+                        if kind in ("result", "error"):
+                            nested = event.get(kind)
+                            event_error = (
+                                _error_text(event.get("error"))
+                                or (_error_text(nested.get("error")) if isinstance(nested, dict) else "")
+                                or event_error
+                            )
                         await self.event_bus.publish("benchmark.codex_event", {
                             "case_id": case.id, "turn": turn, "event": event,
-                            "item_type": item_type, "preview": preview,
+                            "item_type": item_type, "preview": preview, "agent_id": self.codex_runner.agent_id,
                         }, run_id)
 
                     turn_options = {**options, "image_paths": image_paths} if turn == 1 and image_paths else options
@@ -293,7 +328,7 @@ class BenchmarkEngine:
                         await mark_model_timeout(output)
                         return False
                     if output.exit_code != 0 or output.failed:
-                        error = redact(output.stderr.strip())
+                        error = redact(output.stderr.strip() or event_error or output.agent_message.strip())
                         result.error_message = error[-1000:] or "Codex turn failed"
                         return False
 
