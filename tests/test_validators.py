@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import ctypes
 import struct
+import subprocess
 import sys
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from ctypes import wintypes
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import TypeAdapter
@@ -237,6 +242,133 @@ async def test_unit_timeout_strict_threshold_and_execution_limit() -> None:
             "unit_test", test_code="def test_a(): pass\ndef test_b(): assert False\n",
         )], context(sandbox))
         assert (score, passed, result.score) == (40, False, 50)
+
+
+@pytest.fixture
+def windows_launcher_env() -> dict[str, str]:
+    return {
+        "Path": r"C:\Windows\System32", "SYSTEMROOT": r"C:\Windows", "WINDIR": r"C:\Windows",
+        "SYSTEMDRIVE": "C:", "COMSPEC": r"C:\Windows\System32\cmd.exe", "OS": "Windows_NT",
+        "PATHEXT": ".EXE;.CMD", "PROCESSOR_ARCHITECTURE": "AMD64", "NUMBER_OF_PROCESSORS": "8",
+        "PROGRAMDATA": r"C:\ProgramData", "USERPROFILE": r"C:\Users\host",
+        "LocalAppData": r"C:\Users\host\AppData\Local", "APPDATA": r"C:\Users\host\AppData\Roaming",
+        "TEMP": r"C:\Users\host\temp", "TMP": r"C:\Users\host\tmp", "HOME": r"C:\Users\host",
+        "OPENAI_API_KEY": "private-openai", "ANTHROPIC_API_KEY": "private-anthropic",
+        "GEMINI_API_KEY": "private-gemini", "CODEX_HOME": r"C:\Users\host\.codex",
+    }
+
+
+@pytest.mark.parametrize("appcontainer", [True, False])
+async def test_windows_unit_process_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows_launcher_env: dict[str, str], appcontainer: bool,
+) -> None:
+    process = SimpleNamespace(
+        returncode=0, communicate=AsyncMock(return_value=(
+            b'SANITYCHECK_TEST_REPORT:{"tests":[],"duration_ms":0}', b"",
+        )),
+    )
+    launch = AsyncMock(return_value=process)
+    monkeypatch.setattr(validators, "is_windows", lambda: True)
+    monkeypatch.setattr(validators, "build_augmented_env", lambda: windows_launcher_env)
+    monkeypatch.setattr(validators.asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(validators, "child_job", Mock())
+    monkeypatch.setattr(validators, "finish_child", AsyncMock())
+    profile = ("test-profile", Path(sys.executable)) if appcontainer else None
+    command = validators._unit_command(Path(sys.executable), tmp_path, tmp_path / "runner.py", "-", profile)
+    code = "def test_example(): pass"
+    validator = validators.UnitTestValidator(spec("unit_test", test_code=code))
+    await validator._run(ValidationContext(tmp_path, {}, "", ""), command, use_appcontainer=appcontainer)
+
+    launch.assert_awaited_once()
+    env = launch.call_args.kwargs["env"]
+    assert env["SYSTEMROOT"] == windows_launcher_env["SYSTEMROOT"]
+    assert not {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "CODEX_HOME"} & env.keys()
+    if appcontainer:
+        assert validators._WINDOWS_LAUNCHER in launch.call_args.args
+        assert env == {key.upper(): value for key, value in windows_launcher_env.items()
+                       if key not in {"HOME", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "CODEX_HOME"}}
+        process.communicate.assert_awaited_once_with(b"\x01" + code.encode("utf-8"))
+    else:
+        for key in ("USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOME", "TEMP", "TMP", "TMPDIR", "PYTHONPATH"):
+            assert env[key] == str(tmp_path.resolve())
+        assert "PROGRAMDATA" not in env and "PATHEXT" not in env
+        process.communicate.assert_awaited_once_with(code.encode("utf-8"))
+
+
+@pytest.mark.parametrize("local_appdata", [None, r"C:\Users\host\AppData\Local\Packages\container"])
+async def test_appcontainer_create_process_uses_sandboxed_utf16_environment(
+    windows_launcher_env: dict[str, str], local_appdata: str | None,
+) -> None:
+    cwd = "C:\\沙盒\\测试😀"
+    expected = {
+        "PATH": windows_launcher_env["Path"],
+        **{key: windows_launcher_env[key] for key in (
+            "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "OS", "PATHEXT",
+            "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+        )},
+        **dict.fromkeys(("PYTHONPATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "APPDATA"), cwd),
+        "LOCALAPPDATA": local_appdata or cwd,
+        "PYTHONUTF8": "1",
+    }
+    expected_block = ("\0".join(f"{key}={value}" for key, value in sorted(expected.items())) + "\0\0").encode("utf-16-le")
+
+    def create_process(application, command, _, __, inherit, flags, environment, directory, *args):
+        assert application == r"C:\sandbox\python.exe" and inherit and directory == cwd
+        assert flags == 0x08080400
+        assert environment.value is not None
+        actual = ctypes.string_at(environment, len(expected_block)).decode("utf-16-le")
+        assert actual.endswith("\0\0") and not actual.endswith("\0\0\0")
+        pairs = [entry.split("=", 1) for entry in actual[:-2].split("\0")]
+        keys = [key for key, _ in pairs]
+        assert keys == sorted(keys, key=str.upper)
+        assert dict(pairs) == expected
+        return True
+
+    create = Mock(side_effect=create_process)
+    checked = Mock()
+    namespace = {
+        "c": ctypes, "ptr": ctypes.c_void_p, "subprocess": subprocess,
+        "os": SimpleNamespace(environ=windows_launcher_env), "kernel": SimpleNamespace(CreateProcessW=create),
+        "checked": checked,
+    }
+    assert validators._WINDOWS_CHILD_ENVIRONMENT in validators._WINDOWS_LAUNCHER
+    exec(validators._WINDOWS_CHILD_ENVIRONMENT, namespace)
+    namespace["_create_appcontainer_process"](
+        [r"C:\sandbox\python.exe", "-I"], cwd, local_appdata, ctypes.c_int(), ctypes.c_int(),
+    )
+    create.assert_called_once()
+    checked.assert_called_once_with(True)
+
+
+@pytest.mark.parametrize("outcome", ["success", "failed", "missing"])
+async def test_appcontainer_local_appdata_is_read_and_released(outcome: str) -> None:
+    sid = "S-1-15-2-123"
+    folder = r"C:\Users\host\AppData\Local\Packages\container"
+    path_buffer = ctypes.create_unicode_buffer(folder)
+
+    def lookup(sid_text, output):
+        assert sid_text == sid
+        path_pointer = ctypes.cast(output, ctypes.POINTER(ctypes.c_void_p))
+        path_pointer[0] = ctypes.addressof(path_buffer)
+        return 0 if outcome == "success" else -1
+
+    release = Mock()
+    ole32 = Mock(return_value=SimpleNamespace(CoTaskMemFree=release))
+    namespace = {
+        "c": SimpleNamespace(WinDLL=ole32, POINTER=ctypes.POINTER, c_long=ctypes.c_long,
+                             cast=ctypes.cast, byref=ctypes.byref),
+        "w": wintypes, "ptr": ctypes.c_void_p,
+        "userenv": SimpleNamespace() if outcome == "missing" else SimpleNamespace(GetAppContainerFolderPath=Mock(side_effect=lookup)),
+    }
+    exec(validators._WINDOWS_CHILD_ENVIRONMENT, namespace)
+    assert namespace["_appcontainer_local_appdata"](sid) == (folder if outcome == "success" else None)
+    if outcome == "missing":
+        ole32.assert_not_called()
+        release.assert_not_called()
+    else:
+        ole32.assert_called_once_with("ole32")
+        release.assert_called_once()
+        assert release.call_args.args[0].value == ctypes.addressof(path_buffer)
 
 
 async def test_unit_os_sandbox_blocks_external_writes(

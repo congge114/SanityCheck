@@ -34,6 +34,13 @@ from probe.llm_judge import JudgeUnavailable, LLMJudgeEvaluator
 
 _UNIT_REPORT = "SANITYCHECK_TEST_REPORT:"
 _FENCED_PYTHON = re.compile(r"\s*```(?:python|py)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*\s*", re.DOTALL | re.IGNORECASE)
+_UNIT_RUNTIME_KEYS = ("PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC")
+_WINDOWS_RUNTIME_KEYS = _UNIT_RUNTIME_KEYS + (
+    "OS", "PATHEXT", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+)
+_WINDOWS_LAUNCHER_KEYS = _WINDOWS_RUNTIME_KEYS + (
+    "PROGRAMDATA", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP",
+)
 
 
 @dataclass(slots=True)
@@ -356,11 +363,16 @@ class UnitTestValidator(BaseValidator):
     ) -> dict[str, Any] | None:
         config = self.spec.config
         root = str(ctx.sandbox_dir.resolve(strict=True))
-        # Test code needs the Python and system runtime, but no parent credentials.
-        env = {key: value for key, value in build_augmented_env().items()
-               if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC"}}
-        env.update(PYTHONPATH=root, PYTHONUTF8="1", HOME=root, USERPROFILE=root,
-                   TMPDIR=root, TEMP=root, TMP=root)
+        runtime = build_augmented_env()
+        if use_appcontainer:
+            # Windows initializes the AppContainer from the launcher's host profile.
+            env = {key.upper(): value for key, value in runtime.items() if key.upper() in _WINDOWS_LAUNCHER_KEYS}
+        else:
+            env = {key: value for key, value in runtime.items() if key.upper() in _UNIT_RUNTIME_KEYS}
+            env.update(PYTHONPATH=root, PYTHONUTF8="1", HOME=root, USERPROFILE=root,
+                       TMPDIR=root, TEMP=root, TMP=root)
+            if is_windows():
+                env.update(LOCALAPPDATA=root, APPDATA=root)
         proc = await asyncio.create_subprocess_exec(
             *command, cwd=ctx.sandbox_dir, env=env, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -599,6 +611,51 @@ async def evaluate_case_validators(
     return round(min(score, 40.0) if floor_failed or required_failed else score, 1), passed, results
 
 
+# Embedded alongside the launcher so the isolated interpreter needs no package imports.
+_WINDOWS_CHILD_ENVIRONMENT = f"\n_WINDOWS_RUNTIME_KEYS = {_WINDOWS_RUNTIME_KEYS!r}\n" + r"""
+
+def _build_windows_env_block(mapping, cwd, local_appdata):
+    env = {key.upper(): value for key, value in mapping.items() if key.upper() in _WINDOWS_RUNTIME_KEYS}
+    env.update(PYTHONPATH=cwd, PYTHONUTF8="1", HOME=cwd, USERPROFILE=cwd,
+               TMPDIR=cwd, TEMP=cwd, TMP=cwd, APPDATA=cwd, LOCALAPPDATA=local_appdata or cwd)
+    block = "\0".join(f"{key}={value}" for key, value in sorted(env.items())) + "\0\0"
+    return block.encode("utf-16-le", errors="surrogatepass")
+
+
+def _appcontainer_local_appdata(sid_text):
+    lookup = getattr(userenv, "GetAppContainerFolderPath", None)
+    if lookup is None:
+        return None
+    lookup.argtypes, lookup.restype = [w.LPCWSTR, c.POINTER(w.LPWSTR)], c.c_long
+    try:
+        free = c.WinDLL("ole32").CoTaskMemFree
+    except (AttributeError, OSError):
+        return None
+    free.argtypes, free.restype = [ptr], None
+    folder = w.LPWSTR()
+    try:
+        if lookup(sid_text, c.byref(folder)) >= 0:
+            return folder.value
+        return None
+    except OSError:
+        return None
+    finally:
+        if folder:
+            free(c.cast(folder, ptr))
+
+
+def _create_appcontainer_process(command, cwd, local_appdata, startup, process):
+    command_line = c.create_unicode_buffer(subprocess.list2cmdline(command))
+    block = _build_windows_env_block(os.environ, cwd, local_appdata)
+    environment = c.create_string_buffer(block, len(block))
+    CREATE_UNICODE_ENVIRONMENT = 0x00000400
+    checked(kernel.CreateProcessW(
+        command[0], command_line, None, None, True, 0x08080000 | CREATE_UNICODE_ENVIRONMENT,
+        c.cast(environment, ptr), cwd, c.byref(startup), c.byref(process),
+    ))
+"""
+
+
 _WINDOWS_LAUNCHER = r"""
 from __future__ import annotations
 
@@ -654,6 +711,7 @@ userenv.DeriveAppContainerSidFromAppContainerName.argtypes = [w.LPCWSTR, c.POINT
 def checked(success):
     if not success:
         raise c.WinError(c.get_last_error())
+""" + _WINDOWS_CHILD_ENVIRONMENT + r"""
 
 profile, *command = sys.argv[1:]
 sid = ptr()
@@ -664,6 +722,7 @@ try:
     checked(security.ConvertSidToStringSidW(sid, c.byref(sid_text)))
     try:
         acl = "*" + sid_text.value + ":(OI)(CI)M"
+        local_appdata = _appcontainer_local_appdata(sid_text)
     finally:
         kernel.LocalFree(c.cast(sid_text, ptr))
     for args in (["/grant", acl], ["/setintegritylevel", "(OI)(CI)L"]):
@@ -692,11 +751,7 @@ try:
         startup.info.stdin, startup.info.stdout, startup.info.stderr = handles
         startup.attributes = c.cast(attributes, ptr)
         process = ProcessInfo()
-        command_line = c.create_unicode_buffer(subprocess.list2cmdline(command))
-        checked(kernel.CreateProcessW(
-            command[0], command_line, None, None, True,
-            0x08080000, None, os.getcwd(), c.byref(startup), c.byref(process),
-        ))
+        _create_appcontainer_process(command, os.getcwd(), local_appdata, startup, process)
         kernel.CloseHandle(process.thread)
         try:
             if kernel.WaitForSingleObject(process.process, 0xffffffff) != 0:

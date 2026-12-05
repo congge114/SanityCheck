@@ -74,17 +74,32 @@ def inspect_codex_auth_cache(home: Path | None = None) -> CodexAuthCacheStatus:
     return status
 
 
-def _unchanged(current: os.stat_result | None, expected: os.stat_result) -> bool:
-    return current is not None and os.path.samestat(current, expected) and (
-        current.st_size, current.st_mtime_ns, current.st_ctime_ns, current.st_nlink
-    ) == (expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns, expected.st_nlink)
+def _unchanged(
+    current: os.stat_result | None, expected: os.stat_result, *, same_stat_api: bool = True,
+) -> bool:
+    if (current is None or not stat.S_ISREG(current.st_mode) or _is_link(current)
+            or not os.path.samestat(current, expected)
+            or (current.st_size, current.st_mtime_ns, current.st_nlink)
+            != (expected.st_size, expected.st_mtime_ns, expected.st_nlink)):
+        return False
+    if os.name != "nt":
+        return current.st_ctime_ns == expected.st_ctime_ns
+    # Windows Python 3.12 can report different time fields as ctime for path and handle stats.
+    if same_stat_api:
+        current_birthtime = getattr(current, "st_birthtime_ns", None)
+        expected_birthtime = getattr(expected, "st_birthtime_ns", None)
+        if current_birthtime is not None and expected_birthtime is not None:
+            return current_birthtime == expected_birthtime
+    return True
 
 
 def _copy_auth_file(source: Path, destination: Path, expected: os.stat_result) -> os.stat_result:
     read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     read_flags |= getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(source, read_flags), "rb") as original:
-        if not _unchanged(os.fstat(original.fileno()), expected) or not _unchanged(_auth_metadata(source), expected):
+        opened_before = os.fstat(original.fileno())
+        if (not _unchanged(opened_before, expected, same_stat_api=False)
+                or not _unchanged(_auth_metadata(source), expected)):
             raise OSError("Authentication cache changed during backup")
         write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         with os.fdopen(os.open(destination, write_flags, 0o600), "wb") as backup:
@@ -92,8 +107,10 @@ def _copy_auth_file(source: Path, destination: Path, expected: os.stat_result) -
             backup.flush()
             os.fsync(backup.fileno())
             copied = os.fstat(backup.fileno())
-            if copied.st_size != expected.st_size or not _unchanged(os.fstat(original.fileno()), expected):
-                raise OSError("Authentication cache changed or backup was incomplete")
+            if not _unchanged(os.fstat(original.fileno()), opened_before):
+                raise OSError("Authentication cache changed during backup")
+            if copied.st_size != expected.st_size:
+                raise OSError("Authentication backup was incomplete")
     # Compare against directory metadata after closing the backup handle on Windows.
     result = _auth_metadata(destination)
     if result is None or not os.path.samestat(result, copied) or result.st_size != expected.st_size:

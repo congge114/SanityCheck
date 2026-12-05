@@ -129,3 +129,60 @@ def test_failed_backup_leaves_all_sources_intact(tmp_path: Path, monkeypatch: py
         reset_codex_auth_cache(backup_root, home)
     assert not list(backup_root.iterdir())
     assert all(path.read_bytes() == b"fake source" for path in paths)
+
+
+@pytest.mark.parametrize(("changed_field", "changed_on"), [
+    (None, 0), ("st_mtime_ns", 1), ("st_size", 1), ("st_ino", 1),
+    ("st_mtime_ns", 2), ("st_size", 2), ("st_ino", 2),
+])
+def test_windows_auth_reset_tolerates_cross_api_ctime_but_rejects_real_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_field: str | None, changed_on: int,
+) -> None:
+    home = tmp_path / "codex"
+    home.mkdir()
+    source = home / "auth.json"
+    content = b"fake auth cache"
+    source.write_bytes(content)
+    backup_root = tmp_path / "backups"
+    lstat = Path.lstat
+    original = lstat(source)
+    handle_checks = 0
+
+    def metadata(info: os.stat_result, ctime: int) -> SimpleNamespace:
+        fields = ("st_mode", "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_nlink", "st_file_attributes")
+        return SimpleNamespace(**{field: getattr(info, field, 0) for field in fields},
+                               st_birthtime_ns=100, st_ctime_ns=ctime)
+
+    def windows_lstat(path: Path, *args, **kwargs):
+        info = lstat(path, *args, **kwargs)
+        return metadata(info, ctime=100) if path == source else info
+
+    class WindowsOS:
+        name = "nt"
+
+        def __getattr__(self, name: str):
+            return getattr(os, name)
+
+        def fstat(self, fd: int):
+            nonlocal handle_checks
+            info = os.fstat(fd)
+            if not os.path.samestat(info, original):
+                return info
+            handle_checks += 1
+            windows_info = metadata(info, ctime=200)
+            if changed_field is not None and handle_checks == changed_on:
+                setattr(windows_info, changed_field, getattr(windows_info, changed_field) + 1)
+            return windows_info
+
+    monkeypatch.setattr(codex_auth, "os", WindowsOS())
+    monkeypatch.setattr(Path, "lstat", windows_lstat)
+    if changed_field is None:
+        result = reset_codex_auth_cache(backup_root, home)
+        assert result.backed_up_files == ["auth.json"] and result.backup_dir is not None
+        assert (Path(result.backup_dir) / "auth.json").read_bytes() == content
+        assert not source.exists() and handle_checks == 2
+    else:
+        with pytest.raises(OSError, match="^Authentication cache changed during backup$"):
+            reset_codex_auth_cache(backup_root, home)
+        assert source.read_bytes() == content
+        assert not list(backup_root.iterdir()) and handle_checks == changed_on
