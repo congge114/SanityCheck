@@ -21,7 +21,7 @@ from core.platform import (
     get_subprocess_creation_kwargs, is_windows, terminate_process_tree,
 )
 from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN
-from probe.runners.base import BaseAgentRunner, redact_secrets
+from probe.runners.base import BaseAgentRunner, cli_secrets, redact_secrets
 
 SandboxMode = Literal["read-only", "workspace-write"]
 EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
@@ -180,6 +180,7 @@ class CodexTurnOutput:
     reasoning_tokens: int = 0
     reasoning_duration_ms: float = 0.0
     reasoning_chars: int = 0
+    stalled: bool = False
 
 
 def child_job(proc: asyncio.subprocess.Process) -> Callable[[], None]:
@@ -248,6 +249,17 @@ async def finish_child(
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # A terminating group can reject the final signal before asyncio
+                # has reaped the leader. Give reaping a bounded chance to finish.
+                if proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=0.2)
+                    except TimeoutError:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
     await proc.wait()
 
 
@@ -390,6 +402,7 @@ class CodexRunner(BaseAgentRunner):
         cancel_event: asyncio.Event | None = None, on_event: EventCallback | None = None,
         reasoning_effort: str | None = None,
         image_paths: list[Path] | None = None,
+        idle_timeout_sec: float | None = None,
     ) -> CodexTurnOutput:
         started = perf_counter()
         result = CodexTurnOutput(thread_id=thread_id)
@@ -410,6 +423,7 @@ class CodexRunner(BaseAgentRunner):
         return await run_cli_turn(
             cli.binary, args, prompt, root, result, started, timeout_sec,
             cancel_event, on_event, _consume_event,
+            secrets=cli_secrets(), idle_timeout_sec=idle_timeout_sec,
         )
 
 
@@ -417,12 +431,14 @@ async def run_cli_turn(
     binary: Path, args: list[str], prompt: str, root: Path, result: CodexTurnOutput,
     started: float, timeout_sec: float, cancel_event: asyncio.Event | None,
     on_event: EventCallback | None, consume: Callable[[dict[str, Any], CodexTurnOutput], None],
-    *, secrets: tuple[str, ...] = (),
+    *, secrets: tuple[str, ...] = (), idle_timeout_sec: float | None = None,
 ) -> CodexTurnOutput:
     if cancel_event is not None and cancel_event.is_set():
         result.cancelled = True
         return result
     turn_started = perf_counter()
+    last_activity = turn_started
+    idle_interval = idle_timeout_sec if idle_timeout_sec is not None and idle_timeout_sec > 0 else None
     proc = await asyncio.create_subprocess_exec(
         *_process_command(binary, args), cwd=root, env=build_augmented_env(),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -443,6 +459,7 @@ async def run_cli_turn(
             proc.stdin.close()
 
     async def read_stdout() -> None:
+        nonlocal last_activity
         assert proc.stdout is not None
         previous_event_at = turn_started
         reasoning_started_at: dict[str | None, float] = {}
@@ -453,11 +470,15 @@ async def run_cli_turn(
             try:
                 event = json.loads(text)
             except (ValueError, RecursionError):
+                if text.strip():
+                    last_activity = received_at
                 fallback.append(redact_secrets(text, secrets))
                 continue
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                 fallback.append(redact_secrets(text, secrets))
                 continue
+            if event["type"] not in {"thread.started", "turn.started"}:
+                last_activity = received_at
             event = redact_secrets(event, secrets)
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "reasoning":
@@ -496,15 +517,29 @@ async def run_cli_turn(
         if cancel_event is not None:
             cancel = asyncio.create_task(cancel_event.wait())
         watched = {task, cancel} if cancel is not None else {task}
-        remaining = max(0, timeout_sec - (perf_counter() - started))
-        done, _ = await asyncio.wait(watched, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-        if task in done:
-            await task
-            completed = True
-        elif cancel is not None and cancel in done:
-            result.cancelled = True
-        else:
-            result.timed_out = True
+        deadline = started + timeout_sec
+        while True:
+            idle_deadline = last_activity + idle_interval if (
+                idle_interval is not None and proc.returncode is None
+            ) else deadline
+            wait_until = min(deadline, idle_deadline)
+            done, _ = await asyncio.wait(
+                watched, timeout=max(0, wait_until - perf_counter()), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task in done:
+                await task
+                completed = True
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                result.cancelled = True
+                break
+            now = perf_counter()
+            stalled = (idle_interval is not None and proc.returncode is None
+                       and last_activity + idle_interval <= now and last_activity + idle_interval < deadline)
+            if stalled or now >= deadline:
+                result.timed_out = True
+                result.stalled = stalled
+                break
     finally:
         if cancel is not None:
             cancel.cancel()

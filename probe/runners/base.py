@@ -53,6 +53,12 @@ def redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
     return value
 
 
+def cli_secrets(*additional_names: str) -> tuple[str, ...]:
+    names = ("OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+             "GEMINI_API_KEY", "GOOGLE_API_KEY", *additional_names)
+    return tuple(sorted({value for name in names if (value := os.environ.get(name))}, key=len, reverse=True))
+
+
 class JSONLCLIRunner(BaseAgentRunner):
     executable: str
     required_flags: frozenset[str]
@@ -94,9 +100,7 @@ class JSONLCLIRunner(BaseAgentRunner):
         return self.cli_info
 
     def _secrets(self) -> tuple[str, ...]:
-        names = ("OPENAI_API_KEY", self.secret_env, "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
-                 "GEMINI_API_KEY", "GOOGLE_API_KEY")
-        return tuple(sorted({value for name in names if (value := os.environ.get(name))}, key=len, reverse=True))
+        return cli_secrets(self.secret_env)
 
     @abstractmethod
     def arguments(self, flags: frozenset[str], mode: SandboxMode) -> list[str]: ...
@@ -110,6 +114,7 @@ class JSONLCLIRunner(BaseAgentRunner):
         reasoning_effort: str | None = None, timeout_sec: float = 90,
         cancel_event: asyncio.Event | None = None, on_event: EventCallback | None = None,
         image_paths: list[Path] | None = None,
+        idle_timeout_sec: float | None = None,
     ) -> CodexTurnOutput:
         from probe.codex_models import MODEL_ID_PATTERN
         from probe.codex_runner import CodexTurnOutput, SandboxContext, run_cli_turn
@@ -141,6 +146,7 @@ class JSONLCLIRunner(BaseAgentRunner):
             return await run_cli_turn(
                 cli.binary, args, prompt, sandbox_dir.resolve(strict=True), result,
                 started, timeout_sec, cancel_event, on_event, self.consume_event, secrets=self._secrets(),
+                idle_timeout_sec=idle_timeout_sec,
             )
 
     def configure(self, args: list[str], flags: frozenset[str], directory: Path) -> None:

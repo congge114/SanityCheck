@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 from pathlib import Path
 from statistics import median
@@ -30,6 +31,28 @@ def _effective_case_budgets(
     per_turn = min(600.0, base * factor * timeout_multiplier)
     llm_budget = min(900.0, per_turn * (1.0 + 0.75 * len(case.follow_up_turns)))
     return per_turn, llm_budget, 45.0 if base >= 10 else max(5.0, base)
+
+
+def _automatic_idle_timeout(per_turn: float, reasoning_effort: str | None) -> float | None:
+    if per_turn < 60:
+        return None
+    if (reasoning_effort or "").lower() in {"high", "xhigh", "max", "ultra"}:
+        return min(105.0, per_turn * 0.65)
+    return min(75.0, per_turn * 0.6)
+
+
+async def _wait_or_cancel(seconds: float, cancel_event: asyncio.Event | None) -> bool:
+    if cancel_event is None:
+        if seconds > 0:
+            await asyncio.sleep(seconds)
+        return False
+    if cancel_event.is_set() or seconds <= 0:
+        return cancel_event.is_set()
+    try:
+        await asyncio.wait_for(cancel_event.wait(), timeout=seconds)
+    except TimeoutError:
+        return cancel_event.is_set()
+    return True
 
 
 def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
@@ -66,7 +89,8 @@ class BenchmarkEngine:
     def __init__(
         self, codex_runner: BaseAgentRunner, suite_loader: SuiteLoader, event_bus: EventBus,
         *, secrets: tuple[str, ...] = (), judge_evaluator: LLMJudgeEvaluator | None = None,
-        timeout_multiplier: float = 1.0,
+        timeout_multiplier: float = 1.0, max_stall_retries: int = 1, case_cooldown_sec: float = 1.5,
+        idle_timeout_sec: float | None = None,
     ) -> None:
         self.codex_runner = codex_runner
         self.suite_loader = suite_loader
@@ -74,6 +98,20 @@ class BenchmarkEngine:
         self.secrets = secrets
         self.judge_evaluator = judge_evaluator
         self.timeout_multiplier = timeout_multiplier
+        self.max_stall_retries = max(0, max_stall_retries)
+        self.case_cooldown_sec = case_cooldown_sec
+        self.idle_timeout_sec = idle_timeout_sec
+        try:
+            parameters = inspect.signature(codex_runner.execute_turn).parameters.values()
+            self._supports_idle_timeout = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                or (param.name == "idle_timeout_sec" and param.kind in {
+                    inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                })
+                for param in parameters
+            )
+        except (TypeError, ValueError):
+            self._supports_idle_timeout = False
 
     async def run_suite(
         self, suite: BenchmarkSuite, run_id: str, codex_model: str | None = None,
@@ -113,6 +151,10 @@ class BenchmarkEngine:
             await self.event_bus.publish("benchmark.case_completed", result.model_dump(mode="json"), run_id)
             if result.status == "cancelled":
                 break
+            if (index < total and result.duration_ms >= 2000 and self.case_cooldown_sec > 0
+                    and (cancel_event is None or not cancel_event.is_set())):
+                if await _wait_or_cancel(self.case_cooldown_sec, cancel_event):
+                    break
 
         weight = sum(weights)
         passed = sum(result.status == "passed" for result in results)
@@ -147,22 +189,37 @@ class BenchmarkEngine:
         turn, turn_budget = 1, per_turn
         validating = False
         options = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+        idle_timeout = self.idle_timeout_sec
+        if idle_timeout is None:
+            idle_timeout = _automatic_idle_timeout(per_turn, reasoning_effort)
+        if self._supports_idle_timeout and idle_timeout is not None and idle_timeout > 0:
+            options["idle_timeout_sec"] = idle_timeout
+        retry_limit = self.max_stall_retries if case.timeout_sec >= 30 or self.idle_timeout_sec is not None else 0
+        retry_backoff = 3.0 if self.idle_timeout_sec is None else min(3.0, max(0.0, self.idle_timeout_sec))
         secret_pattern: re.Pattern[str] | None = None
 
         def redact(value: Any) -> Any:
             value = redact_secrets(value, self.secrets)
             return _redact_captcha_codes(value, secret_pattern) if secret_pattern is not None else value
 
-        def mark_model_timeout() -> None:
+        async def mark_model_timeout(output: CodexTurnOutput | None = None) -> None:
             result.status = "timeout"
-            result.error_message = (
-                f"第 {turn}/{total_turns} 轮模型响应超时"
-                f"（上限 {round(turn_budget, 1):g}s，可在偏好设置调大超时倍率）"
-                if turn_budget > 0 else f"第 {turn}/{total_turns} 轮未开始，模型总预算已用尽（{llm_budget:g}s）"
-            )
+            if output is not None and output.stalled:
+                message = f"第 {turn}/{total_turns} 轮长时间无响应假死（静默超时，可能为上游限流重试或代理断流）"
+            elif turn_budget > 0:
+                message = (f"第 {turn}/{total_turns} 轮模型响应超时"
+                           f"（上限 {round(turn_budget, 1):g}s，可在偏好设置调大超时倍率）")
+            else:
+                message = f"第 {turn}/{total_turns} 轮未开始，模型总预算已用尽（{llm_budget:g}s）"
+            stderr = " ".join(redact(output.stderr).split())[-240:] if output is not None else ""
+            result.error_message = f"{message} · stderr: {stderr}" if stderr else message
+            if stderr:
+                await self.event_bus.log("warn", "benchmark", result.error_message, run_id)
 
-        async def run() -> None:
+        async def run_attempt(attempt: int) -> bool:
             nonlocal secret_pattern, turn, turn_budget, validating
+            secret_pattern = None
+            turn, turn_budget = 1, per_turn
             async with SandboxContext(case.fixtures) as sandbox:
                 image_paths: list[Path] = []
                 dynamic_secrets: dict[str, str] = {}
@@ -185,11 +242,11 @@ class BenchmarkEngine:
                 for turn, prompt in enumerate([case.prompt, *case.follow_up_turns], start=1):
                     if turn > 1 and not result.codex_thread_id:
                         result.error_message = "Codex did not report a thread ID for follow-up"
-                        return
+                        return False
                     turn_budget = min(per_turn, llm_deadline - perf_counter())
                     if turn_budget <= 0:
-                        mark_model_timeout()
-                        return
+                        await mark_model_timeout()
+                        return False
 
                     async def on_event(event: dict[str, Any]) -> None:
                         event = redact(event)
@@ -208,9 +265,19 @@ class BenchmarkEngine:
                             timeout_sec=turn_budget, on_event=on_event, **turn_options,
                         )
                     except TimeoutError:
-                        mark_model_timeout()
-                        return
+                        await mark_model_timeout()
+                        return False
                     result.codex_thread_id = output.thread_id or result.codex_thread_id
+                    if (attempt < retry_limit and turn == 1 and output.timed_out and not output.cancelled
+                            and output.input_tokens == 0 and output.output_tokens == 0 and not output.agent_message.strip()
+                            and (cancel_event is None or not cancel_event.is_set())):
+                        await mark_model_timeout(output)
+                        await self.event_bus.log(
+                            "warn", "benchmark",
+                            f"第 1 轮首包静默超时（0 Token），正在清理沙盒并执行第 {attempt + 1} 次自动重试…",
+                            run_id,
+                        )
+                        return True
                     result.input_tokens += output.input_tokens
                     result.cached_input_tokens += output.cached_input_tokens
                     result.output_tokens += output.output_tokens
@@ -221,14 +288,14 @@ class BenchmarkEngine:
                     result.agent_message_preview = redact(output.agent_message)[:400]
                     if output.cancelled:
                         result.status = "cancelled"
-                        return
+                        return False
                     if output.timed_out:
-                        mark_model_timeout()
-                        return
+                        await mark_model_timeout(output)
+                        return False
                     if output.exit_code != 0 or output.failed:
                         error = redact(output.stderr.strip())
                         result.error_message = error[-1000:] or "Codex turn failed"
-                        return
+                        return False
 
                 assert output is not None
                 validating = True
@@ -246,23 +313,38 @@ class BenchmarkEngine:
                         validation.summary = redact(validation.summary)
                         validation.details = redact(validation.details)
                 result.status = "passed" if passed else "failed"
+                return False
+
+        async def run() -> None:
+            for attempt in range(retry_limit + 1):
+                if not await run_attempt(attempt):
+                    return
+                if result.codex_thread_id is not None:
+                    self.codex_runner.close_session(result.codex_thread_id)
+                    result.codex_thread_id = None
+                if await _wait_or_cancel(retry_backoff, cancel_event):
+                    result.status, result.error_message = "cancelled", None
+                    return
+                result.status, result.error_message, result.turns_count = "error", None, 0
 
         task = asyncio.create_task(run())
         cancel = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
         try:
             done, _ = await asyncio.wait(
                 {task, cancel} if cancel is not None else {task},
-                timeout=llm_budget + validation_grace, return_when=asyncio.FIRST_COMPLETED,
+                timeout=llm_budget + validation_grace + retry_limit * (per_turn + retry_backoff),
+                return_when=asyncio.FIRST_COMPLETED,
             )
             if task in done:
                 await task
             elif cancel is not None and cancel in done:
                 result.status = "cancelled"
+                result.error_message = None
             elif validating:
                 result.status = "error"
                 result.error_message = "模型已完成回答，本地判分超过整题安全时限"
-            else:
-                mark_model_timeout()
+            elif result.status != "timeout":
+                await mark_model_timeout()
         except Exception as exc:
             result.status = "error"
             result.error_message = redact(str(exc) or type(exc).__name__)

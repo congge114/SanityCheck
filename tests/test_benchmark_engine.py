@@ -3,21 +3,22 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from itertools import cycle
 from pathlib import Path
 from time import perf_counter
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 
 from core.events import EventBus
-from core.models import SandboxStateConfig, SandboxStateValidatorSpec, VisionCaptchaValidatorSpec
-from probe import benchmark as benchmark_module, captcha_gen
-from probe.benchmark import BenchmarkEngine, _codex_event_preview, _effective_case_budgets
+from core.models import CaseResult, FixtureFile, SandboxStateConfig, SandboxStateValidatorSpec, VisionCaptchaValidatorSpec
+from probe import benchmark as benchmark_module, captcha_gen, codex_runner as runner_module
+from probe.benchmark import BenchmarkEngine, _automatic_idle_timeout, _codex_event_preview, _effective_case_budgets
 from probe.codex_runner import (
-    CodexCLIInfo, CodexRunner, CodexTurnOutput, SandboxContext, _consume_event, snapshot_hashes,
+    CodexCLIInfo, CodexRunner, CodexTurnOutput, SandboxContext, _consume_event, run_cli_turn, snapshot_hashes,
 )
 from probe.suite_loader import SuiteLoader, SuiteValidationError
 
@@ -536,3 +537,244 @@ async def test_timeout_and_cancel_kill_and_remove_sandbox(
                     except ProcessLookupError:
                         break
                     await asyncio.sleep(0.02)
+
+
+@pytest.mark.asyncio
+async def test_cli_watchdog_ignores_bootstrap_events_and_preserves_redacted_stderr(tmp_path: Path) -> None:
+    program = """
+import json, sys, time
+print('429 Too Many Requests synthetic-secret', file=sys.stderr, flush=True)
+for kind in ('thread.started', 'turn.started'):
+    print(json.dumps(dict(type=kind, thread_id='starter')), flush=True)
+while True:
+    print(' ', flush=True)
+    time.sleep(0.03)
+"""
+    events = Mock()
+    started = perf_counter()
+    output = await run_cli_turn(
+        Path(sys.executable), ["-u", "-c", program], "hello", tmp_path, CodexTurnOutput(), started,
+        5.0, None, events, _consume_event, idle_timeout_sec=0.15, secrets=("synthetic-secret",),
+    )
+    assert perf_counter() - started < 2.5
+    assert [call.args[0]["type"] for call in events.call_args_list] == ["thread.started", "turn.started"]
+    assert output.timed_out and output.stalled and not output.cancelled
+    assert output.exit_code is not None
+    assert "429 Too Many Requests [redacted]" in output.stderr
+    assert "synthetic-secret" not in output.stderr
+
+
+@pytest.mark.asyncio
+async def test_process_group_cleanup_reaps_when_final_signal_is_temporarily_denied(monkeypatch) -> None:
+    process = Mock(pid=123, returncode=None)
+    close_job = Mock()
+
+    async def reap():
+        process.returncode = -15
+        return process.returncode
+
+    process.wait = AsyncMock(side_effect=reap)
+    terminate = AsyncMock()
+    kill_group = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(runner_module, "is_windows", lambda: False)
+    monkeypatch.setattr(runner_module, "terminate_process_tree", terminate)
+    monkeypatch.setattr(runner_module.os, "killpg", kill_group, raising=False)
+    kill_signal = getattr(runner_module.signal, "SIGKILL", 9)
+    monkeypatch.setattr(runner_module.signal, "SIGKILL", kill_signal, raising=False)
+    await runner_module.finish_child(process, close_job, stop=True)
+    terminate.assert_awaited_once_with(process, grace_sec=0.2)
+    kill_group.assert_called_once_with(123, kill_signal)
+    close_job.assert_called_once()
+    process.kill.assert_not_called()
+    assert process.returncode == -15
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [True, False], ids=["json-events", "plain-text"])
+async def test_cli_watchdog_resets_on_active_output(tmp_path: Path, structured: bool) -> None:
+    program = f"""
+import json, time
+for _ in range(5):
+    if {structured!r}:
+        print(json.dumps(dict(type='item.updated')), flush=True)
+    else:
+        print('working', flush=True)
+    time.sleep(.055)
+"""
+    output = await run_cli_turn(
+        Path(sys.executable), ["-u", "-c", program], "hello", tmp_path, CodexTurnOutput(),
+        perf_counter(), 5.0, None, None, _consume_event, idle_timeout_sec=0.15,
+    )
+    assert output.exit_code == 0 and not output.timed_out and not output.stalled
+    assert output.duration_ms >= 250
+    assert output.raw_stdout.count("item.updated" if structured else "working") == 5
+
+
+@pytest.mark.asyncio
+async def test_cli_active_output_still_respects_total_turn_deadline(tmp_path: Path) -> None:
+    program = """
+import time
+while True:
+    print('working', flush=True)
+    time.sleep(0.03)
+"""
+    output = await run_cli_turn(
+        Path(sys.executable), ["-u", "-c", program], "hello", tmp_path, CodexTurnOutput(),
+        perf_counter(), 0.35, None, None, _consume_event, idle_timeout_sec=0.2,
+    )
+    assert output.timed_out and not output.stalled and "working" in output.raw_stdout
+
+
+@pytest.mark.parametrize(("per_turn", "effort", "expected"), [
+    (59.9, "xhigh", None), (60, "low", 36), (100, None, 60), (150, "medium", 75),
+    (100, "high", 65), (190, "max", 105),
+])
+def test_automatic_idle_timeout_scales_with_effort(per_turn, effort, expected) -> None:
+    assert _automatic_idle_timeout(per_turn, effort) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "second-stall", "refused", "tokens", "answer", "follow-up"])
+async def test_retry_only_initial_empty_timeout_in_a_fresh_sandbox(
+    outcome: str, tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    case = suite.cases[0]
+    suite.cases = [case]
+    case.timeout_sec = 2
+    case.fixtures = [FixtureFile(path="seed.txt", content="original")]
+    if outcome == "follow-up":
+        case.follow_up_turns = ["续轮"]
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    calls = []
+    close_session = Mock()
+    monkeypatch.setattr(runner, "close_session", close_session)
+    answer = '{"subtotal_cents":795,"discount_cents":60,"shipping_cents":0,"total_cents":735}'
+
+    async def execute(prompt, sandbox_dir, mode, *, idle_timeout_sec=None, thread_id=None, **kwargs):
+        calls.append((sandbox_dir, thread_id))
+        assert idle_timeout_sec == 0.001
+        if outcome == "follow-up":
+            if len(calls) == 1:
+                return CodexTurnOutput(exit_code=0, agent_message=answer, thread_id="first", output_tokens=20)
+        else:
+            assert (sandbox_dir / "seed.txt").read_text(encoding="utf-8") == "original"
+            if len(calls) == 2:
+                assert calls[0][0] != sandbox_dir and not calls[0][0].exists()
+                close_session.assert_called_once_with("first")
+                assert thread_id is None and not (sandbox_dir / "attempt.txt").exists()
+                if outcome == "success":
+                    return CodexTurnOutput(exit_code=0, agent_message=answer, thread_id="second", output_tokens=20)
+            (sandbox_dir / "seed.txt").write_text("modified", encoding="utf-8")
+            (sandbox_dir / "attempt.txt").touch()
+        return CodexTurnOutput(
+            exit_code=1, thread_id="first" if len(calls) == 1 or thread_id else "second",
+            timed_out=outcome != "refused", stalled=outcome != "refused", input_tokens=1 if outcome == "tokens" else 0,
+            agent_message="partial text" if outcome == "answer" else "",
+            stderr="old-line " * 60 + "\n  429   rate limit\t secret-value   ",
+        )
+
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    report = await BenchmarkEngine(runner, loader, event_bus, idle_timeout_sec=0.001,
+                                   secrets=("secret-value",)).run_suite(suite, "retry")
+    result, = report.case_results
+    retry_expected = outcome in {"success", "second-stall"}
+    assert len(calls) == (2 if retry_expected or outcome == "follow-up" else 1)
+    assert all(not directory.exists() for directory, _ in calls)
+    if outcome == "success":
+        assert (result.status, result.score, result.output_tokens, result.turns_count) == ("passed", 100, 20, 1)
+        assert result.error_message is None
+    elif outcome == "refused":
+        assert result.status == "error"
+    else:
+        assert result.status == "timeout"
+        summary = result.error_message.split(" · stderr: ", 1)[1]
+        assert len(summary) <= 240 and summary.endswith("429 rate limit [redacted]")
+        assert "secret-value" not in result.error_message
+        if outcome == "follow-up":
+            assert result.error_message.startswith("第 2/2 轮") and calls[1][1] == "first"
+    messages = []
+    async with asyncio.timeout(1):
+        async for frame in event_bus.subscribe("retry"):
+            if frame.event == "benchmark.case_completed":
+                break
+            if frame.event == "log.line":
+                messages.append(frame.payload["message"])
+    assert all("secret-value" not in message for message in messages)
+    assert any("自动重试" in message for message in messages) is retry_expected
+    if outcome != "refused":
+        assert any("stderr:" in message and "429" in message for message in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("duration_ms", "cancel_during", "expected_cases", "waits"), [
+    (1999, False, 2, 0), (2000, False, 2, 1), (3000, True, 1, 1),
+])
+async def test_case_cooldown_only_between_slow_cases_and_is_interruptible(
+    duration_ms, cancel_during, expected_cases, waits, tmp_data_dir, event_bus, monkeypatch,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = suite.cases[:2]
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    engine = BenchmarkEngine(runner, loader, event_bus, case_cooldown_sec=30)
+    cancel, entered = asyncio.Event(), asyncio.Event()
+    wait_or_cancel = benchmark_module._wait_or_cancel
+    calls = []
+
+    async def pause(seconds, event):
+        calls.append(seconds)
+        entered.set()
+        return await wait_or_cancel(seconds, event) if cancel_during else False
+
+    async def outcome(case, *_args):
+        return CaseResult(case_id=case.id, title=case.title, category=case.category, status="passed",
+                          score=100, duration_ms=duration_ms)
+
+    monkeypatch.setattr(engine, "_run_case", outcome)
+    monkeypatch.setattr(benchmark_module, "_wait_or_cancel", pause)
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(engine.run_suite(suite, "cooldown", cancel_event=cancel))
+        if cancel_during:
+            await entered.wait()
+            cancel.set()
+        assert (await task).total_cases == expected_cases
+    assert calls == [30] * waits
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_default_retry_backoff_stops_before_new_sandbox(
+    tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = suite.cases[:1]
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    execute = AsyncMock(return_value=CodexTurnOutput(timed_out=True, thread_id="stale", stderr="502"))
+    close_session = Mock()
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    monkeypatch.setattr(runner, "close_session", close_session)
+    cancel, entered = asyncio.Event(), asyncio.Event()
+    wait_or_cancel = benchmark_module._wait_or_cancel
+
+    async def pause(seconds, event):
+        assert seconds == 3.0 and event is cancel
+        sandbox = execute.await_args.args[1]
+        assert not sandbox.exists()
+        close_session.assert_called_once_with("stale")
+        entered.set()
+        return await wait_or_cancel(seconds, event)
+
+    monkeypatch.setattr(benchmark_module, "_wait_or_cancel", pause)
+    engine = BenchmarkEngine(runner, loader, event_bus)
+    async with asyncio.timeout(1):
+        task = asyncio.create_task(engine.run_suite(suite, "cancel-retry", cancel_event=cancel))
+        await entered.wait()
+        cancel.set()
+        report = await task
+    execute.assert_awaited_once()
+    assert report.case_results[0].status == "cancelled" and report.case_results[0].error_message is None
