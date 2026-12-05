@@ -372,9 +372,8 @@ class CodexRunner(BaseAgentRunner):
             "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
             "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
         ])
-        for flag in ("--ignore-user-config", "--ignore-rules"):
-            if flag in flags:
-                args.append(flag)
+        if "--ignore-rules" in flags:
+            args.append("--ignore-rules")
         if codex_model:
             args.extend(["--model", codex_model])
         if reasoning_effort:

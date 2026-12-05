@@ -123,6 +123,7 @@ class AppServices:
             "codex_version": redact_secrets(cli.version, secrets), "routing_mode": routing_mode,
             "current_model": redact_secrets(config.model, secrets) if config is not None else None,
             "current_reasoning_effort": config.reasoning_effort if config is not None else None,
+            "model_provider": redact_secrets(config.model_provider, secrets) if config is not None else None,
             "active_run_id": active.record.run_id if active and active.record.status == "running" else None,
             "sniffer_running": self.sniffer.get_status().running,
         }

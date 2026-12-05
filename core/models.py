@@ -521,6 +521,7 @@ class CodexModelsResponse(BaseModel):
     configured_model: str | None = None
     models: list[CodexModelOption] = Field(default_factory=list)
     source_available: bool = False
+    model_provider: str | None = None
 
 
 class EventEnvelope(BaseModel):

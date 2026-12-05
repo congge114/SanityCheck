@@ -253,6 +253,7 @@ async def test_deep_mock_run_aggregates_events_resume_and_preserves_cwd(
             multi_turn.output_tokens, multi_turn.reasoning_events_count, multi_turn.reasoning_chars) == (24, 8, 12, 2, 8)
     calls = audit_calls(audit)
     assert len(calls) == 10 and sum(call["resume"] for call in calls) == 1
+    assert all("--ignore-rules" in call["args"] and "--ignore-user-config" not in call["args"] for call in calls)
     assert calls[-3]["cwd"] == calls[-4]["cwd"] and "第 2 轮" in calls[-3]["prompt"]
     assert "--image" in calls[-1]["args"] and all("--image" not in call["args"] for call in calls[:-1])
     assert len({call["cwd"] for call in calls}) == 9

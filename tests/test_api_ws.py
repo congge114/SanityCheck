@@ -133,7 +133,7 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
     assert client.get("/api/health").json() == {
         "status": "ok", "version": "0.1.0", "os": platform.system(), "arch": platform.machine(),
         "codex_found": True, "codex_path": sys.executable, "codex_version": "codex-test",
-        "current_model": None, "current_reasoning_effort": None,
+        "current_model": None, "current_reasoning_effort": None, "model_provider": None,
         "routing_mode": "manual_proxy", "active_run_id": None, "sniffer_running": False,
     }
     assert client.put("/api/config", json={"codex_model": "test-model"}).json()["codex_model"] == "test-model"
@@ -411,11 +411,12 @@ def test_session_poisoning_requires_consecutive_low_scores_for_same_model(api_cl
 def test_codex_models_api_health_and_diagnostic_precedence(api_client, codex_home: Path) -> None:
     client, _, runner = api_client
     (codex_home / "config.toml").write_text(
-        'model = "codex-current"\nmodel_reasoning_effort = "high"\n'
-        '[model_providers.private]\napi_key = "sk-secret"\n',
+        'model = "codex-current"\nmodel_reasoning_effort = "high"\nmodel_provider = "private"\n'
+        'model_catalog_json = "cc-switch-model-catalog.json"\n'
+        '[model_providers.private]\napi_key = "sk-secret"\nbase_url = "https://provider-secret.example.test"\n',
         encoding="utf-8",
     )
-    (codex_home / "models_cache.json").write_text(json.dumps({"models": [
+    (codex_home / "cc-switch-model-catalog.json").write_text(json.dumps({"models": [
         {"slug": "codex-current", "display_name": "Current Codex", "visibility": "hide",
          "supported_reasoning_levels": ["low", "high"]},
         {"slug": "hidden-codex", "visibility": "hide"},
@@ -424,12 +425,15 @@ def test_codex_models_api_health_and_diagnostic_precedence(api_client, codex_hom
 
     health = client.get("/api/health").json()
     assert health["current_model"] == "codex-current" and health["current_reasoning_effort"] == "high"
+    assert health["model_provider"] == "private"
     models = client.get("/api/codex/models").json()
     assert models["source_available"] and models["current_model"] == "codex-current"
+    assert models["model_provider"] == "private"
     assert [model["slug"] for model in models["models"]] == ["codex-current", "provider/codex:next"]
     assert models["models"][0]["is_current"] is True
-    assert "sk-secret" not in client.get("/api/codex/models").text
-    assert "sk-secret" not in client.get("/api/health").text
+    assert client.get("/api/agents/codex/models").json() == models
+    for body in (json.dumps(health), json.dumps(models)):
+        assert all(secret not in body for secret in ("sk-secret", "provider-secret.example.test", "model_catalog_json"))
 
     def run_and_finish(**options: Any) -> dict[str, Any]:
         response = client.post("/api/diagnostics/run", json={"suite_id": "lite", "run_network": False, **options})
