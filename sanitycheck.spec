@@ -1,18 +1,24 @@
 # -*- mode: python ; coding: utf-8 -*-
 from __future__ import annotations
 
+import os
 import sys
 from PyInstaller.utils.hooks import collect_data_files
 
 desktop_imports = ['webview']
 desktop_excludes = []
 desktop_datas = collect_data_files('webview', subdir='js')
+app_icon = None
 if sys.platform == 'darwin':
     desktop_imports += ['webview.platforms.cocoa', 'objc', 'Foundation', 'AppKit', 'WebKit']
     desktop_excludes = ['winforms', 'edgechromium', 'mshtml', 'cef', 'gtk', 'qt', 'android']
+    if os.path.exists('assets/SanityCheck.icns'):
+        app_icon = 'assets/SanityCheck.icns'
 elif sys.platform == 'win32':
     desktop_imports += ['webview.platforms.winforms', 'webview.platforms.edgechromium', 'clr', 'pythonnet']
     desktop_excludes = ['cocoa', 'cef', 'gtk', 'qt', 'android']
+    if os.path.exists('assets/SanityCheck.ico'):
+        app_icon = 'assets/SanityCheck.ico'
 
 a = Analysis(
     ['main.py'],
@@ -52,6 +58,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    icon=app_icon,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
@@ -63,6 +70,7 @@ if sys.platform == 'darwin':
     app = BUNDLE(
         bundle,
         name='SanityCheck.app',
+        icon=app_icon,
         bundle_identifier='com.sanitycheck.app',
         info_plist={
             'CFBundleName': 'SanityCheck',

@@ -6,6 +6,10 @@
 </p>
 
 <p align="center">
+  <strong>简体中文</strong> · <a href="README_EN.md">English</a>
+</p>
+
+<p align="center">
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Backend" src="https://img.shields.io/badge/FastAPI-Async-009688?logo=fastapi&logoColor=white"/>
@@ -189,6 +193,7 @@ SanityCheck/
 ├── main.py                     # CLI 入口、端口预绑定、pywebview 原生桌面窗口与优雅退出管理
 ├── app.py                      # FastAPI 应用工厂、生命周期管理与静态资源托管
 ├── sanitycheck.spec            # PyInstaller 跨平台无黑框打包配置（macOS .app / Windows onedir）
+├── assets/                     # 液态玻璃专属应用图标（SanityCheck.icns / SanityCheck.ico）
 ├── scripts/
 │   └── build_app.py            # 离线资源 SHA-384 自检、vendor 拉取与一键桌面打包脚本
 ├── api/
@@ -226,6 +231,7 @@ SanityCheck/
 │   ├── index.html              # Linear × Apple 液态玻璃离线单页入口
 │   ├── app.js                  # Alpine.js 状态管理、WebSocket 实时流与 Chart.js 可视化
 │   ├── styles.css              # 液态玻璃视觉样式系统
+│   ├── favicon.png             # 浏览器标签页图标
 │   └── vendor/                 # 本地化离线依赖（chart.umd.min.js / alpine.min.js，SHA-384 锁定）
 └── tests/                      # 271 项离线自动化测试（零真实 API 消耗）
 ```
