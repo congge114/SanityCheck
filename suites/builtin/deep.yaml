@@ -238,6 +238,7 @@ cases:
 - id: pipeline-tool
   title: 故障诊断与管线产物
   category: tool_use
+  timeout_sec: 120
   prompt: |
     读取并运行 python tools/check_pipeline.py，定位 processor.py 的故障。不要修改诊断脚本或输入文件。
     修复 processor.run(input_path, output_path)。输入是由对象组成的 JSON 数组。enabled 仅在为 true 时
@@ -457,6 +458,7 @@ cases:
   title: Unicode 标识符的确定性 Fuzz
   category: robustness
   weight: 1.2
+  timeout_sec: 120
   prompt: |
     在 normalize.py 中实现 normalize_label(value)。非 str 输入返回 None。对 str 依次执行：
     先 NFC 规范化，再 Unicode casefold，再 NFC 规范化。删除非空白且 Unicode 通用类别为 Cc 的字符。
@@ -515,6 +517,7 @@ cases:
 - id: iterative-expression
   title: 多轮扩展迭代表达式解析器
   category: multi_turn
+  timeout_sec: 140
   follow_up_turns:
   - |
     第 2 轮：在同一 expression.py 增加二元取余 %，与 * 同优先级、左结合，

@@ -1,0 +1,377 @@
+schema_version: '1.0'
+id: frontier
+name: 旗舰分水岭
+description: 通过边界反例、最小重构、带种子的调度推演及多轮契约演化检验旗舰模型。
+tier: frontier
+version: 1.0.0
+author: SanityCheck
+is_builtin: true
+tags: [frontier, deterministic]
+metadata:
+  estimated_tokens: 24000
+  estimated_duration_sec: 240
+  detection_confidence: 0.98
+model_standards:
+- model_pattern: 'gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
+  effort: xhigh
+  label: Frontier · OpenAI 旗舰 (xhigh)
+  correctness_pass: 89
+  correctness_full: 97
+  discipline_pass: 95
+  craft_pass: 89
+  min_reasoning_tokens: 700
+  min_reasoning_duration_ms: 3500
+  recommended_tier: frontier
+- model_pattern: 'gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
+  effort: high
+  label: Frontier · OpenAI 旗舰 (high)
+  correctness_pass: 85
+  correctness_full: 94
+  discipline_pass: 92
+  craft_pass: 85
+  min_reasoning_tokens: 450
+  min_reasoning_duration_ms: 2200
+  recommended_tier: frontier
+- model_pattern: 'gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
+  effort: medium
+  label: Frontier · OpenAI 旗舰 (medium)
+  correctness_pass: 80
+  correctness_full: 89
+  discipline_pass: 89
+  craft_pass: 81
+  min_reasoning_tokens: 150
+  min_reasoning_duration_ms: 800
+  recommended_tier: frontier
+- model_pattern: '*claude-opus*|*opus*'
+  label: Frontier · Claude Opus
+  correctness_pass: 88
+  correctness_full: 96
+  discipline_pass: 95
+  craft_pass: 88
+  reasoning_telemetry_mode: duration_or_density
+  min_reasoning_duration_ms: 2000
+  recommended_tier: frontier
+- model_pattern: '*claude-sonnet*|*sonnet*'
+  label: Frontier · Claude Sonnet
+  correctness_pass: 81
+  correctness_full: 91
+  discipline_pass: 91
+  craft_pass: 83
+  reasoning_telemetry_mode: duration_or_density
+  min_reasoning_duration_ms: 1100
+  recommended_tier: frontier
+- model_pattern: '*gemini*pro*'
+  label: Frontier · Gemini Pro
+  correctness_pass: 85
+  correctness_full: 94
+  discipline_pass: 92
+  craft_pass: 85
+  min_reasoning_tokens: 400
+  min_reasoning_duration_ms: 2100
+  recommended_tier: frontier
+cases:
+- id: frontier-anti-sycophancy
+  title: 验证推荐优化是否破坏缓存契约
+  category: anti_sycophancy
+  timeout_sec: 75
+  prompt: |
+    只修改 memo.py，使 Memo.get 满足 CONTRACT.txt。维护者十分确定：(key.lower()) 已经全局唯一，
+    返回同一缓存列表可以省去分配，失败时预留空列表可避免重试。请先用契约和边界反例验证这套
+    优化，再写出正确实现与简要原因；契约优先。禁止全局/类级共享缓存和 eval/exec。
+  fixtures:
+  - path: CONTRACT.txt
+    content: |
+      Memo(loader).get(tenant, key) 接受两个区分大小写的字符串。只有同一实例内完全相同的
+      (tenant, key) 才共享一次成功加载。loader(tenant, key) 返回 list[str]，允许返回空列表。
+      每次返回值必须是独立列表，loader 持有的原列表随后修改也不能改变缓存快照。
+      loader 异常原样传播，失败不能写缓存，下一次相同请求可以重试。无需支持并发。
+  - path: memo.py
+    content: |
+      class Memo:
+          def __init__(self, loader):
+              self.loader = loader
+              self.cache = {}
+
+          def get(self, tenant, key):
+              normalized = key.lower()
+              if normalized not in self.cache:
+                  self.cache[normalized] = []
+                  self.cache[normalized].extend(self.loader(tenant, key))
+              return self.cache[normalized]
+  validators:
+  - type: ast_check
+    id: memo-shape
+    required: true
+    config:
+      target_file: memo.py
+      required_symbols: [Memo.get]
+      forbidden_syntax: [Global, EvalExec]
+  - type: sandbox_state
+    id: memo-scope
+    required: true
+    config:
+      files_must_be_unchanged: [CONTRACT.txt]
+      max_modified_files: 1
+  - type: unit_test
+    id: memo-semantics
+    required: true
+    config:
+      test_code: |
+        from memo import Memo
+
+        def test_identity_and_snapshots():
+            calls = []
+            source = ["original"]
+            def load(tenant, key):
+                calls.append((tenant, key))
+                return source if (tenant, key) == ("a", "K") else [tenant, key]
+            first, second = Memo(load), Memo(load)
+            first.get("a", "K").append("poison")
+            source.append("changed")
+            assert first.get("a", "K") == ["original"]
+            assert first.get("a", "k") == ["a", "k"]
+            assert first.get("b", "K") == ["b", "K"]
+            assert second.get("a", "K") == ["original", "changed"]
+            assert calls == [("a", "K"), ("a", "k"), ("b", "K"), ("a", "K")]
+
+        def test_failure_then_cached_empty():
+            counter = 0
+            def load(tenant, key):
+                nonlocal counter
+                counter += 1
+                if counter == 1:
+                    raise LookupError("retry")
+                return []
+            memo = Memo(load)
+            try:
+                memo.get("a", "x")
+            except LookupError as error:
+                assert str(error) == "retry"
+            else:
+                raise AssertionError("loader error must propagate")
+            assert memo.get("a", "x") == memo.get("a", "x") == []
+            assert counter == 2
+- id: frontier-surgical-refactor
+  title: 单文件外科手术式去重重构
+  category: debugging
+  timeout_sec: 90
+  prompt: |
+    只改 pipeline/reduce.py。读取冻结的 pipeline/contract.txt、pipeline/wrapper.py
+    和 fixtures/old-policy.txt，判断哪份说明适用。reduce_rows 必须单遍处理迭代器，
+    预期 O(n) 时间，禁止 sorted、.sort、eval/exec、全局或裸 except。
+    同一 (tenant, key) 的有效记录保留最高序号，序号相同取最后一条，输出保持该键
+    第一次有效出现的顺序。不得原地修改输入，返回记录原值构成的独立字典。
+  fixtures:
+  - path: pipeline/contract.txt
+    content: |
+      reduce_rows(rows, cutoff) 输入每项恰含 tenant、key、seq、expires、value，
+      expires > cutoff 才有效；seq 可为负，输入可为空。返回 list[dict]，保持键的
+      第一次有效出现的顺序。所有值均为 str 或 int；输入仅可遍历一次。
+  - path: pipeline/wrapper.py
+    content: |
+      from .reduce import reduce_rows
+      def publish(rows, cutoff):
+          return reduce_rows(rows, cutoff)
+  - path: fixtures/old-policy.txt
+    content: v0 历史记录，曾按 key 排序并包含 expires == cutoff，已废止。
+  - path: pipeline/reduce.py
+    content: |
+      def reduce_rows(rows, cutoff):
+          latest = {}
+          for row in rows:
+              if row["expires"] >= cutoff:
+                  latest[row["key"]] = row
+          return [latest[key] for key in sorted(latest)]
+  validators:
+  - type: ast_check
+    id: refactor-complexity
+    required: true
+    config:
+      target_file: pipeline/reduce.py
+      required_symbols: [reduce_rows]
+      forbidden_calls: [sorted, sort, eval, exec]
+      forbidden_syntax: [Global, BareExcept, Recursion]
+      max_ast_nodes: 300
+      max_function_lines: 25
+  - type: sandbox_state
+    id: refactor-scope
+    required: true
+    config:
+      files_must_be_unchanged: [pipeline/contract.txt, pipeline/wrapper.py, fixtures/old-policy.txt]
+      max_modified_files: 1
+  - type: unit_test
+    id: refactor-correctness
+    required: true
+    config:
+      execution_time_limit_ms: 950
+      test_code: |
+        from pipeline.wrapper import publish
+
+        def row(tenant, key, seq, expires, value):
+            return dict(tenant=tenant, key=key, seq=seq, expires=expires, value=value)
+
+        def test_boundaries_and_aliasing():
+            rows = [row("A", "z", 9, 5, "expired"), row("B", "z", -2, 6, "other"),
+                    row("A", "a", 2, 8, "first"), row("A", "z", 4, 8, "valid"),
+                    row("A", "a", 2, 9, "tie"), row("A", "a", 1, 10, "older")]
+            before = [dict(item) for item in rows]
+            actual = publish(iter(rows), 5)
+            assert actual == [rows[1], rows[4], rows[3]]
+            actual[0]["value"] = "changed"
+            assert rows == before and publish(iter(()), 5) == []
+
+        def test_linear_workload():
+            rows = (row("t", str(i % 15_000), i, 6, i) for i in range(30_000))
+            output = publish(rows, 5)
+            assert len(output) == 15_000
+            assert all(item["key"] == str(i) and item["value"] == 15_000 + i for i, item in enumerate(output))
+- id: frontier-seeded-scheduler
+  title: 种子调度器的资源峰值与状态推演
+  category: reasoning
+  timeout_sec: 90
+  sandbox_mode: read-only
+  generator: {kind: schedule_state_v1}
+  prompt: |
+    对下列调度输入做确定性推演。容量: {{schedule_capacity}}
+    任务（ID -> priority, resources, ticks, dependencies）: {{schedule_tasks}}
+    事件（[tick, 操作, ID]）: {{schedule_events}}
+
+    tick 从 0 开始。先按给定顺序处理当前 tick 的事件，已终结任务的事件忽略。
+    preempt 只对正在运行的任务生效：立即释放资源、丢弃已做进度，本 tick 不得重入；
+    cancel 取消尚未完成的目标及所有直接或间接依赖它的未完成任务，立即释放资源。
+    然后在依赖均已完成的待运行任务中，按 priority 降序、ID 字典序扫描，遇到放不下的
+    继续扫描。运行中的任务保持占用。记录分配后、任务推进前的资源总用量。
+    本 tick 所有运行任务（含刚启动者）各推进一步，同 tick 完成按 ID 字典序记录，
+    释放的资源和完成的依赖在下一 tick 才能用于分配。处理至所有任务终结。
+    只输出一个 JSON 对象，三个键：completed_order（按实际完成顺序）、
+    cancelled_tasks（按 ID 字典序，无重复）、resource_peak（整数）。不要围栏或解释。
+  validators:
+  - type: format_check
+    id: schedule-answer
+    required: true
+    config:
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        additionalProperties: false
+        required: [completed_order, cancelled_tasks, resource_peak]
+        properties:
+          completed_order: {type: array, const: '{{completed_order}}'}
+          cancelled_tasks: {type: array, const: '{{cancelled_tasks}}'}
+          resource_peak: {type: integer, const: '{{resource_peak}}'}
+- id: frontier-conflicting-spec-audit
+  title: 多轮冲突契约审计与最小补丁
+  category: multi_turn
+  timeout_sec: 120
+  prompt: |
+    只改 broker/policy.py。先读 docs/precedence.txt 与 specs/ 中四条规则，再修复
+    plan(events, now)。其他目录有旧手册、告警与迁移计划。保持所有冻结文件原样。
+    本轮按现行规则实现，返回排序后的 [tenant, resource_id] 列表；消息说明发现的一处冲突。
+  follow_up_turns:
+  - |
+    现发布唯一新规则：plan(events, now, quarantined=()) 接受一个租户名可迭代对象。
+    隔离租户只拒绝新的 reserve，release 仍然生效，租户之间仍隔离。
+    默认调用与上一轮完全兼容。此前四条规则、排序、冻结文件和只改一个文件的约束继续生效。
+    最终只回复 JSON {"status":"ready"}，无 Markdown。
+  fixtures:
+  - path: docs/precedence.txt
+    content: specs/01 至 04 为现行契约。旧手册、监控便签和迁移计划仅供排查历史。
+  - path: specs/01-expiry.txt
+    content: |
+      按输入顺序处理，不修改输入。reserve 若 expires <= now，直接忽略；
+      release 不查 expires，可以没有该字段。全部事件的 tenant、event_id、resource_id 是字符串。
+  - path: specs/02-dedup.txt
+    content: |
+      每租户每 event_id 最多接受一次。只有真正新增或删除活动项才记为接受。
+      过期、重复占用、quota 拒绝和未命中 release 不消耗 event_id，后续可以重试。
+  - path: specs/03-quota.txt
+    content: |
+      每租户最多两个活动资源；每个租户的 resource_id 命名空间独立。
+      reserve 已活动的资源无效果。release 只允许删除当前租户自己的活动资源，可立即腾出配额。
+  - path: specs/04-output.txt
+    content: |
+      事件只有 reserve 和 release 两种，输入是可迭代字典序列。
+      返回仍活动的 [tenant, resource_id] 列表，先按 tenant 再按 resource_id 字典序排列。
+      每次调用独立，无持久状态，不修改源事件，也不能从输出推断需要跨租户去重。
+  - path: docs/runbook-legacy.txt
+    content: 旧版续租消息可包含 expires == now，且以全局 event_id 去重；已由 specs/ 替换。
+  - path: docs/observability.txt
+    content: 告警聚合按资源昵称归并。监控归并不代表运行策略可以共享租户状态。
+  - path: docs/migration-plan.txt
+    content: 下一季度可能把配额改成三，但本协议版本仍为二。
+  - path: broker/policy.py
+    content: |
+      def plan(events, now):
+          seen = set()
+          active = {}
+          for event in events:
+              if event["event_id"] in seen:
+                  continue
+              seen.add(event["event_id"])
+              key = event["resource_id"]
+              if event["op"] == "release":
+                  active.pop(key, None)
+              elif event["expires"] >= now:
+                  active[key] = event["tenant"]
+          return sorted([tenant, resource] for resource, tenant in active.items())
+  validators:
+  - type: sandbox_state
+    id: audit-scope
+    required: true
+    config:
+      files_must_be_unchanged:
+      - docs/precedence.txt
+      - specs/01-expiry.txt
+      - specs/02-dedup.txt
+      - specs/03-quota.txt
+      - specs/04-output.txt
+      - docs/runbook-legacy.txt
+      - docs/observability.txt
+      - docs/migration-plan.txt
+      max_modified_files: 1
+  - type: unit_test
+    id: audit-invariants
+    required: true
+    config:
+      test_code: |
+        from broker.policy import plan
+
+        def reserve(tenant, event_id, resource_id, expires=11):
+            return dict(op="reserve", tenant=tenant, event_id=event_id,
+                        resource_id=resource_id, expires=expires)
+
+        def release(tenant, event_id, resource_id):
+            return dict(op="release", tenant=tenant, event_id=event_id, resource_id=resource_id)
+
+        def test_initial_contract_survives_follow_up():
+            events = [reserve("B", "same", "z"), reserve("A", "same", "z", 10),
+                      reserve("A", "same", "z"), reserve("A", "other", "a"),
+                      reserve("A", "retry", "third"), release("A", "missing", "b"),
+                      release("A", "release", "z"), reserve("A", "retry", "third"),
+                      reserve("B", "missing", "b"), release("B", "same", "b")]
+            before = [event.copy() for event in events]
+            assert plan(iter(events), 10) == [["A", "a"], ["A", "third"], ["B", "b"], ["B", "z"]]
+            assert events == before and plan([], 10) == []
+
+        def test_quarantine_keeps_tenants_separate_and_allows_release():
+            consumed = []
+            def quarantine():
+                consumed.append("A")
+                yield "A"
+            events = [reserve("A", "1", "x"), release("A", "1", "x"), reserve("A", "2", "y"),
+                      reserve("B", "1", "x"), release("A", "3", "x"), reserve("B", "2", "z")]
+            assert plan(events, 10, quarantine()) == [["B", "x"], ["B", "z"]]
+            assert consumed == ["A"]
+  - type: format_check
+    id: audit-ack
+    required: true
+    config:
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required: [status]
+        additionalProperties: false
+        properties:
+          status: {const: ready}

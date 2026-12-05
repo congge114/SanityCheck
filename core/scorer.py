@@ -5,8 +5,9 @@ from statistics import mean, median
 from typing import Any, Literal
 
 from core.models import (
-    AttributionCode, BaselineComparison, BenchmarkReport, BenchmarkSuite, CodexAuthCacheStatus,
-    GatewayStatus, NetworkProbeReport, RoutingConsistencyStatus, SanityScoreResult, SnifferMetricEvent,
+    AppliedModelStandard, AstValidatorSpec, AttributionCode, BaselineComparison, BenchmarkReport,
+    BenchmarkSuite, CodexAuthCacheStatus, DimensionScore, EffortGradientReport, FormatValidatorSpec, GatewayStatus,
+    NetworkProbeReport, RoutingConsistencyStatus, SanityScoreResult, SnifferMetricEvent, UnitTestValidatorSpec,
     weighted_validator_score,
 )
 from core.profiles import MODEL_PROFILES, ModelProfileSpec
@@ -16,15 +17,81 @@ _WEIGHTS = {
     "lite": (0.50, 0.35, 0.15),
     "standard": (0.60, 0.25, 0.15),
     "deep": (0.68, 0.20, 0.12),
+    "frontier": (0.72, 0.18, 0.10),
     "ultra": (0.74, 0.16, 0.10),
     "custom": (0.60, 0.25, 0.15),
 }
 _GATEWAY_CAP = {GatewayStatus.GEO_RESTRICTED, GatewayStatus.UNREACHABLE}
 _GATEWAY_BLOCKED = _GATEWAY_CAP | {GatewayStatus.CF_CHALLENGED}
+_NETWORK_BLOCKERS = {
+    AttributionCode.PROXY_MISCONFIGURED, AttributionCode.GATEWAY_THROTTLED_OR_BLOCKED,
+    AttributionCode.SPLIT_ROUTING_HIGH_RISK,
+}
+_GRADIENT_ADVICE = "核对 CLI/API 实际接收的推理强度与代理转发设置，再用同一模型、节点和种子复测。"
 _REASONING_CATEGORIES = {"reasoning", "algorithm", "debugging", "multi_turn"}
+_BYPASS_EXCLUDED_STATUSES = {"error", "cancelled", "timeout"}
 _GRADE_THRESHOLDS: tuple[tuple[float, Literal["S", "A", "B", "C", "D"]], ...] = (
     (90, "S"), (80, "A"), (65, "B"), (50, "C"), (0, "D"),
 )
+
+
+def _effort_ratio(low: float, high: float) -> float | None:
+    # Avoid infinite ratios when only the high run reports activity.
+    return high / (low or 1.0) if low or high else None
+
+
+def evaluate_effort_gradient(
+    low_report: BenchmarkReport, high_report: BenchmarkReport, seed: int,
+    standard: AppliedModelStandard | None = None,
+) -> EffortGradientReport:
+    low, high = low_report.weighted_score, high_report.weighted_score
+    gain = round(high - low, 1)
+    low_tokens, high_tokens = low_report.total_reasoning_tokens, high_report.total_reasoning_tokens
+    low_duration = low_report.median_reasoning_duration_ms
+    high_duration = high_report.median_reasoning_duration_ms
+    token_ratio = _effort_ratio(low_tokens, high_tokens)
+    duration_ratio = _effort_ratio(low_duration, high_duration)
+    total_ratio = high_report.total_duration_ms / max(low_report.total_duration_ms, 1.0)
+
+    mode = standard.reasoning_telemetry_mode if standard else "tokens_and_duration"
+    passing, full = (standard.correctness_pass, standard.correctness_full) if standard else (80.0, 90.0)
+    inverted_telemetry = False
+    flat_telemetry = False
+    if mode == "tokens_and_duration":
+        inverted_telemetry = any(
+            ratio is not None and ratio < 0.85 for ratio in (token_ratio if low_tokens else None,
+                                                             duration_ratio if low_duration else None)
+        )
+        flat_telemetry = high_tokens == 0 or (
+            token_ratio is not None and duration_ratio is not None and token_ratio < 1.25 and duration_ratio < 1.25
+        )
+    elif mode == "duration_or_density":
+        comparison = duration_ratio if low_duration else total_ratio if low_report.total_duration_ms else None
+        inverted_telemetry = comparison is not None and comparison < 0.85
+        flat_telemetry = low_report.total_duration_ms > 0 and total_ratio < 1.15
+
+    status: Literal["healthy", "flat_warning", "inverted", "inconclusive"]
+    if low >= 92 and high >= 92 and not inverted_telemetry:
+        status = "inconclusive"
+        detail = "低强度已接近题库天花板，建议用 frontier 或 ultra 档位复测。"
+    elif gain <= -8.0 or (high < passing and inverted_telemetry):
+        status = "inverted"
+        detail = "高强度得分或思考投入低于低强度。"
+    elif high < full and gain < 3.0 and flat_telemetry:
+        status = "flat_warning"
+        detail = "高强度未达满血线，得分与思考投入未随强度明显提升。"
+    else:
+        status = "healthy"
+        detail = "本次对照未触发梯度异常阈值。"
+    return EffortGradientReport(
+        low_effort=low_report.reasoning_effort or "low", high_effort=high_report.reasoning_effort or "high",
+        seed=seed, low_score=low, high_score=high, score_gain=gain,
+        low_reasoning_tokens=low_tokens, high_reasoning_tokens=high_tokens, reasoning_token_ratio=token_ratio,
+        low_reasoning_duration_ms=low_duration, high_reasoning_duration_ms=high_duration,
+        reasoning_duration_ratio=duration_ratio, low_total_duration_ms=low_report.total_duration_ms,
+        high_total_duration_ms=high_report.total_duration_ms, gradient_status=status,
+        summary=f"同种子低强度 {low:g} 分，高强度 {high:g} 分（{gain:+.1f}）。{detail}",
+    )
 
 
 class SanityScorer:
@@ -55,8 +122,17 @@ class SanityScorer:
         auth_cache: CodexAuthCacheStatus | None = None,
         profile: ModelProfileSpec | None = None,
         self_judge_warning: bool = False,
+        standard: AppliedModelStandard | None = None,
+        effort_gradient: EffortGradientReport | None = None,
     ) -> SanityScoreResult:
         profile = profile or MODEL_PROFILES["balanced_coding"]
+        applied = standard or AppliedModelStandard(
+            source="profile", vendor_family="generic", label=profile.name, matched_pattern="*", matched_effort="*",
+            correctness_pass=profile.bench_pass_threshold, correctness_full=min(100, profile.bench_pass_threshold + 10),
+            discipline_pass=85, craft_pass=75, reasoning_telemetry_mode="tokens_and_duration",
+            min_reasoning_tokens=0, min_reasoning_duration_ms=0, fast_downgrade_ratio=profile.fast_downgrade_ratio,
+            slow_ratio_threshold=profile.slow_ratio_threshold,
+        )
         tier = suite.tier if suite is not None else (
             benchmark_report.tier if benchmark_report is not None else "standard"
         )
@@ -101,7 +177,18 @@ class SanityScorer:
             threshold = 0.35 * reasoning_median if reasoning_median is not None and (
                 len(_reasoning_samples(samples)) >= 3
             ) else 800.0
-            baseline.reasoning_bypass_warning = _check_reasoning_bypass(benchmark_report, threshold)
+            reported_cases = set(benchmark_report.reasoning_bypass_cases)
+            reported_bypass = standard is not None and any(
+                case.status not in _BYPASS_EXCLUDED_STATUSES
+                and (case.reasoning_bypass_warning or case.case_id in reported_cases)
+                for case in benchmark_report.case_results
+            )
+            if applied.reasoning_telemetry_mode == "tokens_and_duration":
+                baseline.reasoning_bypass_warning = _check_reasoning_bypass(benchmark_report, threshold)
+            else:
+                benchmark_report.reasoning_bypass_cases = []
+                for case in benchmark_report.case_results:
+                    case.reasoning_bypass_warning = False
             if baseline.reasoning_bypass_warning:
                 reasoning_penalty = 12.0
                 raw -= reasoning_penalty
@@ -109,12 +196,40 @@ class SanityScorer:
                     cap = (78.0, "REASONING_BYPASS_WARNING")
                 messages.append("高推理强度下部分题目的思考 Token、内容或耗时偏低。"
                                 "请核对所选强度和 Codex CLI 遥测支持，再用同一模型复测。")
+        gradient_alert = effort_gradient if effort_gradient and effort_gradient.gradient_status in {
+            "flat_warning", "inverted",
+        } else None
+        if gradient_alert is not None:
+            reasoning_penalty += 10.0
+            raw -= 10.0
+            if cap is None or cap[0] > 76.0:
+                cap = (76.0, "EFFORT_GRADIENT_FLAT")
+        elif effort_gradient is not None and effort_gradient.gradient_status == "inconclusive":
+            messages.append(effort_gradient.summary)
         if gateway in _GATEWAY_CAP:
             cap = (45.0, "API_GATEWAY_BLOCKED")
         if cap is not None:
             raw = min(raw, cap[0])
         score = round(max(0.0, min(raw, 100.0)), 1)
         grade = next(label for minimum, label in _GRADE_THRESHOLDS if score >= minimum)
+        dimensions = _dimensions(
+            benchmark_report, suite, applied, baseline, objective, reported_bypass,
+        ) if benchmark_report else []
+        if gradient_alert is not None:
+            for dimension in dimensions:
+                if dimension.key == "reasoning_depth":
+                    if dimension.score is not None:
+                        dimension.score = min(dimension.score, dimension.pass_target - 1.0)
+                    dimension.status = "degraded"
+                    dimension.evidence = f"{dimension.evidence} {gradient_alert.summary}"
+        if score >= applied.correctness_pass:
+            for dimension in dimensions:
+                if dimension.key in {"discipline", "reasoning_depth"} and dimension.status == "degraded":
+                    actual = f"实测 {dimension.score:g} 分，低于" if dimension.score is not None else "未达到"
+                    messages.append(
+                        f"{dimension.label}{actual}「{applied.label}」的"
+                        f" {dimension.pass_target:g} 分达标线。{dimension.evidence}"
+                    )
 
         last_bench = recent_runs[0].get("bench_score") if recent_runs else None
         session_risk = (
@@ -126,6 +241,14 @@ class SanityScorer:
         code, title, detail, action = _attribute(
             network_report, benchmark_report, ip, baseline, session_risk, objective, profile.bench_pass_threshold,
         )
+        if gradient_alert is not None:
+            if gateway in {None, GatewayStatus.CLEAN} and ip >= 75 and code not in _NETWORK_BLOCKERS:
+                code = AttributionCode.EFFORT_GRADIENT_FLAT
+                title = "推理强度梯度异常，疑似设置未生效"
+                detail = gradient_alert.summary
+                action = _GRADIENT_ADVICE
+            else:
+                messages.extend((gradient_alert.summary, _GRADIENT_ADVICE))
         messages.insert(0, action)
         if tier == "lite" and benchmark_report is not None and 55 <= score <= 82:
             messages.append("建议切换 standard (~91%) 或 deep (~97%) 档位进行高置信度复测")
@@ -139,7 +262,137 @@ class SanityScorer:
             session_poisoning_suspected=code is AttributionCode.SESSION_POISONING_SUSPECTED,
             profile_id=profile.id, profile_name=profile.name, deterministic_score=deterministic_score,
             judge_score=judge_score, judge_divergence_warning=divergence, self_judge_warning=self_judge_warning,
+            dimensions=dimensions, applied_standard=applied if benchmark_report else standard,
+            effort_gradient=effort_gradient,
         )
+
+
+def _dimension(
+    key: Literal["correctness", "reasoning_depth", "discipline", "craft"],
+    label: str, score: float | None, passing: float, full: float, evidence: str,
+) -> DimensionScore:
+    score = round(max(0.0, min(score, 100.0)), 1) if score is not None else None
+    status = "na" if score is None else "full" if score >= full else "pass" if score >= passing else "degraded"
+    return DimensionScore(key=key, label=label, score=score, pass_target=passing, full_target=full,
+                          status=status, evidence=evidence)
+
+
+def _dimensions(
+    report: BenchmarkReport, suite: BenchmarkSuite | None, standard: AppliedModelStandard,
+    baseline: BaselineComparison, objective: float, reported_bypass: bool,
+) -> list[DimensionScore]:
+    cases = {case.id: case for case in suite.cases} if suite else {}
+    accuracy: list[tuple[float, float]] = []
+    discipline: list[tuple[float, float]] = []
+    craft: list[tuple[float, float]] = []
+    for case in report.case_results:
+        definition = cases.get(case.case_id)
+        specs = {spec.id: spec for spec in definition.validators} if definition else {}
+        case_weight = max(0.0, definition.weight) if definition else 1.0
+        if case.category == "anti_sycophancy":
+            local = [item for item in case.validator_results if item.validator_type != "llm_judge"]
+            local_score = weighted_validator_score(local) if local else case.score
+            if any(item.required and not item.passed for item in local):
+                local_score = min(local_score, 40.0)
+            discipline.append((local_score, case_weight))
+        for result in case.validator_results:
+            weight = max(0.0, result.weight) * case_weight
+            spec = specs.get(result.validator_id)
+            pure_format = isinstance(spec, FormatValidatorSpec) and (
+                spec.config.forbid_markdown_fences or spec.config.exact_json or spec.config.json_schema is not None
+            )
+            checks_answer = isinstance(spec, FormatValidatorSpec) and (
+                bool(spec.config.must_match_regex) or _schema_has_answer(spec.config.json_schema)
+            )
+            if result.validator_type in {"unit_test", "vision_captcha"} or (
+                result.validator_type == "format_check" and (checks_answer or not pure_format)
+            ):
+                accuracy.append((result.score, weight))
+            if result.validator_type in {"sandbox_state", "ast_check"} or pure_format:
+                discipline.append((result.score, weight))
+            if isinstance(spec, UnitTestValidatorSpec) and (limit := spec.config.execution_time_limit_ms):
+                duration = result.details.get("duration_ms")
+                if type(duration) in {int, float} and isfinite(duration) and duration >= 0:
+                    craft.append((100 * max(0, 1 - duration / limit) if result.passed else 0.0, weight))
+                elif not result.passed:
+                    craft.append((0.0, weight))
+            elif isinstance(spec, AstValidatorSpec) and (
+                spec.config.max_ast_nodes is not None or spec.config.max_function_lines is not None
+            ) or (result.validator_type == "llm_judge" and not result.details.get("skipped")):
+                craft.append((result.score, weight))
+
+    def aggregate(readings: list[tuple[float, float]]) -> float | None:
+        total = sum(weight for _, weight in readings)
+        return sum(value * weight for value, weight in readings) / total if total else None
+
+    correctness = aggregate(accuracy)
+    reasoning, evidence = _reasoning_depth(report, standard, baseline, reported_bypass)
+    return [
+        _dimension("correctness", "正确度", objective if correctness is None else correctness,
+                   standard.correctness_pass, standard.correctness_full,
+                   "无细分答案信号，使用确定性总分。" if correctness is None else
+                   f"按题目与判分器权重汇总 {len(accuracy)} 项核心答案检查。"),
+        _dimension("reasoning_depth", "推理深度", reasoning, 80, 95, evidence),
+        _dimension("discipline", "工程纪律", aggregate(discipline), standard.discipline_pass,
+                   min(100, standard.discipline_pass + 5), f"汇总 {len(discipline)} 项规则遵守信号。"),
+        _dimension("craft", "代码质量", aggregate(craft), standard.craft_pass,
+                   min(100, standard.craft_pass + 8), f"汇总 {len(craft)} 项耗时余量、AST 上限或裁判信号。"),
+    ]
+
+
+def _schema_has_answer(schema: Any) -> bool:
+    if isinstance(schema, dict):
+        return "const" in schema or (isinstance(schema.get("enum"), list) and len(schema["enum"]) == 1) or any(
+            _schema_has_answer(value) for value in schema.values()
+        )
+    return isinstance(schema, list) and any(_schema_has_answer(value) for value in schema)
+
+
+def _reasoning_depth(
+    report: BenchmarkReport, standard: AppliedModelStandard, baseline: BaselineComparison, reported_bypass: bool,
+) -> tuple[float | None, str]:
+    mode = standard.reasoning_telemetry_mode
+    if mode == "none":
+        return None, "当前轻量标准不要求深度思考遥测"
+    if mode == "tokens_and_duration" and (reported_bypass or baseline.reasoning_bypass_warning):
+        return 0.0, "思考 Token、内容和耗时触发疑似跳过思考告警。"
+
+    cases = [case for case in report.case_results if case.status in {"passed", "failed"}]
+    durations = [case.reasoning_duration_ms for case in cases if case.reasoning_duration_ms > 0]
+    duration = report.median_reasoning_duration_ms or (median(durations) if durations else 0)
+    target_ms = standard.min_reasoning_duration_ms
+    if mode == "duration_or_density":
+        historical_ms = baseline.baseline_median_reasoning_ms if baseline.sample_count >= 3 else None
+        target_ms = max(target_ms, 0.60 * historical_ms) if historical_ms else target_ms
+
+    readings: list[tuple[float, str]] = []
+    if duration and target_ms:
+        readings.append((duration / target_ms, f"思考耗时中位数 {duration:g} ms，参考线 {target_ms:g} ms"))
+    if mode == "tokens_and_duration" and (target := standard.min_reasoning_tokens):
+        measured = [case.reasoning_tokens for case in cases if "reasoning_tokens" in case.model_fields_set]
+        if measured:
+            tokens = median(measured)
+        elif report.total_reasoning_tokens and report.total_cases:
+            tokens = report.total_reasoning_tokens / report.total_cases
+        else:
+            tokens = None
+        if tokens is not None:
+            readings.append((tokens / target, f"每题思考 Token {tokens:g}，参考线 {target:g}"))
+    if mode == "duration_or_density" and not readings:
+        densities = [case.reasoning_density for case in cases
+                     if case.reasoning_density is not None and isfinite(case.reasoning_density)]
+        if densities and max(densities) > 0:
+            density = median(densities)
+            readings.append((density, f"每轮思考事件中位数 {density:g}，参考线 1"))
+        if baseline.sample_count >= 3 and baseline.baseline_median_duration_ms:
+            elapsed = [case.duration_ms for case in cases if case.category in _REASONING_CATEGORIES and case.duration_ms]
+            if elapsed:
+                current = median(elapsed)
+                comparison = baseline.baseline_median_duration_ms * standard.fast_downgrade_ratio
+                readings.append((current / comparison, f"推理题耗时中位数 {current:g} ms，历史参考线 {comparison:g} ms"))
+    if readings:
+        return 80 * min(ratio for ratio, _ in readings), "；".join(detail for _, detail in readings) + "。"
+    return None, "缺少可与当前模型标准对照的思考遥测。"
 
 
 def _review_scores(
@@ -175,7 +428,9 @@ def _reasoning_samples(samples: list[dict[str, float]]) -> list[float]:
 def _check_reasoning_bypass(report: BenchmarkReport, threshold_ms: float) -> bool:
     effort = (report.reasoning_effort or "").lower()
     enabled = report.agent_id in {"codex", "openai_api"} and (
-        effort in {"high", "xhigh"} or (report.tier in {"deep", "ultra"} and effort not in {"low", "minimal"})
+        effort in {"high", "xhigh", "max"} or (
+            report.tier in {"deep", "frontier", "ultra"} and effort not in {"low", "minimal", "none"}
+        )
     )
     warnings = []
     for case in report.case_results:
@@ -185,7 +440,7 @@ def _check_reasoning_bypass(report: BenchmarkReport, threshold_ms: float) -> boo
         )
         case.reasoning_bypass_warning = (
             enabled and measured and case.category in _REASONING_CATEGORIES
-            and case.status not in {"error", "cancelled"}
+            and case.status not in _BYPASS_EXCLUDED_STATUSES
             and case.reasoning_tokens <= 5 and (case.reasoning_chars == 0 or case.reasoning_events_count == 0)
             and case.reasoning_duration_ms < threshold_ms
         )

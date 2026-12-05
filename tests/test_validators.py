@@ -111,6 +111,85 @@ async def test_frozen_windows_profile_rejects_interpreter_without_lib(
         validators._stage_windows_python(tmp_path / "runtime", python)
 
 
+async def test_stage_windows_python_caches_runtime_by_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "Windows"))
+    source = tmp_path / "interpreter"
+    source.mkdir()
+    python = source / "python.exe"
+    python.write_bytes(b"stand-in runtime")
+    (source / "Lib").mkdir()
+    (source / "Lib" / "module.py").write_text("ready = True", encoding="utf-8")
+    (source / "Lib" / "site-packages").mkdir()
+    (source / "DLLs").mkdir()
+    (source / "DLLs" / "socket.pyd").touch()
+    (source / "python312.dll").touch()
+    icacls = Mock()
+    monkeypatch.setattr(validators.subprocess, "run", icacls)
+    cache = tmp_path / "windows_unit_runtime"
+    copytree = Mock(wraps=validators.shutil.copytree)
+    monkeypatch.setattr(validators.shutil, "copytree", copytree)
+
+    first = validators._stage_windows_python(cache, python)
+    assert first.parent.parent == cache
+    assert (first.parent / ".ready").is_file()
+    assert first.read_bytes() == python.read_bytes()
+    assert (first.parent / "Lib" / "module.py").is_file()
+    assert (first.parent / "DLLs" / "socket.pyd").is_file()
+    assert (first.parent / "python312.dll").is_file()
+    assert not (first.parent / "Lib" / "site-packages").exists()
+    assert copytree.call_count == 2 and icacls.call_count == 3
+    rights = [(command[2], command[3]) for (command,), _ in icacls.call_args_list]
+    assert rights == [
+        ("/grant:r", "*S-1-15-2-1:(OI)(CI)(RX)"),
+        ("/deny", "*S-1-15-2-1:(OI)(CI)(WD,AD,WEA,WA,DE,DC,WDAC,WO)"),
+        ("/setintegritylevel", "(OI)(CI)L"),
+    ]
+    assert validators._stage_windows_python(cache, python) == first
+    assert copytree.call_count == 2 and icacls.call_count == 3
+
+    python.write_bytes(b"updated")
+    second = validators._stage_windows_python(cache, python)
+    assert second != first and second.read_bytes() == b"updated"
+    assert copytree.call_count == 4 and icacls.call_count == 6
+    assert set(cache.iterdir()) == {first.parent, second.parent}
+
+
+async def test_failed_windows_runtime_acl_is_not_published_or_run_unisolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    source = tmp_path / "interpreter"
+    source.mkdir()
+    python = source / "python.exe"
+    python.touch()
+    (source / "Lib").mkdir()
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(validators, "_grant_windows_runtime_access", Mock(side_effect=PermissionError))
+    with pytest.raises(validators._WindowsRuntimeCacheError):
+        validators._stage_windows_python(cache, python)
+    assert list(cache.iterdir()) == []
+
+    @contextmanager
+    def denied_cache(root: Path, python_exe: Path) -> Iterator[tuple[str, Path]]:
+        validators._stage_windows_python(cache, python)
+        yield ("unexpected", python)
+
+    monkeypatch.setattr(validators, "is_windows", lambda: True)
+    monkeypatch.setattr(validators, "_resolve_unit_python", lambda: python)
+    monkeypatch.setattr(validators, "_windows_test_profile", denied_cache)
+    run = AsyncMock()
+    monkeypatch.setattr(validators.UnitTestValidator, "_run", run)
+    async with SandboxContext() as sandbox:
+        _, passed, (result,) = await evaluate_case_validators(
+            [spec("unit_test", test_code="def test_never_runs(): pass")], context(sandbox),
+        )
+    assert not passed and "read-only Windows unit runtime cache failed" in result.summary
+    run.assert_not_awaited()
+
+
 @pytest.mark.parametrize("windows", [False, True], ids=["linux-no-bwrap", "windows-profile-denied"])
 async def test_unit_without_os_sandbox_runs_directly(
     monkeypatch: pytest.MonkeyPatch, windows: bool,

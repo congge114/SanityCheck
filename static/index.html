@@ -185,8 +185,50 @@
                         <input type="checkbox" :checked="judgeOn" @change="judgeOverride = $event.target.checked">
                         混合模型裁判
                     </label>
+                    <div class="gradient-controls">
+                        <label class="check-inline gradient-toggle">
+                            <input type="checkbox" :checked="gradientEnabled" :disabled="!gradientAvailable"
+                                   @change="effortGradientCheck = $event.target.checked">
+                            <span>双强度梯度校验 (low vs high)</span>
+                            <span class="chip dim mono" title="同一题库运行两轮">~2x</span>
+                        </label>
+                        <div class="gradient-efforts" x-show="gradientEnabled">
+                            <label class="side-field">
+                                <span>低强度</span>
+                                <select class="control select-control mono" x-model="compareLowEffort">
+                                    <template x-for="effort in gradientEffortOptions" :key="effort">
+                                        <option :value="effort" x-text="effort"></option>
+                                    </template>
+                                </select>
+                            </label>
+                            <label class="side-field">
+                                <span>高强度</span>
+                                <select class="control select-control mono" x-model="compareHighEffort">
+                                    <option value="" x-text="'自动 · ' + gradientHighDefault"></option>
+                                    <template x-for="effort in gradientEffortOptions" :key="effort">
+                                        <option :value="effort" x-text="effort"></option>
+                                    </template>
+                                </select>
+                            </label>
+                        </div>
+                        <p class="bad" x-show="!gradientValid" role="status">高低强度须不同</p>
+                    </div>
                     <button class="btn btn-xs btn-ghost judge-settings-link" type="button"
                             x-show="judgeOn && !config.judge_model" @click="openSettings()">前往设置配置裁判模型</button>
+                    <div class="standard-preview" x-show="standardPreview || standardPending || standardUnavailable"
+                         role="status" aria-label="当前标准预览">
+                        <template x-if="standardPreview">
+                            <div>
+                                <div class="standard-preview-name"><span>标准</span> <strong x-text="standardPreview.label"></strong></div>
+                                <div class="standard-preview-meta">
+                                    <span class="chip dim" x-text="standardPreview.source === 'profile' && modelProfile !== 'auto' ? '手动画像' : standardSource(standardPreview.source)"></span>
+                                    <span class="mono" x-text="'正确 ≥' + standardPreview.correctness_pass + ' / 满血 ≥' + standardPreview.correctness_full"></span>
+                                </div>
+                            </div>
+                        </template>
+                        <span class="muted" x-show="standardPending || standardUnavailable"
+                              x-text="standardPending ? '正在匹配模型标准…' : '暂未取得标准预览'"></span>
+                    </div>
                 </div>
             </section>
 
@@ -206,6 +248,7 @@
                                 <span class="suite-nav-dot" aria-hidden="true"></span>
                                 <span class="suite-nav-name" x-text="suite.is_builtin ? tierName(suite.tier) : suite.name"></span>
                                 <span class="chip info" x-show="suite.id === 'standard' && suite.is_builtin">推荐</span>
+                                <span class="chip info" x-show="suite.id === 'frontier' && suite.is_builtin">旗舰</span>
                                 <span class="chip warn" x-show="suite.id === 'ultra' && suite.is_builtin">极限</span>
                                 <span class="chip dim" x-show="!suite.is_builtin">自定义</span>
                             </span>
@@ -264,7 +307,7 @@
                         <span x-text="probing ? '测量中…' : '仅测网络'"></span>
                     </button>
                     <button class="btn" :class="activeId ? 'btn-danger' : 'btn-primary'" type="button"
-                            :disabled="starting || cancelling || (!activeId && (probing || !currentSuite || !modelValid || !seedValid))" @click="startRun()">
+                            :disabled="starting || cancelling || (!activeId && (probing || !currentSuite || !modelValid || !seedValid || !gradientValid))" @click="startRun()">
                         <svg class="icon"><use :href="activeId ? '#i-stop' : '#i-zap'"/></svg>
                         <span x-text="cancelling ? '正在中止…' : starting ? '启动中…' : activeId ? '中止诊断' : '一键全量诊断'"></span>
                     </button>
@@ -337,26 +380,69 @@
                                     </div>
                                 </div>
 
-                                <div class="subscores">
-                                    <template x-for="part in components" :key="part.id">
-                                        <div class="subscore">
-                                            <div class="subscore-head">
-                                                <span x-text="part.title"></span>
-                                                <b class="mono" x-text="fmt(part.value, 1)"></b>
-                                            </div>
-                                            <span class="bar-track">
-                                                <i :class="part.tone" :style="{width: (part.value ?? 0) + '%'}"></i>
-                                            </span>
+                                <div class="score-context">
+                                    <div class="result-standard" x-show="appliedStandard">
+                                        <span class="chip info" x-text="standardSource(appliedStandard?.source)"></span>
+                                        <strong x-text="appliedStandard?.label"></strong>
+                                        <div class="baseline-tags" x-show="dimensions.length && score?.baseline">
+                                            <span x-show="score?.baseline?.duration_ratio != null" class="chip dim mono"
+                                                  x-text="'基线 ' + ratio(score?.baseline?.duration_ratio)"></span>
+                                            <span x-show="score?.baseline?.suspicious_fast_downgrade" class="chip warn">疑似秒答降智</span>
+                                            <span x-show="score?.sniffer_penalty" class="chip warn" x-text="'嗅探 −' + score?.sniffer_penalty"></span>
                                         </div>
-                                    </template>
-                                    <div class="baseline-tags" x-show="score?.baseline">
-                                        <span x-show="score?.baseline?.duration_ratio != null" class="chip dim mono"
-                                              x-text="'基线 ' + fmt(score?.baseline?.duration_ratio, 2) + 'x'"></span>
-                                        <span x-show="score?.baseline?.suspicious_fast_downgrade" class="chip warn">疑似秒答降智</span>
-                                        <span x-show="score?.sniffer_penalty" class="chip warn" x-text="'嗅探 −' + score?.sniffer_penalty"></span>
+                                    </div>
+
+                                    <div class="subscores" x-show="!dimensions.length">
+                                        <template x-for="part in components" :key="part.id">
+                                            <div class="subscore">
+                                                <div class="subscore-head">
+                                                    <span x-text="part.title"></span>
+                                                    <b class="mono" x-text="fmt(part.value, 1)"></b>
+                                                </div>
+                                                <span class="bar-track">
+                                                    <i :class="part.tone" :style="{width: (part.value ?? 0) + '%'}"></i>
+                                                </span>
+                                            </div>
+                                        </template>
+                                        <div class="baseline-tags" x-show="score?.baseline">
+                                            <span x-show="score?.baseline?.duration_ratio != null" class="chip dim mono"
+                                                  x-text="'基线 ' + fmt(score?.baseline?.duration_ratio, 2) + 'x'"></span>
+                                            <span x-show="score?.baseline?.suspicious_fast_downgrade" class="chip warn">疑似秒答降智</span>
+                                            <span x-show="score?.sniffer_penalty" class="chip warn" x-text="'嗅探 −' + score?.sniffer_penalty"></span>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
+
+                            <section class="dimension-panel" x-show="dimensions.length" aria-labelledby="radar-heading">
+                                <h3 id="radar-heading">四维降智雷达</h3>
+                                <div class="dimension-layout" :class="!chartReady && 'table-only'">
+                                    <figure class="dimension-chart" x-show="chartReady">
+                                        <div class="radar-stage">
+                                            <canvas x-ref="dimensionRadar" role="img" aria-label="四维本次实测与当前模型达标线雷达图"></canvas>
+                                        </div>
+                                        <figcaption class="radar-legend">
+                                            <span>本次实测</span><span>模型×强度达标线</span>
+                                        </figcaption>
+                                    </figure>
+                                    <table class="dimension-table" aria-label="四维实测与标准对照">
+                                        <thead>
+                                            <tr><th scope="col">维度</th><th scope="col">实测</th><th scope="col">达标 / 满血</th><th scope="col">状态</th></tr>
+                                        </thead>
+                                        <template x-for="dimension in dimensions" :key="dimension.key">
+                                            <tbody>
+                                                <tr>
+                                                    <th scope="row" x-text="dimension.label"></th>
+                                                    <td class="mono" x-text="fmt(dimension.score, 1)"></td>
+                                                    <td class="mono" x-text="dimension.pass_target + ' / ' + dimension.full_target"></td>
+                                                    <td><span class="chip" :class="dimensionState(dimension.status)[1]" x-text="dimensionState(dimension.status)[0]"></span></td>
+                                                </tr>
+                                                <tr x-show="dimension.evidence"><td colspan="4" class="dimension-evidence" x-text="dimension.evidence"></td></tr>
+                                            </tbody>
+                                        </template>
+                                    </table>
+                                </div>
+                            </section>
 
                             <div class="judge-summary" x-show="record?.judge_enabled && score">
                                 <span>客观确定性分 <b class="mono" x-text="fmt(score?.deterministic_score, 1)"></b></span>
@@ -364,6 +450,20 @@
                                 <p class="chip warn" x-show="score?.self_judge_warning">裁判与被测模型可能同源或共用代理节点</p>
                                 <p class="chip warn" x-show="score?.judge_divergence_warning" x-text="score?.judge_divergence_warning"></p>
                             </div>
+
+                            <section class="gradient-result" x-show="effortGradient" aria-label="双强度梯度校验结果">
+                                <div class="gradient-result-head">
+                                    <h3>双强度梯度校验</h3>
+                                    <span class="chip" :class="gradientState(effortGradient?.gradient_status)[1]"
+                                          x-text="gradientState(effortGradient?.gradient_status)[0]"></span>
+                                </div>
+                                <div class="gradient-result-metrics mono">
+                                    <strong x-text="effortGradient ? effortGradient.low_effort + ' ' + fmt(effortGradient.low_score, 1) + ' → ' + effortGradient.high_effort + ' ' + fmt(effortGradient.high_score, 1) + ' (' + signedScore(effortGradient.score_gain) + ')' : ''"></strong>
+                                    <span x-text="'思考 Token ' + ratio(effortGradient?.reasoning_token_ratio)"></span>
+                                    <span x-text="'思考耗时 ' + ratio(effortGradient?.reasoning_duration_ratio)"></span>
+                                </div>
+                                <p x-text="effortGradient?.summary"></p>
+                            </section>
 
                             <div class="attribution">
                                 <span class="attribution-label">归因与建议</span>
@@ -636,6 +736,7 @@
                                     <option value="lite">Lite</option>
                                     <option value="standard">Standard</option>
                                     <option value="deep">Deep</option>
+                                    <option value="frontier">Frontier</option>
                                     <option value="ultra">Ultra</option>
                                     <option value="custom">Custom</option>
                                     <option value="network">纯网络</option>
@@ -839,6 +940,16 @@
                           x-text="judgeTest?.ok ? '连接正常，Rubric JSON 验证通过' : judgeTest?.error"></span>
                 </section>
                 <label>嗅探代理上游地址<input class="control" type="url" required x-model="settingsDraft.sniffer_upstream_url" spellcheck="false"></label>
+                <label>单题超时倍率
+                    <input class="control" type="number" min="0.5" max="4" step="any" list="case-timeout-presets"
+                           required x-model.number="settingsDraft.case_timeout_multiplier">
+                    <datalist id="case-timeout-presets">
+                        <option value="1.0" label="标准"></option>
+                        <option value="1.5" label="较慢代理或推理模型"></option>
+                        <option value="2.0" label="高强度或长上下文"></option>
+                        <option value="3.0" label="极限宽容"></option>
+                    </datalist>
+                </label>
                 <label>嗅探代理监听端口<input class="control" type="number" min="1" max="65535" required x-model.number="settingsDraft.sniffer_port"></label>
                 <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>
                 <section class="auth-cache-card" aria-label="偏好设置认证缓存体检">
@@ -886,6 +997,7 @@
                 </button>
             </header>
             <div class="drawer-body">
+                <p class="template-note">下载 YAML / JSON 标准模板（含 OpenAI / Claude / Gemini 多模型标准示例）。</p>
                 <div class="template-buttons">
                     <a class="btn btn-xs btn-ghost" href="/api/suites/template?format=yaml" download><svg class="icon"><use href="#i-download"/></svg>YAML 模板</a>
                     <a class="btn btn-xs btn-ghost" href="/api/suites/template?format=json" download><svg class="icon"><use href="#i-download"/></svg>JSON 模板</a>
@@ -921,6 +1033,37 @@
                             </summary>
                             <div class="drawer-suite-body">
                                 <p x-text="(suiteDetails[suite.id] || suite).description"></p>
+                                <section class="suite-standards" x-show="(suiteDetails[suite.id] || suite).model_standards?.length">
+                                    <h3 x-text="suite.is_builtin ? '内置模型标准' : '自定义模型标准'"></h3>
+                                    <div class="suite-standard-scroll" tabindex="0" role="region" aria-label="题库模型标准表">
+                                        <table class="suite-standard-table">
+                                            <thead>
+                                                <tr>
+                                                    <th scope="col">模型匹配模式</th><th scope="col">强度</th><th scope="col">标签</th>
+                                                    <th scope="col">正确度<br>达标 / 满血</th><th scope="col">纪律</th>
+                                                    <th scope="col">质量</th><th scope="col">思考遥测与下限</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <template x-for="(rule, index) in (suiteDetails[suite.id] || suite).model_standards ?? []" :key="index">
+                                                    <tr>
+                                                        <th scope="row"><code class="mono" x-text="rule.model_pattern"></code></th>
+                                                        <td class="mono" x-text="rule.effort === '*' ? '任意' : rule.effort"></td>
+                                                        <td x-text="rule.label"></td>
+                                                        <td class="mono" x-text="rule.correctness_pass + ' / ' + rule.correctness_full"></td>
+                                                        <td class="mono" x-text="rule.discipline_pass"></td>
+                                                        <td class="mono" x-text="rule.craft_pass"></td>
+                                                        <td>
+                                                            <span x-text="telemetryLabel(rule.reasoning_telemetry_mode)"></span>
+                                                            <small class="mono" x-text="(rule.reasoning_telemetry_mode === 'tokens_and_duration' ? count(rule.min_reasoning_tokens) + ' Token / ' : '') + ms(rule.min_reasoning_duration_ms)"
+                                                                   x-show="rule.reasoning_telemetry_mode !== 'none'"></small>
+                                                        </td>
+                                                    </tr>
+                                                </template>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </section>
                                 <template x-for="item in (suiteDetails[suite.id] || suite).cases" :key="item.id">
                                     <article class="suite-case">
                                         <strong x-text="item.title"></strong>

@@ -3,16 +3,20 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import unicodedata
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from time import perf_counter
 from typing import Any
 
@@ -26,6 +30,7 @@ from core.models import (
     AstValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec,
     UnitTestValidatorSpec, ValidatorResult, ValidatorSpec, VisionCaptchaValidatorSpec,
 )
+from core.paths import get_data_dir
 from core.platform import build_augmented_env, get_subprocess_creation_kwargs, is_macos, is_windows
 from probe.codex_runner import (
     child_job, file_sha256, finish_child, safe_resolve_under_sandbox, sandbox_path_parts, snapshot_hashes,
@@ -41,6 +46,11 @@ _WINDOWS_RUNTIME_KEYS = _UNIT_RUNTIME_KEYS + (
 _WINDOWS_LAUNCHER_KEYS = _WINDOWS_RUNTIME_KEYS + (
     "PROGRAMDATA", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP",
 )
+_WINDOWS_RUNTIME_LOCK = Lock()
+
+
+class _WindowsRuntimeCacheError(OSError):
+    """An unsafe or unpublished runtime must not trigger an unsandboxed retry."""
 
 
 @dataclass(slots=True)
@@ -290,7 +300,7 @@ def _unit_command(
 ) -> list[str]:
     if appcontainer is not None:
         profile_name, python = appcontainer
-        command = [str(python), "-I", str(script), test_target]
+        command = [str(python), "-I", "-B", str(script), test_target]
         return [str(python_exe), "-I", "-c", _WINDOWS_LAUNCHER, profile_name, *command]
     command = [str(python_exe), "-I", str(script), test_target]
     if is_windows():
@@ -333,8 +343,18 @@ class UnitTestValidator(BaseValidator):
             with ExitStack() as stack:
                 appcontainer = None
                 if is_windows():
+                    setup = asyncio.create_task(asyncio.to_thread(
+                        stack.enter_context, _windows_test_profile(root, python_exe),
+                    ))
                     try:
-                        appcontainer = stack.enter_context(_windows_test_profile(root, python_exe))
+                        appcontainer = await asyncio.shield(setup)
+                    except asyncio.CancelledError:
+                        # The worker may still be publishing the runtime or registering
+                        # profile cleanup. Do not unwind ExitStack until it has stopped.
+                        await asyncio.gather(setup, return_exceptions=True)
+                        raise
+                    except _WindowsRuntimeCacheError:
+                        raise
                     except OSError:
                         pass
                 command = _unit_command(python_exe, root, script, target, appcontainer)
@@ -725,9 +745,10 @@ try:
         local_appdata = _appcontainer_local_appdata(sid_text)
     finally:
         kernel.LocalFree(c.cast(sid_text, ptr))
+    icacls = os.path.join(os.environ["SYSTEMROOT"], "System32", "icacls.exe")
     for args in (["/grant", acl], ["/setintegritylevel", "(OI)(CI)L"]):
         subprocess.run(
-            ["icacls.exe", os.getcwd(), *args, "/T", "/L", "/Q"], check=True,
+            [icacls, os.getcwd(), *args, "/T", "/L", "/Q"], check=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         )
 
@@ -768,29 +789,98 @@ finally:
 """
 
 
+def _runtime_path_is_safe(path: Path, *, directory: bool) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _grant_windows_runtime_access(runtime: Path) -> None:
+    icacls = Path(os.environ.get("SystemRoot") or os.environ["WINDIR"]) / "System32" / "icacls.exe"
+    all_packages = "*S-1-15-2-1"
+    # Explicitly deny changes even if a user-selected data directory grants inherited write access.
+    for action, rights in (
+        ("/grant:r", f"{all_packages}:(OI)(CI)(RX)"),
+        ("/deny", f"{all_packages}:(OI)(CI)(WD,AD,WEA,WA,DE,DC,WDAC,WO)"),
+        ("/setintegritylevel", "(OI)(CI)L"),
+    ):
+        subprocess.run(
+            [str(icacls), str(runtime), action, rights, "/T", "/L", "/Q"], check=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **get_subprocess_creation_kwargs(),
+        )
+
+
 def _stage_windows_python(destination: Path, python_exe: Path) -> Path:
-    # Per-user Python installations need not grant read access to AppContainers.
-    # Stage the base interpreter and stdlib under the directory we can grant.
+    """Publish a read-only base interpreter in the shared unit runtime cache."""
     if getattr(sys, "frozen", False):
-        executable = python_exe.resolve()
+        executable = python_exe.resolve(strict=True)
         base = executable.parent
     else:
-        executable = Path(getattr(sys, "_base_executable", str(python_exe)))
+        executable = Path(getattr(sys, "_base_executable", str(python_exe))).resolve(strict=True)
         base = Path(sys.base_prefix)
     if not (base / "Lib").is_dir():
         raise FileNotFoundError("Python Lib directory is unavailable for the unit-test AppContainer")
-    python = destination / executable.name
-    shutil.copyfile(executable, python)
-    for pattern in ("*.dll", "python*.zip"):
-        for runtime_file in base.glob(pattern):
-            shutil.copyfile(runtime_file, destination / runtime_file.name)
-    for folder in ("Lib", "DLLs"):
-        if (base / folder).is_dir():
-            shutil.copytree(
-                base / folder, destination / folder,
-                ignore=shutil.ignore_patterns("site-packages", "__pycache__"),
-            )
-    return python
+
+    destination = destination.absolute()
+    info = executable.stat()
+    identity = (os.path.normcase(str(executable)), info.st_size, info.st_mtime_ns, tuple(sys.version_info))
+    fingerprint = sha256(repr(identity).encode("utf-8")).hexdigest()[:24]
+    runtime = destination / fingerprint
+    python = runtime / executable.name
+
+    def ready() -> bool:
+        return (
+            _runtime_path_is_safe(runtime, directory=True)
+            and _runtime_path_is_safe(runtime / ".ready", directory=False)
+            and _runtime_path_is_safe(python, directory=False)
+            and _runtime_path_is_safe(runtime / "Lib", directory=True)
+        )
+
+    try:
+        with _WINDOWS_RUNTIME_LOCK:
+            destination.mkdir(parents=True, exist_ok=True)
+            if not _runtime_path_is_safe(destination, directory=True):
+                raise _WindowsRuntimeCacheError("Windows unit runtime cache is not a plain directory")
+            if ready():
+                return python
+            if runtime.exists() or runtime.is_symlink():
+                if ready():
+                    return python
+                raise _WindowsRuntimeCacheError("Windows unit runtime cache entry is incomplete or unsafe")
+            with TemporaryDirectory(prefix=".staging-", dir=destination) as temporary:
+                staging = Path(temporary) / "runtime"
+                staging.mkdir()
+                shutil.copyfile(executable, staging / executable.name)
+                for pattern in ("*.dll", "python*.zip"):
+                    for runtime_file in base.glob(pattern):
+                        shutil.copyfile(runtime_file, staging / runtime_file.name)
+                for folder in ("Lib", "DLLs"):
+                    if (base / folder).is_dir():
+                        shutil.copytree(
+                            base / folder, staging / folder,
+                            ignore=shutil.ignore_patterns("site-packages", "__pycache__"),
+                        )
+                _grant_windows_runtime_access(staging)
+                with (staging / ".ready").open("x", encoding="utf-8") as marker:
+                    marker.write(fingerprint + "\n")
+                    marker.flush()
+                    os.fsync(marker.fileno())
+                try:
+                    os.replace(staging, runtime)
+                except OSError:
+                    # Another application process may have won the publication race.
+                    if not ready():
+                        raise
+        return python
+    except (OSError, KeyError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, _WindowsRuntimeCacheError):
+            raise
+        raise _WindowsRuntimeCacheError("Preparing the read-only Windows unit runtime cache failed") from exc
 
 
 @contextmanager
@@ -800,6 +890,11 @@ def _windows_test_profile(root: Path, python_exe: Path) -> Iterator[tuple[str, P
     from uuid import uuid4
 
     snapshot_hashes(root, exclude_internal=False)
+    try:
+        cache_dir = get_data_dir() / "windows_unit_runtime"
+    except OSError as exc:
+        raise _WindowsRuntimeCacheError("Could not open the Windows unit runtime cache directory") from exc
+    python = _stage_windows_python(cache_dir, python_exe)
     profile = f"SanityCheck.{uuid4().hex}"
     userenv = c.WinDLL("userenv", use_last_error=True)
     security = c.WinDLL("advapi32", use_last_error=True)
@@ -814,8 +909,7 @@ def _windows_test_profile(root: Path, python_exe: Path) -> Iterator[tuple[str, P
         raise OSError(f"Creating the unit-test AppContainer failed (HRESULT 0x{result & 0xffffffff:08x})")
     security.FreeSid(sid)
     try:
-        with TemporaryDirectory(prefix="_sanitycheck_python_", dir=root) as runtime:
-            yield profile, _stage_windows_python(Path(runtime), python_exe)
+        yield profile, python
     finally:
         result = userenv.DeleteAppContainerProfile(profile)
         if result < 0:

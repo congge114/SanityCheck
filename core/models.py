@@ -3,9 +3,10 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Union
+from unicodedata import category
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 Score = Annotated[float, Field(ge=0, le=100)]
 Confidence = Annotated[float, Field(ge=0, le=1)]
@@ -79,6 +80,7 @@ class AttributionCode(StrEnum):
     GATEWAY_THROTTLED_OR_BLOCKED = "GATEWAY_THROTTLED_OR_BLOCKED"
     SPLIT_ROUTING_HIGH_RISK = "SPLIT_ROUTING_HIGH_RISK"
     SESSION_POISONING_SUSPECTED = "SESSION_POISONING_SUSPECTED"
+    EFFORT_GRADIENT_FLAT = "EFFORT_GRADIENT_FLAT"
     CODEX_RUNTIME_ERROR = "CODEX_RUNTIME_ERROR"
 
 
@@ -294,7 +296,7 @@ ValidatorSpec = Annotated[
           VisionCaptchaValidatorSpec, LlmJudgeValidatorSpec],
     Field(discriminator="type"),
 ]
-BenchmarkTier = Literal["lite", "standard", "deep", "ultra", "custom"]
+BenchmarkTier = Literal["lite", "standard", "deep", "frontier", "ultra", "custom"]
 
 
 class CaseGeneratorSpec(BaseModel):
@@ -327,6 +329,70 @@ class SuiteMetadata(BaseModel):
     detection_confidence: float = Field(ge=0.5, le=0.99)
 
 
+ReasoningTelemetryMode = Literal["tokens_and_duration", "duration_or_density", "none"]
+_STANDARD_EFFORTS = {"*", "low", "medium", "high", "xhigh", "max", "minimal", "none"}
+
+
+class ModelStandardRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_pattern: str = Field(min_length=1, max_length=128)
+    effort: str = "*"
+    label: str = Field(min_length=1, max_length=80)
+    correctness_pass: Score = 80.0
+    correctness_full: Score = Field(default=90.0, validate_default=True)
+    discipline_pass: Score = 85.0
+    craft_pass: Score = 75.0
+    reasoning_telemetry_mode: ReasoningTelemetryMode = "tokens_and_duration"
+    min_reasoning_tokens: int = Field(default=0, ge=0, le=100000)
+    min_reasoning_duration_ms: int = Field(default=0, ge=0, le=300000)
+    fast_downgrade_ratio: float = Field(default=0.45, gt=0.0, le=1.0)
+    slow_ratio_threshold: float = Field(default=1.45, ge=1.0, le=5.0)
+    recommended_tier: Literal["lite", "standard", "deep", "frontier", "ultra"] | None = None
+
+    @field_validator("model_pattern")
+    @classmethod
+    def validate_model_pattern(cls, value: str) -> str:
+        if not all(value.split("|")) or any(
+            char.isspace() or category(char) in {"Cc", "Cf"} for char in value
+        ):
+            raise ValueError("model_pattern must contain non-empty globs without whitespace or control characters")
+        return value
+
+    @field_validator("effort")
+    @classmethod
+    def normalize_effort(cls, value: str) -> str:
+        normalized = value.lower()
+        if normalized not in _STANDARD_EFFORTS:
+            raise ValueError("effort must be one of *, low, medium, high, xhigh, max, minimal, none")
+        return normalized
+
+    @field_validator("correctness_full")
+    @classmethod
+    def validate_correctness_full(cls, value: float, info: ValidationInfo) -> float:
+        if value < info.data.get("correctness_pass", 0.0):
+            raise ValueError("correctness_full must be greater than or equal to correctness_pass")
+        return value
+
+
+class AppliedModelStandard(BaseModel):
+    source: Literal["suite", "builtin", "profile"]
+    vendor_family: str
+    label: str
+    matched_pattern: str
+    matched_effort: str
+    correctness_pass: Score
+    correctness_full: Score
+    discipline_pass: Score
+    craft_pass: Score
+    reasoning_telemetry_mode: ReasoningTelemetryMode
+    min_reasoning_tokens: int
+    min_reasoning_duration_ms: int
+    fast_downgrade_ratio: float
+    slow_ratio_threshold: float
+    recommended_tier: str | None = None
+
+
 class BenchmarkSuite(BaseModel):
     schema_version: Literal["1.0"] = "1.0"
     id: str
@@ -339,6 +405,7 @@ class BenchmarkSuite(BaseModel):
     is_builtin: bool = False
     metadata: SuiteMetadata
     cases: list[BenchmarkCase]
+    model_standards: list[ModelStandardRule] = Field(default_factory=list, max_length=32)
 
 
 class ValidatorResult(BaseModel):
@@ -442,6 +509,35 @@ class BaselineComparison(BaseModel):
     reasoning_bypass_warning: bool = False
 
 
+class DimensionScore(BaseModel):
+    key: Literal["correctness", "reasoning_depth", "discipline", "craft"]
+    label: str
+    score: Score | None = None
+    pass_target: Score
+    full_target: Score
+    status: Literal["full", "pass", "degraded", "na"]
+    evidence: str = ""
+
+
+class EffortGradientReport(BaseModel):
+    low_effort: str
+    high_effort: str
+    seed: int
+    low_score: Score
+    high_score: Score
+    score_gain: float
+    low_reasoning_tokens: Count = 0
+    high_reasoning_tokens: Count = 0
+    reasoning_token_ratio: float | None = None
+    low_reasoning_duration_ms: Milliseconds = 0.0
+    high_reasoning_duration_ms: Milliseconds = 0.0
+    reasoning_duration_ratio: float | None = None
+    low_total_duration_ms: Milliseconds = 0.0
+    high_total_duration_ms: Milliseconds = 0.0
+    gradient_status: Literal["healthy", "flat_warning", "inverted", "inconclusive"]
+    summary: str
+
+
 class SanityScoreResult(BaseModel):
     sanity_score: Score
     grade: Literal["S", "A", "B", "C", "D"]
@@ -464,6 +560,9 @@ class SanityScoreResult(BaseModel):
     judge_score: Score | None = None
     judge_divergence_warning: str | None = None
     self_judge_warning: bool = False
+    dimensions: list[DimensionScore] = Field(default_factory=list)
+    applied_standard: AppliedModelStandard | None = None
+    effort_gradient: EffortGradientReport | None = None
 
 
 class DiagnosticRunRecord(BaseModel):
@@ -481,6 +580,7 @@ class DiagnosticRunRecord(BaseModel):
     agent_id: AgentId = "codex"
     seed: int | None = None
     judge_enabled: bool = False
+    effort_gradient: EffortGradientReport | None = None
 
 
 class CodexAuthFileInfo(BaseModel):

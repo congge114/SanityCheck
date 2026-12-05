@@ -14,14 +14,18 @@ from pydantic import BaseModel, Field, ValidationError
 from core.config import AppSettings, ConfigManager
 from core.events import EventBus
 from core.models import (
-    AgentId, AgentStatusItem, BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus, CodexAuthResetResult, CodexModelsResponse,
-    DiagnosticRunRecord, NetworkProbeReport, SnifferMetricEvent, SnifferStatus, utc_now,
+    AgentId, AgentStatusItem, AppliedModelStandard, BenchmarkReport, BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus,
+    CodexAuthResetResult, CodexModelsResponse, DiagnosticRunRecord, ModelStandardRule, NetworkProbeReport,
+    SnifferMetricEvent, SnifferStatus, utc_now,
 )
 from core.notifier import send_notification
 from core.paths import get_data_dir
-from core.profiles import MODEL_PROFILES, ModelProfileId, ModelProfileSpec, resolve_model_profile
+from core.profiles import (
+    BUILTIN_MODEL_STANDARDS, MODEL_PROFILES, ModelProfileId, ModelProfileSpec,
+    resolve_model_standard,
+)
 from core.proxy_detect import ProxyDetector
-from core.scorer import SanityScorer
+from core.scorer import SanityScorer, evaluate_effort_gradient
 from core.storage import StorageManager
 from probe.agent_models import discover_agent_models
 from probe.benchmark import BenchmarkEngine
@@ -55,6 +59,9 @@ class DiagnosticRequest(NetworkRequest):
     seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
     model_profile: ModelProfileId = "auto"
     enable_judge: bool | None = None
+    effort_gradient_check: bool = False
+    compare_low_effort: str | None = None
+    compare_high_effort: str | None = None
 
 
 class SnifferStartRequest(BaseModel):
@@ -67,8 +74,8 @@ class SnifferStartRequest(BaseModel):
 class _ActiveRun:
     record: DiagnosticRunRecord
     cancel: asyncio.Event
-    profile: ModelProfileSpec
     reasoning_effort: str | None = None
+    low_effort: str | None = None
     task: asyncio.Task[None] | None = None
 
 
@@ -213,6 +220,11 @@ class AppServices:
                 raise HTTPException(503, "SanityCheck is shutting down")
             if self._active is not None:
                 raise HTTPException(409, "A diagnostic run is already in progress")
+            for effort_option in (args.compare_low_effort, args.compare_high_effort):
+                if effort_option is not None and not REASONING_EFFORT_PATTERN.fullmatch(effort_option):
+                    raise HTTPException(422, "Invalid comparison reasoning effort")
+            if args.effort_gradient_check and args.suite_id is None:
+                raise HTTPException(422, "Effort gradient check requires a benchmark suite")
             if args.suite_id is None and not args.run_network:
                 raise HTTPException(422, "Enable the network probe or select a benchmark suite")
             suite = await _get_suite(self, args.suite_id) if args.suite_id is not None else None
@@ -242,6 +254,17 @@ class AppServices:
                     effort = detected_effort
             if agent_id not in {"codex", "openai_api"}:
                 effort = None
+            low_effort = None
+            if args.effort_gradient_check:
+                low_effort = (args.compare_low_effort or "low").lower()
+                requested_high = (args.reasoning_effort or "").lower()
+                effort = (args.compare_high_effort or (
+                    requested_high if requested_high and requested_high != low_effort else "high"
+                )).lower()
+                if low_effort == effort:
+                    raise HTTPException(422, "Low and high comparison reasoning efforts must differ")
+                if not self.runner_for(agent_id, settings).supports_reasoning_effort:
+                    raise HTTPException(422, "Selected runner cannot set reasoning effort for gradient checks")
             record = DiagnosticRunRecord(
                 run_id=str(uuid4()), status="running", tier=suite.tier if suite else "network",
                 suite_id=suite.id if suite else None,
@@ -250,8 +273,7 @@ class AppServices:
             )
             await self.storage.save_run(record)
             active = _ActiveRun(
-                record=record, cancel=asyncio.Event(), reasoning_effort=effort,
-                profile=resolve_model_profile(args.model_profile, agent_id, model, effort),
+                record=record, cancel=asyncio.Event(), reasoning_effort=effort, low_effort=low_effort,
             )
             self._active = active
             active.task = asyncio.create_task(self._run(active, args, suite, settings), name=f"diagnostic:{record.run_id}")
@@ -273,6 +295,7 @@ class AppServices:
         record, cancel = active.record, active.cancel
         run_id = record.run_id
         evaluator = LLMJudgeEvaluator(settings) if record.judge_enabled else None
+        low_report = None
         try:
             await self.event_bus.publish("run.started", {
                 "run_id": run_id, "suite_id": record.suite_id, "tier": record.tier,
@@ -297,16 +320,30 @@ class AppServices:
                 secrets = judge_secrets(settings)
                 engine = BenchmarkEngine(
                     runner, self.suites, self.event_bus, secrets=secrets, judge_evaluator=evaluator,
+                    timeout_multiplier=settings.case_timeout_multiplier,
                 )
-                record.benchmark_report = await engine.run_suite(
-                    suite, run_id, codex_model=record.codex_model, cancel_event=cancel,
-                    reasoning_effort=active.reasoning_effort,
-                    seed=record.seed,
-                )
-                if not cancel.is_set() and (
-                    not record.benchmark_report.case_results or
-                    all(case.status == "error" for case in record.benchmark_report.case_results)
-                ):
+
+                async def run_phase(effort: str | None, phase: str | None = None) -> BenchmarkReport:
+                    if phase is not None:
+                        await self.event_bus.publish("effort_gradient.phase", {
+                            "phase": phase, "effort": effort, "seed": record.seed,
+                        }, run_id)
+                    phase_report = await engine.run_suite(
+                        suite, run_id, codex_model=record.codex_model, cancel_event=cancel,
+                        reasoning_effort=effort, seed=record.seed,
+                    )
+                    if phase is not None and any(case.status == "cancelled" for case in phase_report.case_results):
+                        cancel.set()
+                    return phase_report
+
+                if active.low_effort is None:
+                    report = record.benchmark_report = await run_phase(active.reasoning_effort)
+                else:
+                    record.seed = resolve_seed(record.seed)
+                    report = low_report = await run_phase(active.low_effort, "low")
+                    if not cancel.is_set() and any(case.status != "error" for case in low_report.case_results):
+                        report = record.benchmark_report = await run_phase(active.reasoning_effort, "high")
+                if not cancel.is_set() and all(case.status == "error" for case in report.case_results):
                     cli = runner.cli_info
                     record.error_message = redact_secrets(
                         cli.error if cli is not None and cli.error else f"{runner.display_name} benchmark could not run",
@@ -338,11 +375,20 @@ class AppServices:
                         settings.openai_api_base_url if record.agent_id == "openai_api" else None,
                         target_proxy=target_proxy,
                     )
+                    profile, standard = resolve_model_standard(
+                        args.model_profile, record.agent_id, record.codex_model, active.reasoning_effort, suite=suite,
+                    )
+                    if low_report is not None and record.benchmark_report is not None:
+                        assert record.seed is not None
+                        record.effort_gradient = evaluate_effort_gradient(
+                            low_report, record.benchmark_report, record.seed, standard,
+                        )
                     record.sanity_result = SanityScorer.score(
                         suite=suite, network_report=record.network_report, benchmark_report=record.benchmark_report,
                         baseline_samples=samples, sniffer_events=recent,
                         recent_runs=recent_runs, auth_cache=auth_cache,
-                        profile=active.profile, self_judge_warning=self_judging,
+                        profile=profile, standard=standard, self_judge_warning=self_judging,
+                        effort_gradient=record.effort_gradient,
                     )
                     record.status = "completed"
         except asyncio.CancelledError:
@@ -403,6 +449,35 @@ async def agents(request: Request) -> list[AgentStatusItem]:
 @router.get("/profiles")
 async def profiles() -> list[ModelProfileSpec]:
     return list(MODEL_PROFILES.values())
+
+
+class BuiltinStandardEntry(BaseModel):
+    vendor_family: str
+    rule: ModelStandardRule
+
+
+class StandardsResponse(BaseModel):
+    builtin: list[BuiltinStandardEntry]
+    resolved: AppliedModelStandard | None = None
+
+
+@router.get("/standards")
+async def standards(
+    request: Request,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    agent_id: AgentId | None = None,
+    profile_id: ModelProfileId | None = None,
+    suite_id: str | None = None,
+) -> StandardsResponse:
+    resolved = None
+    if any(value is not None for value in (model, reasoning_effort, agent_id, profile_id, suite_id)):
+        suite = await _get_suite(_services(request), suite_id) if suite_id is not None else None
+        _, resolved = resolve_model_standard(profile_id or "auto", agent_id or "codex", model, reasoning_effort, suite)
+    return StandardsResponse(
+        builtin=[BuiltinStandardEntry(vendor_family=family, rule=rule) for family, rule in BUILTIN_MODEL_STANDARDS],
+        resolved=resolved,
+    )
 
 
 @router.post("/judge/test")

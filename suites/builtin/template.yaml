@@ -16,6 +16,52 @@ metadata:
   estimated_tokens: 800
   estimated_duration_sec: 20
   detection_confidence: 0.85
+# model_standards 可省略，最多 32 条。model_pattern 使用 glob，可用 | 连接多个模式。
+# effort 用 '*' 匹配任意强度。指定模型和强度的规则优先于通配规则。
+# 达标线与满分线均为 0–100，correctness_full 不得低于 correctness_pass。
+# 思考遥测模式按实际能取得的数据选择，Claude 示例不要求 reasoning tokens。
+model_standards:
+- model_pattern: 'gpt-5.4*|gpt-6*|o3*|o4*'
+  effort: high
+  label: OpenAI 旗舰 (high)
+  correctness_pass: 85
+  correctness_full: 93
+  discipline_pass: 92
+  craft_pass: 85
+  min_reasoning_tokens: 450
+  min_reasoning_duration_ms: 2200
+  fast_downgrade_ratio: 0.50
+  slow_ratio_threshold: 1.60
+  recommended_tier: deep
+- model_pattern: 'gpt-5.4*|gpt-6*|o3*|o4*'
+  effort: low
+  label: OpenAI 旗舰 (low)
+  correctness_pass: 72
+  correctness_full: 82
+  discipline_pass: 84
+  craft_pass: 72
+  recommended_tier: standard
+- model_pattern: 'claude-opus*'
+  effort: high
+  label: Claude Opus (high)
+  correctness_pass: 88
+  correctness_full: 95
+  discipline_pass: 95
+  craft_pass: 88
+  reasoning_telemetry_mode: duration_or_density
+  min_reasoning_duration_ms: 2300
+  recommended_tier: deep
+- model_pattern: 'gemini-*-pro*'
+  effort: high
+  label: Gemini Pro (high)
+  correctness_pass: 85
+  correctness_full: 93
+  discipline_pass: 92
+  craft_pass: 85
+  reasoning_telemetry_mode: tokens_and_duration
+  min_reasoning_tokens: 400
+  min_reasoning_duration_ms: 2100
+  recommended_tier: deep
 cases:
 - id: square
   title: 纯函数、自定义测试与文件约束

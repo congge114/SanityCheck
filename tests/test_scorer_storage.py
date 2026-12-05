@@ -13,9 +13,10 @@ from core.models import (
     AttributionCode, BenchmarkReport, BenchmarkTier, CaseResult, DataSourceType,
     DiagnosticRunRecord, DomainRoutingConsistency, DualChannelComparison, GatewayProbeResult,
     GatewayStatus, IPPureInfo, IPType, NetworkProbeReport, ProxyDetectResult,
-    RoutingConsistencyStatus, RoutingMode, SnifferMetricEvent,
+    RoutingConsistencyStatus, RoutingMode, SnifferMetricEvent, ValidatorResult,
 )
-from core.scorer import SanityScorer
+from core.profiles import resolve_model_standard
+from core.scorer import SanityScorer, evaluate_effort_gradient
 from core.storage import StorageManager, _SCHEMA
 from probe.suite_loader import SuiteLoader
 
@@ -204,6 +205,23 @@ def test_reasoning_bypass_requires_corroborating_case_signals() -> None:
     assert result.reasoning_penalty == 0.0 and report.reasoning_bypass_cases == []
 
 
+def test_timed_out_reasoning_case_cannot_trigger_bypass_or_show_stale_warning() -> None:
+    report = benchmark(0, tier="deep", status="timeout")
+    report.reasoning_effort = "xhigh"
+    case = report.case_results[0]
+    case.category = "reasoning"
+    case.reasoning_tokens = 0
+    case.reasoning_duration_ms = 0
+    case.reasoning_bypass_warning = True
+    report.reasoning_bypass_cases = [case.case_id]
+    profile, standard = resolve_model_standard("auto", "codex", "gpt-5.4", "xhigh")
+    result = SanityScorer.score(benchmark_report=report, profile=profile, standard=standard)
+    assert not case.reasoning_bypass_warning and not result.baseline.reasoning_bypass_warning
+    assert report.reasoning_bypass_cases == [] and result.reasoning_penalty == 0
+    depth = next(item for item in result.dimensions if item.key == "reasoning_depth")
+    assert depth.status == "na"
+
+
 @pytest.mark.asyncio
 async def test_storage_round_trip_and_baseline_filters(tmp_storage: StorageManager) -> None:
     probe = network_sample()
@@ -290,8 +308,13 @@ async def test_reasoning_migration_preserves_legacy_runs_and_indexes_new_metrics
     old_data = DiagnosticRunRecord(
         run_id="legacy", status="completed", tier="standard",
         started_at=datetime(2025, 1, 1, tzinfo=UTC), benchmark_report=old_report,
+        sanity_result=SanityScorer.score(benchmark_report=old_report).model_copy(
+            update={"dimensions": [], "applied_standard": None},
+        ),
     )
-    legacy_payload = old_data.model_dump_json(exclude_unset=True)
+    legacy_payload = old_data.model_dump_json(exclude_unset=True, exclude={
+        "sanity_result": {"dimensions", "applied_standard"},
+    })
     async with aiosqlite.connect(path) as db:
         await db.executescript(_SCHEMA)
         await db.execute("""
@@ -302,12 +325,13 @@ async def test_reasoning_migration_preserves_legacy_runs_and_indexes_new_metrics
         await db.commit()
 
     storage = StorageManager(path)
-    await storage.init_db()
+    await asyncio.gather(storage.init_db(), StorageManager(path).init_db())
     await storage.init_db()
     restored = await storage.get_run("legacy")
     assert restored == old_data
     assert restored.benchmark_report.reasoning_bypass_cases == []
     assert restored.benchmark_report.case_results[0].reasoning_tokens == 0
+    assert restored.sanity_result.dimensions == [] and restored.sanity_result.applied_standard is None
 
     report = benchmark(100)
     report.reasoning_effort = "xhigh"
@@ -325,6 +349,14 @@ async def test_reasoning_migration_preserves_legacy_runs_and_indexes_new_metrics
     await storage.save_run(record)
     assert await storage.get_run("new") == record
     async with aiosqlite.connect(path) as db:
+        columns = [row[1] for row in await db.execute_fetchall("PRAGMA table_info(diagnostic_runs)")]
+        assert columns.count("standard_label") == columns.count("dimensions_json") == 1
+        radar_rows = await db.execute_fetchall("""
+            SELECT standard_label, dimensions_json FROM diagnostic_runs ORDER BY run_id
+        """)
+        assert radar_rows[0] == (None, None)
+        assert radar_rows[1][0] == result.applied_standard.label
+        assert json.loads(radar_rows[1][1]) == [dimension.model_dump(mode="json") for dimension in result.dimensions]
         assert await db.execute_fetchall("""
             SELECT reasoning_effort, total_reasoning_tokens, median_reasoning_duration_ms, reasoning_bypass_count
             FROM diagnostic_runs ORDER BY run_id
@@ -341,3 +373,181 @@ async def test_reasoning_migration_preserves_legacy_runs_and_indexes_new_metrics
         {"bench_score": 100, "median_case_duration_ms": 1000, "median_reasoning_duration_ms": 250},
         {"bench_score": 95, "median_case_duration_ms": 1000},
     ]
+
+
+def test_frontier_dimensions_use_distinct_signals_and_keep_global_weights(tmp_data_dir: Path) -> None:
+    suite = SuiteLoader().get_suite("frontier")
+    profile, standard = resolve_model_standard("auto", "codex", "gpt-5.4", "high", suite)
+    report = benchmark(99, tier="frontier")
+    report.reasoning_effort = "high"
+    report.median_reasoning_duration_ms = 1400
+
+    def row(id_, kind, score, *, details=None, weight=1.0):
+        return ValidatorResult(validator_id=id_, validator_type=kind, score=score,
+                               passed=score >= 90, details=details or {}, weight=weight)
+
+    report.case_results = [
+        CaseResult(case_id="frontier-surgical-refactor", title="Refactor", category="debugging", status="passed",
+                   reasoning_tokens=480, reasoning_chars=100, reasoning_events_count=1,
+                   validator_results=[
+                       row("refactor-correctness", "unit_test", 90, details={"duration_ms": 95}, weight=2),
+                       row("refactor-complexity", "ast_check", 80),
+                       row("refactor-scope", "sandbox_state", 40),
+                       row("optional-review", "llm_judge", 100, details={"skipped": True}),
+                   ]),
+        CaseResult(case_id="frontier-seeded-scheduler", title="Scheduler", category="reasoning", status="passed",
+                   reasoning_tokens=520, reasoning_events_count=1,
+                   validator_results=[row("schedule-answer", "format_check", 100)]),
+    ]
+    score = SanityScorer.score(suite, network_sample(), report, profile=profile, standard=standard)
+    dims = {dim.key: dim for dim in score.dimensions}
+    assert score.sanity_score == round(0.72 * 99 + 0.18 * 100 + 0.10 * 85, 1)
+    assert score.applied_standard == standard
+    assert (dims["correctness"].score, dims["correctness"].status) == (93.3, "pass")
+    assert dims["correctness"].full_target == 94
+    assert dims["discipline"].score == 73.3 and dims["discipline"].status == "degraded"
+    assert dims["reasoning_depth"].score == 50.9 and dims["reasoning_depth"].status == "degraded"
+    assert dims["craft"].score == 86.7 and dims["craft"].status == "pass"
+    assert all(any(label in advice for advice in score.recommendations) for label in ("推理深度", "工程纪律"))
+
+
+@pytest.mark.parametrize(("model", "duration", "density", "expected"), [
+    ("claude-opus-5-5", 2100, 0, "pass"),
+    ("claude-opus-5-5", 0, 2, "full"),
+    ("claude-opus-5-5", 0, 0, "na"),
+    ("claude-haiku", 50, 0, "na"),
+])
+def test_reasoning_radar_uses_claude_duration_or_density_without_tokens(
+    model: str, duration: float, density: float, expected: str, tmp_data_dir: Path,
+) -> None:
+    suite = SuiteLoader().get_suite("frontier")
+    profile, standard = resolve_model_standard("auto", "claude_code", model, "high", suite)
+    report = benchmark(100, tier="frontier")
+    report.agent_id = "claude_code"
+    case = report.case_results[0]
+    case.category = "reasoning"
+    case.reasoning_tokens = 0
+    case.reasoning_duration_ms = duration
+    case.reasoning_density = density
+    case.reasoning_bypass_warning = True
+    result = SanityScorer.score(suite, benchmark_report=report, profile=profile, standard=standard)
+    dims = {dim.key: dim for dim in result.dimensions}
+    assert dims["reasoning_depth"].status == expected
+    assert (dims["reasoning_depth"].score is None) == (expected == "na")
+    assert (dims["craft"].status, dims["discipline"].status) == ("na", "na")
+    assert not result.baseline.reasoning_bypass_warning and result.reasoning_penalty == 0
+
+
+def test_reasoning_bypass_overrides_token_and_duration_radar() -> None:
+    profile, standard = resolve_model_standard("auto", "codex", "gpt-5.4", "high")
+    report = benchmark(100)
+    report.reasoning_effort = "high"
+    report.case_results[0].category = "reasoning"
+    report.case_results[0].reasoning_tokens = 0
+    result = SanityScorer.score(benchmark_report=report, profile=profile, standard=standard)
+    depth = result.dimensions[1]
+    assert (depth.key, depth.status, depth.score) == ("reasoning_depth", "degraded", 0)
+    assert result.baseline.reasoning_bypass_warning and "告警" in depth.evidence
+
+
+def _effort_report(
+    effort: str, score: float, tokens: int, thinking_ms: float, total_ms: float = 1000,
+) -> BenchmarkReport:
+    return BenchmarkReport(
+        suite_id="frontier", tier="frontier", weighted_score=score, reasoning_effort=effort,
+        total_reasoning_tokens=tokens, median_reasoning_duration_ms=thinking_ms, total_duration_ms=total_ms,
+    )
+
+
+@pytest.mark.parametrize(("low", "high", "status"), [
+    ((71, 50, 200), (88, 250, 900), "healthy"),
+    ((80, 400, 1600), (82, 410, 1700), "flat_warning"),
+    ((86, 400, 1000), (77, 300, 700), "inverted"),
+    ((82, 100, 1000), (81, 80, 1000), "inverted"),
+    ((95, 0, 0), (95, 0, 0), "inconclusive"),
+    ((80, 0, 0), (81, 0, 0), "flat_warning"),
+    ((81, 0, 0), (87, 500, 1200), "healthy"),
+])
+def test_effort_gradient_states(low: tuple, high: tuple, status: str) -> None:
+    _, standard = resolve_model_standard("auto", "codex", "gpt-5.4", "high")
+    result = evaluate_effort_gradient(_effort_report("low", *low), _effort_report("high", *high), 42, standard)
+    assert (result.gradient_status, result.seed, result.score_gain) == (status, 42, round(high[0] - low[0], 1))
+    assert result.reasoning_token_ratio == (high[1] / (low[1] or 1) if low[1] or high[1] else None)
+    assert result.reasoning_duration_ratio == (high[2] / (low[2] or 1) if low[2] or high[2] else None)
+    if status == "inconclusive":
+        assert "frontier" in result.summary and "ultra" in result.summary
+
+
+def test_effort_gradient_duration_only_and_ceiling_guard() -> None:
+    _, standard = resolve_model_standard("auto", "claude_code", "claude-opus", "high")
+    low = _effort_report("low", 86, 100, 0, 1000)
+    high = _effort_report("high", 87, 0, 0, 1150)
+    assert evaluate_effort_gradient(low, high, 7, standard).gradient_status == "healthy"
+    high.total_duration_ms = 1140
+    assert evaluate_effort_gradient(low, high, 7, standard).gradient_status == "flat_warning"
+    low.weighted_score = high.weighted_score = 95
+    assert evaluate_effort_gradient(low, high, 7, standard).gradient_status == "inconclusive"
+
+
+@pytest.mark.parametrize(("high_score", "status"), [(83, "flat_warning"), (75, "inverted")])
+def test_effort_gradient_penalty_attribution_and_stronger_blockers(high_score: float, status: str) -> None:
+    profile, standard = resolve_model_standard("auto", "codex", "gpt-5.4", "high")
+    low = _effort_report("low", 84, 400, 1600)
+    high = _effort_report("high", high_score, 400, 1600)
+    gradient = evaluate_effort_gradient(low, high, 42, standard)
+    assert gradient.gradient_status == status
+    score = SanityScorer.score(network_report=network_sample(), benchmark_report=high, profile=profile,
+                               standard=standard, effort_gradient=gradient)
+    assert score.effort_gradient == gradient
+    assert score.attribution_code is AttributionCode.EFFORT_GRADIENT_FLAT
+    assert score.sanity_score <= 76 and score.cap_applied == "EFFORT_GRADIENT_FLAT"
+    assert score.reasoning_penalty == 10
+    depth = next(item for item in score.dimensions if item.key == "reasoning_depth")
+    assert depth.status == "degraded" and gradient.summary in depth.evidence
+    assert any("复测" in item for item in score.recommendations)
+
+    blocked = SanityScorer.score(network_report=network_sample(gateway=GatewayStatus.UNREACHABLE),
+                                 benchmark_report=high, effort_gradient=gradient)
+    assert blocked.sanity_score <= 45 and blocked.cap_applied == "API_GATEWAY_BLOCKED"
+    assert blocked.attribution_code is AttributionCode.GATEWAY_THROTTLED_OR_BLOCKED
+    for probe in (
+        network_sample(effective=False),
+        network_sample().model_copy(update={
+            "domain_routing": DomainRoutingConsistency(status=RoutingConsistencyStatus.SPLIT_ROUTING_HIGH_RISK),
+        }),
+    ):
+        original = SanityScorer.score(network_report=probe, benchmark_report=high)
+        with_gradient = SanityScorer.score(network_report=probe, benchmark_report=high, effort_gradient=gradient)
+        assert with_gradient.attribution_code is original.attribution_code
+    high.weighted_score = 30
+    severe = SanityScorer.score(network_report=network_sample(), benchmark_report=high, effort_gradient=gradient)
+    assert severe.cap_applied == "BENCHMARK_BELOW_40" and severe.sanity_score <= 55
+
+
+@pytest.mark.asyncio
+async def test_effort_gradient_migration_and_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-gradient.db"
+    legacy = DiagnosticRunRecord(run_id="legacy", tier="frontier", status="completed")
+    legacy_payload = legacy.model_dump_json(exclude={"effort_gradient"})
+    async with aiosqlite.connect(path) as db:
+        await db.executescript(_SCHEMA)
+        await db.execute("INSERT INTO diagnostic_runs (run_id, payload_json) VALUES (?, ?)", ("legacy", legacy_payload))
+        await db.commit()
+    storage = StorageManager(path)
+    await asyncio.gather(storage.init_db(), StorageManager(path).init_db())
+    await storage.init_db()
+    assert await storage.get_run("legacy") == legacy
+
+    low, high = _effort_report("low", 79, 100, 200), _effort_report("high", 80, 100, 200)
+    gradient = evaluate_effort_gradient(low, high, 17)
+    record = DiagnosticRunRecord(
+        run_id="new", tier="frontier", status="completed", seed=17, benchmark_report=high, effort_gradient=gradient,
+        sanity_result=SanityScorer.score(benchmark_report=high, effort_gradient=gradient),
+    )
+    await storage.save_run(record)
+    assert await storage.get_run("new") == record
+    async with aiosqlite.connect(path) as db:
+        rows = await db.execute_fetchall("""
+            SELECT effort_gradient_status, payload_json FROM diagnostic_runs ORDER BY run_id
+        """)
+        assert rows == [(None, legacy_payload), ("flat_warning", record.model_dump_json())]

@@ -139,7 +139,7 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
     assert client.put("/api/config", json={"codex_model": "test-model"}).json()["codex_model"] == "test-model"
     assert client.get("/api/config").json()["notifications_enabled"] is False
     assert client.put("/api/config", json={"sniffer_port": -1}).status_code == 422
-    assert [suite["id"] for suite in client.get("/api/suites").json()] == ["lite", "standard", "deep", "ultra"]
+    assert [suite["id"] for suite in client.get("/api/suites").json()] == ["lite", "standard", "deep", "frontier", "ultra"]
     assert client.get("/api/suites/deep").json()["tier"] == "deep"
     assert client.get("/api/suites/missing").status_code == 404
     assert client.delete("/api/suites/lite").status_code == 403
@@ -163,15 +163,30 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
 def test_dashboard_static_files(api_client) -> None:
     client, _, _ = api_client
     for url, markers in (
-        ("/", ("SanityCheck", "多域名分流一致性", "认证缓存体检", "疑似跳过思考", "筛选历史软件")),
-        ("/static/app.js", ("/ws/events", "/api/codex/auth/status", "/api/codex/auth/reset", 'vision_captcha: "VIS"', "/api/agents")),
-        ("/static/styles.css", (".app-shell", ".domain-routing", ".auth-cache-card", ".agent-switch")),
+        ("/", ("SanityCheck", "多域名分流一致性", "认证缓存体检", "疑似跳过思考", "筛选历史软件",
+               "四维降智雷达", "双强度梯度校验", "suite-standard-table")),
+        ("/static/app.js", ("/ws/events", "/api/codex/auth/status", "/api/codex/auth/reset", 'vision_captcha: "VIS"',
+                            "/api/agents", "/api/standards", "effort_gradient_check", "effort_gradient.phase", 'type: "radar"')),
+        ("/static/styles.css", (".app-shell", ".domain-routing", ".auth-cache-card", ".agent-switch",
+                               ".dimension-layout", ".standard-preview", ".gradient-result")),
         ("/static/vendor/chart.umd.min.js", ("Chart.js v4.4.9",)),
         ("/static/vendor/alpine.min.js", ("3.14.9",)),
     ):
         response = client.get(url)
         assert response.status_code == 200
         assert all(marker in response.text for marker in markers)
+
+
+def test_config_validates_and_persists_case_timeout_multiplier(api_client) -> None:
+    client, _, _ = api_client
+    assert client.get("/api/config").json()["case_timeout_multiplier"] == 1.0
+    for multiplier in (0.5, 1.5, 4.0):
+        response = client.put("/api/config", json={"case_timeout_multiplier": multiplier})
+        assert response.status_code == 200 and response.json()["case_timeout_multiplier"] == multiplier
+        assert client.get("/api/config").json()["case_timeout_multiplier"] == multiplier
+    for invalid in (0.1, 10):
+        assert client.put("/api/config", json={"case_timeout_multiplier": invalid}).status_code == 422
+    assert client.get("/api/config").json()["case_timeout_multiplier"] == 4.0
 
 
 def test_multi_agent_routes_and_config_never_return_key(api_client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -636,3 +651,128 @@ def test_lifespan_cancels_unfinished_diagnostic(tmp_path: Path) -> None:
             assert ws.receive_json()["event"] == "network.progress"
     with TestClient(app) as client:
         assert client.get(f"/api/diagnostics/{run_id}").json()["status"] == "cancelled"
+
+
+def _diagnostic_events(client: TestClient, run_id: str) -> list[dict[str, Any]]:
+    events = []
+    with client.websocket_connect(f"/ws/events?run_id={run_id}") as ws:
+        for _ in range(80):
+            event = ws.receive_json()
+            events.append(event)
+            if event["event"] == "run.completed":
+                return events
+    pytest.fail("Diagnostic did not emit run.completed")
+
+
+@pytest.mark.parametrize(("options", "high_effort"), [
+    ({"reasoning_effort": "low"}, "high"),
+    ({"reasoning_effort": "xhigh"}, "xhigh"),
+    ({"reasoning_effort": "high", "compare_high_effort": "MAX"}, "max"),
+])
+def test_effort_gradient_seeded_round_trip(
+    api_client, monkeypatch: pytest.MonkeyPatch, options: dict[str, str], high_effort: str,
+) -> None:
+    client, _, runner = api_client
+    scheduler = client.get("/api/suites/frontier").json()["cases"][2]
+    _, _, template = api_routes.SuiteLoader().export_template("json")
+    suite = json.loads(template)
+    suite.update(id="gradient-scheduler", cases=[scheduler], model_standards=[])
+    upload = client.post("/api/suites/import", files={"file": ("gradient.json", json.dumps(suite), "application/json")})
+    assert upload.status_code == 201, upload.text
+
+    prompts = []
+
+    async def execute(prompt, *_args, reasoning_effort=None, **_kwargs):
+        prompts.append((reasoning_effort, prompt))
+        return CodexTurnOutput(exit_code=0, agent_message="{}", reasoning_tokens=100, reasoning_duration_ms=1400)
+
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    start = client.post("/api/diagnostics/run", json={
+        "suite_id": suite["id"], "codex_model": "gpt-5.4", "run_network": False,
+        "effort_gradient_check": True, "seed": 712, **options,
+    })
+    assert start.status_code == 202
+    run_id = start.json()["run_id"]
+    events = _diagnostic_events(client, run_id)
+    phases = [event["payload"] for event in events if event["event"] == "effort_gradient.phase"]
+    assert phases == [
+        {"phase": "low", "effort": "low", "seed": 712},
+        {"phase": "high", "effort": high_effort, "seed": 712},
+    ]
+    assert [effort for effort, _ in prompts] == ["low", high_effort]
+    assert prompts[0][1] == prompts[1][1] and "{{schedule_tasks}}" not in prompts[0][1]
+
+    result = events[-1]["payload"]
+    assert result["status"] == "completed" and result["seed"] == result["benchmark_report"]["seed"] == 712
+    assert result["benchmark_report"]["reasoning_effort"] == high_effort
+    gradient = result["effort_gradient"]
+    assert (gradient["gradient_status"], gradient["low_effort"], gradient["high_effort"]) == (
+        "flat_warning", "low", high_effort,
+    )
+    assert result["sanity_result"]["effort_gradient"] == gradient
+    assert result["sanity_result"]["applied_standard"]["matched_effort"] == high_effort
+    assert client.get(f"/api/diagnostics/{run_id}").json() == result
+
+
+@pytest.mark.parametrize(("options", "error"), [
+    ({"suite_id": None, "effort_gradient_check": True}, "requires a benchmark suite"),
+    ({"effort_gradient_check": True, "compare_low_effort": "High", "compare_high_effort": "HIGH"}, "must differ"),
+    ({"compare_low_effort": "low;"}, "Invalid comparison reasoning effort"),
+    ({"compare_high_effort": ""}, "Invalid comparison reasoning effort"),
+    ({"effort_gradient_check": True, "agent_id": "claude_code", "codex_model": "claude-opus"},
+     "cannot set reasoning effort"),
+])
+def test_effort_gradient_rejects_invalid_requests(api_client, options: dict[str, Any], error: str) -> None:
+    client, _, runner = api_client
+    response = client.post("/api/diagnostics/run", json={"run_network": True, **options})
+    assert response.status_code == 422 and error in response.json()["detail"]
+    assert not runner.model_calls
+
+
+def test_effort_gradient_disabled_runs_one_round(api_client) -> None:
+    client, _, runner = api_client
+    start = client.post("/api/diagnostics/run", json={
+        "suite_id": "lite", "codex_model": "gpt-5.4", "reasoning_effort": "xhigh", "run_network": False,
+        "compare_low_effort": "minimal", "compare_high_effort": "max",
+    })
+    assert start.status_code == 202
+    events = _diagnostic_events(client, start.json()["run_id"])
+    assert not any(event["event"] == "effort_gradient.phase" for event in events)
+    assert events[-1]["payload"]["effort_gradient"] is None
+    expected_turns = len(client.get("/api/suites/lite").json()["cases"])
+    assert runner.model_calls == [("gpt-5.4", "xhigh")] * expected_turns
+
+
+@pytest.mark.parametrize("low_outcome", ["failed", "request-cancelled", "runner-cancelled"])
+def test_effort_gradient_does_not_start_high_after_failed_or_cancelled_low(
+    api_client, monkeypatch: pytest.MonkeyPatch, low_outcome: str,
+) -> None:
+    client, _, runner = api_client
+    started = Event()
+    efforts = []
+
+    async def execute(*_args, reasoning_effort=None, cancel_event=None, **_kwargs):
+        efforts.append(reasoning_effort)
+        started.set()
+        if low_outcome == "request-cancelled":
+            await cancel_event.wait()
+        if low_outcome != "failed":
+            return CodexTurnOutput(exit_code=0, cancelled=True)
+        return CodexTurnOutput(exit_code=1)
+
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    response = client.post("/api/diagnostics/run", json={
+        "suite_id": "lite", "effort_gradient_check": True, "run_network": False,
+        "compare_low_effort": "minimal", "compare_high_effort": "max",
+    })
+    assert response.status_code == 202
+    run_id = response.json()["run_id"]
+    if low_outcome == "request-cancelled":
+        assert started.wait(5)
+        assert client.post(f"/api/diagnostics/{run_id}/cancel").status_code == 202
+    events = _diagnostic_events(client, run_id)
+    assert [event["payload"]["phase"] for event in events if event["event"] == "effort_gradient.phase"] == ["low"]
+    assert set(efforts) == {"minimal"}
+    result = events[-1]["payload"]
+    assert result["status"] == ("failed" if low_outcome == "failed" else "cancelled")
+    assert result["benchmark_report"] is None and result["effort_gradient"] is None

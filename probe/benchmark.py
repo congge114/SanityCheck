@@ -20,6 +20,18 @@ from probe.suite_loader import SuiteLoader
 from probe.validators import ValidationContext, evaluate_case_validators
 
 
+def _effective_case_budgets(
+    case: BenchmarkCase, reasoning_effort: str | None, timeout_multiplier: float,
+) -> tuple[float, float, float]:
+    """Return the per-turn, combined model, and local validation budgets in seconds."""
+    base = float(case.timeout_sec)
+    efforts = {"low": 1.0, "minimal": 1.0, "none": 1.0, "high": 1.6, "xhigh": 2.0, "max": 2.0, "ultra": 2.0}
+    factor = efforts.get((reasoning_effort or "").lower(), 1.25) if base >= 10 else 1.0
+    per_turn = min(600.0, base * factor * timeout_multiplier)
+    llm_budget = min(900.0, per_turn * (1.0 + 0.75 * len(case.follow_up_turns)))
+    return per_turn, llm_budget, 45.0 if base >= 10 else max(5.0, base)
+
+
 def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
     event_type = event.get("type")
     if not isinstance(event_type, str):
@@ -54,12 +66,14 @@ class BenchmarkEngine:
     def __init__(
         self, codex_runner: BaseAgentRunner, suite_loader: SuiteLoader, event_bus: EventBus,
         *, secrets: tuple[str, ...] = (), judge_evaluator: LLMJudgeEvaluator | None = None,
+        timeout_multiplier: float = 1.0,
     ) -> None:
         self.codex_runner = codex_runner
         self.suite_loader = suite_loader
         self.event_bus = event_bus
         self.secrets = secrets
         self.judge_evaluator = judge_evaluator
+        self.timeout_multiplier = timeout_multiplier
 
     async def run_suite(
         self, suite: BenchmarkSuite, run_id: str, codex_model: str | None = None,
@@ -126,6 +140,12 @@ class BenchmarkEngine:
     ) -> CaseResult:
         result = CaseResult(case_id=case.id, title=case.title, category=case.category, status="error", turns_count=0)
         started = perf_counter()
+        per_turn, llm_budget, validation_grace = _effective_case_budgets(
+            case, reasoning_effort, self.timeout_multiplier,
+        )
+        total_turns = 1 + len(case.follow_up_turns)
+        turn, turn_budget = 1, per_turn
+        validating = False
         options = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
         secret_pattern: re.Pattern[str] | None = None
 
@@ -133,8 +153,16 @@ class BenchmarkEngine:
             value = redact_secrets(value, self.secrets)
             return _redact_captcha_codes(value, secret_pattern) if secret_pattern is not None else value
 
+        def mark_model_timeout() -> None:
+            result.status = "timeout"
+            result.error_message = (
+                f"第 {turn}/{total_turns} 轮模型响应超时"
+                f"（上限 {round(turn_budget, 1):g}s，可在偏好设置调大超时倍率）"
+                if turn_budget > 0 else f"第 {turn}/{total_turns} 轮未开始，模型总预算已用尽（{llm_budget:g}s）"
+            )
+
         async def run() -> None:
-            nonlocal secret_pattern
+            nonlocal secret_pattern, turn, turn_budget, validating
             async with SandboxContext(case.fixtures) as sandbox:
                 image_paths: list[Path] = []
                 dynamic_secrets: dict[str, str] = {}
@@ -153,9 +181,14 @@ class BenchmarkEngine:
                 sandbox_mode = "read-only" if image_paths else case.sandbox_mode
 
                 output: CodexTurnOutput | None = None
+                llm_deadline = perf_counter() + llm_budget
                 for turn, prompt in enumerate([case.prompt, *case.follow_up_turns], start=1):
                     if turn > 1 and not result.codex_thread_id:
                         result.error_message = "Codex did not report a thread ID for follow-up"
+                        return
+                    turn_budget = min(per_turn, llm_deadline - perf_counter())
+                    if turn_budget <= 0:
+                        mark_model_timeout()
                         return
 
                     async def on_event(event: dict[str, Any]) -> None:
@@ -168,12 +201,15 @@ class BenchmarkEngine:
 
                     turn_options = {**options, "image_paths": image_paths} if turn == 1 and image_paths else options
                     result.turns_count += 1
-                    output = await self.codex_runner.execute_turn(
-                        prompt, sandbox.sandbox_dir, sandbox_mode, codex_model=codex_model,
-                        thread_id=result.codex_thread_id, cancel_event=cancel_event,
-                        timeout_sec=max(0, case.timeout_sec - (perf_counter() - started)), on_event=on_event,
-                        **turn_options,
-                    )
+                    try:
+                        output = await self.codex_runner.execute_turn(
+                            prompt, sandbox.sandbox_dir, sandbox_mode, codex_model=codex_model,
+                            thread_id=result.codex_thread_id, cancel_event=cancel_event,
+                            timeout_sec=turn_budget, on_event=on_event, **turn_options,
+                        )
+                    except TimeoutError:
+                        mark_model_timeout()
+                        return
                     result.codex_thread_id = output.thread_id or result.codex_thread_id
                     result.input_tokens += output.input_tokens
                     result.cached_input_tokens += output.cached_input_tokens
@@ -187,8 +223,7 @@ class BenchmarkEngine:
                         result.status = "cancelled"
                         return
                     if output.timed_out:
-                        result.status = "timeout"
-                        result.error_message = "Codex turn timed out"
+                        mark_model_timeout()
                         return
                     if output.exit_code != 0 or output.failed:
                         error = redact(output.stderr.strip())
@@ -196,10 +231,11 @@ class BenchmarkEngine:
                         return
 
                 assert output is not None
+                validating = True
                 ctx = ValidationContext(
                     sandbox.sandbox_dir, sandbox.initial_hashes, output.agent_message, output.raw_stdout,
                     dynamic_secrets=dynamic_secrets,
-                    judge_evaluator=self.judge_evaluator, judge_deadline=started + case.timeout_sec,
+                    judge_evaluator=self.judge_evaluator, judge_deadline=perf_counter() + validation_grace,
                 )
                 result.score, passed, result.validator_results = await evaluate_case_validators(case.validators, ctx)
                 for validation in result.validator_results:
@@ -216,15 +252,17 @@ class BenchmarkEngine:
         try:
             done, _ = await asyncio.wait(
                 {task, cancel} if cancel is not None else {task},
-                timeout=case.timeout_sec, return_when=asyncio.FIRST_COMPLETED,
+                timeout=llm_budget + validation_grace, return_when=asyncio.FIRST_COMPLETED,
             )
             if task in done:
                 await task
             elif cancel is not None and cancel in done:
                 result.status = "cancelled"
+            elif validating:
+                result.status = "error"
+                result.error_message = "模型已完成回答，本地判分超过整题安全时限"
             else:
-                result.status = "timeout"
-                result.error_message = "Benchmark case timed out"
+                mark_model_timeout()
         except Exception as exc:
             result.status = "error"
             result.error_message = redact(str(exc) or type(exc).__name__)

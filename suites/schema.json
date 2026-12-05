@@ -468,6 +468,120 @@
       "type": "object",
       "additionalProperties": false
     },
+    "ModelStandardRule": {
+      "additionalProperties": false,
+      "properties": {
+        "model_pattern": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Model Pattern",
+          "type": "string"
+        },
+        "effort": {
+          "default": "*",
+          "title": "Effort",
+          "type": "string",
+          "pattern": "^(?:\\*|[lL][oO][wW]|[mM][eE][dD][iI][uU][mM]|[hH][iI][gG][hH]|[xX][hH][iI][gG][hH]|[mM][aA][xX]|[mM][iI][nN][iI][mM][aA][lL]|[nN][oO][nN][eE])(?![\\s\\S])"
+        },
+        "label": {
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "correctness_pass": {
+          "default": 80.0,
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Correctness Pass",
+          "type": "number"
+        },
+        "correctness_full": {
+          "default": 90.0,
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Correctness Full",
+          "type": "number"
+        },
+        "discipline_pass": {
+          "default": 85.0,
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Discipline Pass",
+          "type": "number"
+        },
+        "craft_pass": {
+          "default": 75.0,
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Craft Pass",
+          "type": "number"
+        },
+        "reasoning_telemetry_mode": {
+          "default": "tokens_and_duration",
+          "enum": [
+            "tokens_and_duration",
+            "duration_or_density",
+            "none"
+          ],
+          "title": "Reasoning Telemetry Mode",
+          "type": "string"
+        },
+        "min_reasoning_tokens": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Min Reasoning Tokens",
+          "type": "integer"
+        },
+        "min_reasoning_duration_ms": {
+          "default": 0,
+          "maximum": 300000,
+          "minimum": 0,
+          "title": "Min Reasoning Duration Ms",
+          "type": "integer"
+        },
+        "fast_downgrade_ratio": {
+          "default": 0.45,
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "title": "Fast Downgrade Ratio",
+          "type": "number"
+        },
+        "slow_ratio_threshold": {
+          "default": 1.45,
+          "maximum": 5.0,
+          "minimum": 1.0,
+          "title": "Slow Ratio Threshold",
+          "type": "number"
+        },
+        "recommended_tier": {
+          "anyOf": [
+            {
+              "enum": [
+                "lite",
+                "standard",
+                "deep",
+                "frontier",
+                "ultra"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recommended Tier"
+        }
+      },
+      "required": [
+        "model_pattern",
+        "label"
+      ],
+      "title": "ModelStandardRule",
+      "type": "object"
+    },
     "SuiteMetadata": {
       "properties": {
         "estimated_tokens": {
@@ -708,6 +822,7 @@
         "lite",
         "standard",
         "deep",
+        "frontier",
         "ultra",
         "custom"
       ],
@@ -738,6 +853,13 @@
     },
     "metadata": {
       "$ref": "#/$defs/SuiteMetadata"
+    },
+    "model_standards": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/ModelStandardRule"
+      }
     },
     "cases": {
       "items": {

@@ -12,7 +12,7 @@ from core.models import (
     BenchmarkReport, CaseResult, FormatCheckConfig, FormatValidatorSpec, LlmJudgeConfig,
     LlmJudgeValidatorSpec, ProxyDetectResult, RoutingMode, RubricItem, UnitTestConfig, UnitTestValidatorSpec,
 )
-from core.profiles import resolve_model_profile
+from core.profiles import resolve_model_profile, resolve_model_standard
 from core.scorer import SanityScorer
 from probe.llm_judge import LLMJudgeEvaluator
 from probe.validators import ValidationContext, evaluate_case_validators
@@ -44,6 +44,14 @@ _FORMAT = FormatValidatorSpec(
 ])
 def test_auto_profiles(model: str, effort: str | None, expected: str) -> None:
     assert resolve_model_profile("auto", "codex", model, effort).id == expected
+
+
+def test_standard_resolution_preserves_legacy_profile_defaults() -> None:
+    legacy = resolve_model_profile("auto", "codex", "gpt-5.4", "high")
+    tuned, applied = resolve_model_standard("auto", "codex", "gpt-5.4", "high")
+    assert tuned.bench_pass_threshold == applied.correctness_pass == 85
+    assert legacy.bench_pass_threshold == 80
+    assert resolve_model_profile("auto", "codex", "gpt-5.4", "high") is legacy
 
 
 def test_profiles_treat_the_same_fast_result_differently() -> None:

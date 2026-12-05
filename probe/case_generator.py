@@ -69,9 +69,75 @@ def _dag(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _schedule_state(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    count = _int_param(params, "task_count", rng.randint(6, 8), 6, 8)
+    capacity = rng.randint(4, 8)
+    names = [f"J{number}" for number in rng.sample(range(100, 10_000), count)]
+    tasks = {}
+    for index, name in enumerate(names):
+        dependencies = (
+            [names[0]] if index == 2 else [names[2]] if index == 3 else
+            rng.sample([names[j] for j in (0, 1, *range(4, index))], rng.randint(1, 2)) if index >= 4 else []
+        )
+        tasks[name] = {
+            "priority": 9 if index == 0 else rng.randint(1, 8),
+            "resources": rng.randint(1, capacity - 1),
+            "ticks": rng.randint(3, 5) if index == 0 else rng.randint(1, 4),
+            "dependencies": dependencies,
+        }
+    events = [[1, "preempt", names[0]], [2, "cancel", names[2]]]
+    remaining = {name: task["ticks"] for name, task in tasks.items()}
+    running: set[str] = set()
+    completed: list[str] = []
+    cancelled: set[str] = set()
+    peak = tick = 0
+    priority_order = sorted(tasks, key=lambda name: (-tasks[name]["priority"], name))
+    while remaining:
+        paused: set[str] = set()
+        for when, operation, target in events:
+            if when != tick or target not in remaining:
+                continue
+            if operation == "preempt":
+                if target in running:
+                    running.remove(target)
+                    remaining[target] = tasks[target]["ticks"]
+                    paused.add(target)
+            else:
+                cancelled.add(target)
+                # Dependencies point only to tasks declared earlier, so one pass propagates cancellation.
+                for name, task in tasks.items():
+                    if name in remaining and cancelled.intersection(task["dependencies"]):
+                        cancelled.add(name)
+                for name in cancelled:
+                    remaining.pop(name, None)
+                    running.discard(name)
+
+        usage = sum(tasks[name]["resources"] for name in running)
+        done = set(completed)
+        for name in priority_order:
+            task = tasks[name]
+            if (name in remaining and name not in running and name not in paused
+                    and done.issuperset(task["dependencies"]) and usage + task["resources"] <= capacity):
+                running.add(name)
+                usage += task["resources"]
+        peak = max(peak, usage)
+        for name in sorted(running):
+            remaining[name] -= 1
+            if remaining[name] == 0:
+                running.remove(name)
+                del remaining[name]
+                completed.append(name)
+        tick += 1
+    return {
+        "schedule_capacity": capacity, "schedule_tasks": tasks, "schedule_events": events,
+        "completed_order": completed, "cancelled_tasks": sorted(cancelled), "resource_peak": peak,
+    }
+
+
 GENERATOR_REGISTRY: dict[str, Callable[[random.Random, dict[str, Any]], dict[str, Any]]] = {
     "ledger_matrix_v1": _ledger,
     "dag_params_v1": _dag,
+    "schedule_state_v1": _schedule_state,
 }
 
 

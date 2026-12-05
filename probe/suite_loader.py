@@ -20,7 +20,7 @@ from core.paths import get_builtin_suites_dir, get_custom_suites_dir, get_suites
 from probe.case_generator import CaseTemplateEngine
 from probe.codex_runner import case_path_parts, safe_resolve_under_sandbox, sandbox_path_parts
 
-_BUILTINS = ("lite", "standard", "deep", "ultra")
+_BUILTINS = ("lite", "standard", "deep", "frontier", "ultra")
 _RESERVED = {*_BUILTINS, "template"}
 _EXTENSIONS = {".yaml", ".yml", ".json"}
 _MAX_BYTES = 2 * 1024 * 1024
@@ -181,6 +181,8 @@ class SuiteLoader:
                 for error in errors for leaf in most_specific(error)
             ])
         try:
+            # Pydantic checks model-standard glob syntax and cross-field thresholds.
+            # Preserve the rule index and field name in import errors.
             suite = BenchmarkSuite.model_validate(data)
         except ValidationError as exc:
             raise SuiteValidationError([

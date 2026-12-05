@@ -87,6 +87,8 @@ class StorageManager:
                 "seed": "INTEGER",
                 "reasoning_effort": "TEXT", "total_reasoning_tokens": "INTEGER DEFAULT 0",
                 "median_reasoning_duration_ms": "REAL", "reasoning_bypass_count": "INTEGER DEFAULT 0",
+                "standard_label": "TEXT", "dimensions_json": "TEXT",
+                "effort_gradient_status": "TEXT",
             },
             "case_results": {
                 "reasoning_tokens": "INTEGER DEFAULT 0", "reasoning_duration_ms": "REAL DEFAULT 0",
@@ -124,6 +126,10 @@ class StorageManager:
             "total_reasoning_tokens": 0,
             "median_reasoning_duration_ms": None,
             "reasoning_bypass_count": 0,
+            "standard_label": scores.applied_standard.label if scores and scores.applied_standard else None,
+            "effort_gradient_status": record.effort_gradient.gradient_status if record.effort_gradient else None,
+            "dimensions_json": json.dumps([dimension.model_dump(mode="json") for dimension in scores.dimensions],
+                                          ensure_ascii=False) if scores else None,
         }
         if benchmark is not None:
             values.update(
@@ -144,12 +150,14 @@ class StorageManager:
                     run_id, status, started_at, completed_at, suite_id, tier, codex_model,
                     sanity_score, ip_score, bench_score, latency_score, median_case_duration_ms,
                     attribution_code, payload_json, reasoning_effort, total_reasoning_tokens,
-                    median_reasoning_duration_ms, reasoning_bypass_count, agent_id, seed
+                    median_reasoning_duration_ms, reasoning_bypass_count, agent_id, seed,
+                    standard_label, dimensions_json, effort_gradient_status
                 ) VALUES (
                     :run_id, :status, :started_at, :completed_at, :suite_id, :tier, :codex_model,
                     :sanity_score, :ip_score, :bench_score, :latency_score, :median_case_duration_ms,
                     :attribution_code, :payload_json, :reasoning_effort, :total_reasoning_tokens,
-                    :median_reasoning_duration_ms, :reasoning_bypass_count, :agent_id, :seed
+                    :median_reasoning_duration_ms, :reasoning_bypass_count, :agent_id, :seed,
+                    :standard_label, :dimensions_json, :effort_gradient_status
                 )
                 ON CONFLICT(run_id) DO UPDATE SET
                     status=excluded.status, started_at=excluded.started_at,
@@ -162,7 +170,8 @@ class StorageManager:
                     reasoning_effort=excluded.reasoning_effort, total_reasoning_tokens=excluded.total_reasoning_tokens,
                     median_reasoning_duration_ms=excluded.median_reasoning_duration_ms,
                     reasoning_bypass_count=excluded.reasoning_bypass_count, agent_id=excluded.agent_id,
-                    seed=excluded.seed
+                    seed=excluded.seed, standard_label=excluded.standard_label,
+                    dimensions_json=excluded.dimensions_json, effort_gradient_status=excluded.effort_gradient_status
             """, values)
             await db.execute("DELETE FROM case_results WHERE run_id = ?", (record.run_id,))
             await db.executemany("""

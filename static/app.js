@@ -35,6 +35,7 @@ const TIERS = {
     lite: ["Lite", "快速检查输出与基础算法"],
     standard: ["Standard", "评测结构化推理、修复与工具调用"],
     deep: ["Deep", "覆盖不变量、压力测试与多轮约束"],
+    frontier: ["Frontier", "旗舰分水岭：约束审计与动态调度"],
     ultra: ["Ultra", "参数化账本、并发、增量图与三轮约束"],
     custom: ["Custom", "自定义题库"],
 };
@@ -43,6 +44,7 @@ const CAPS = {
     BENCHMARK_BELOW_60: "算力低于 60，指数封顶 72",
     API_GATEWAY_BLOCKED: "API 网关受限，指数封顶 45",
     REASONING_BYPASS_WARNING: "疑似跳过思考，指数封顶 78",
+    EFFORT_GRADIENT_FLAT: "推理梯度异常，指数封顶 76",
     BENCHMARK_BELOW_35: "算力低于 35，指数封顶 55",
     BENCHMARK_BELOW_55: "算力低于 55，指数封顶 72",
 };
@@ -57,7 +59,7 @@ const COMPARISON_METRICS = [
 ];
 const SECTIONS = { system: "系统", network: "网络", benchmark: "评测", codex: "Codex", sniffer: "嗅探" };
 const DEFAULT_SETTINGS = {
-    proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true,
+    proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true, case_timeout_multiplier: 1,
     sniffer_upstream_url: "https://api.openai.com/v1", sniffer_port: 18921,
     default_agent: "codex", claude_binary: null, gemini_binary: null,
     openai_api_base_url: "https://api.openai.com/v1", openai_api_key_env: "OPENAI_API_KEY", openai_api_key_set: false,
@@ -69,6 +71,16 @@ const BACKOFF = [1000, 2000, 4000, 10000];
 const MANUAL_MODEL = "@manual";
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.:\/-]{0,127}$/;
 const COMMON_EFFORTS = ["low", "medium", "high", "xhigh"];
+const HIGH_EFFORTS = ["high", "xhigh", "max", "ultra"];
+const DIMENSION_STATES = {
+    full: ["满血", "good"], pass: ["达标", "info"], degraded: ["疑似降智", "bad"], na: ["不适用", "dim"],
+};
+const GRADIENT_STATES = {
+    healthy: ["梯度正常", "good"], flat_warning: ["疑似假高强度", "bad"],
+    inverted: ["高强度倒挂", "bad"], inconclusive: ["触顶待复测", "warn"],
+};
+const STANDARD_SOURCES = { suite: "题库自定义标准", builtin: "内置模型标准", profile: "评判画像标准" };
+const TELEMETRY_MODES = { tokens_and_duration: "Token 与耗时", duration_or_density: "耗时或事件密度", none: "不要求遥测" };
 
 document.addEventListener("DOMContentLoaded", () => {
     if (!window.Alpine) document.getElementById("cdn-error").hidden = false;
@@ -123,6 +135,10 @@ window.sanityDashboard = function () {
     let selectionEpoch = 0;
     let chart = null;
     let animation = null;
+    let radar = null;
+    let radarAnimation = null;
+    let standardTimer = null;
+    let standardRequest = null;
     let logId = 0;
     let disposed = false;
 
@@ -132,6 +148,8 @@ window.sanityDashboard = function () {
         profiles: [], modelProfile: "auto", judgeOverride: null, clearJudgeKey: false, judgeTest: null, testingJudge: false,
         codexModels: [], detectedModel: null, detectedEffort: null, refreshingModels: false,
         selectedModel: "", manualModel: "", reasoningEffort: "",
+        standardPreview: null, standardPending: false, standardUnavailable: false,
+        effortGradientCheck: false, compareLowEffort: "low", compareHighEffort: "",
         seedInput: "",
         suites: [], selectedSuite: "standard", suiteDetails: Object.create(null), suiteError: "", suiteNotice: "",
         importErrors: [], uploading: false, dragging: false, pendingDelete: null,
@@ -152,6 +170,8 @@ window.sanityDashboard = function () {
             this.$watch("sessionPoisoning", suspected => {
                 if (suspected) this.refreshAuthStatus();
             });
+            this.$watch("standardQuery", query => this.queueStandard(query));
+            this.$watch("dimensions", () => this.queueRadar());
             this.connectFeed("global");
             this.refreshHealth();
             this.refreshSniffer(true);
@@ -180,7 +200,11 @@ window.sanityDashboard = function () {
             this.closeFeed("global");
             this.closeFeed("run");
             if (animation !== null) cancelAnimationFrame(animation);
+            if (radarAnimation !== null) cancelAnimationFrame(radarAnimation);
+            window.clearTimeout(standardTimer);
+            standardRequest?.abort();
             chart?.destroy();
+            radar?.destroy();
         },
 
         get record() { return this.viewMode === "history" ? this.historicalRecord : this.liveRecord; },
@@ -189,6 +213,34 @@ window.sanityDashboard = function () {
         },
         get ip() { return this.network?.ippure; },
         get score() { return this.record?.sanity_result; },
+        get dimensions() { return this.score?.dimensions ?? []; },
+        get appliedStandard() { return this.score?.applied_standard; },
+        get effortGradient() { return this.record?.effort_gradient ?? this.score?.effort_gradient; },
+        get gradientAvailable() { return Boolean(this.currentSuite && this.supportsReasoning && !this.probing); },
+        get gradientEnabled() { return this.gradientAvailable && this.effortGradientCheck; },
+        get gradientEffortOptions() {
+            return [...new Set([...COMMON_EFFORTS, "max", ...this.effortOptions])];
+        },
+        get gradientHighDefault() {
+            return HIGH_EFFORTS.includes(this.reasoningEffort) && this.reasoningEffort !== this.compareLowEffort
+                ? this.reasoningEffort : "high";
+        },
+        get gradientHigh() { return this.compareHighEffort || this.gradientHighDefault; },
+        get gradientValid() { return !this.gradientEnabled || this.compareLowEffort !== this.gradientHigh; },
+        get standardQuery() {
+            if (!this.currentSuite || !this.modelValid || !this.gradientValid) return null;
+            const params = new URLSearchParams({
+                agent_id: this.agent, profile_id: this.modelProfile, suite_id: this.currentSuite.id,
+            });
+            const model = this.effectiveModel ?? (this.agent === "openai_api" ? "gpt-4o" : null);
+            const effort = this.supportsReasoning && (this.gradientEnabled ? this.gradientHigh : (
+                this.reasoningEffort || (this.agent === "codex" && this.effectiveModel === this.detectedModel
+                    ? this.detectedEffort : null)
+            ));
+            if (model) params.set("model", model);
+            if (effort) params.set("reasoning_effort", effort);
+            return params.toString();
+        },
         get judgeOn() { return this.judgeOverride ?? this.config.judge_enabled; },
         get runSeed() { return this.record?.seed ?? this.record?.benchmark_report?.seed ?? null; },
         get seedValid() {
@@ -328,6 +380,12 @@ window.sanityDashboard = function () {
         pct(value) { return Number.isFinite(value) ? `${Math.round(value * 100)}%` : "—"; },
         ms(value) { return Number.isFinite(value) ? `${Math.round(value)} ms` : "—"; },
         count(value) { return Number.isFinite(value) ? new Intl.NumberFormat("zh-CN").format(value) : "—"; },
+        ratio(value) { return Number.isFinite(value) ? `${this.fmt(value, 2)}×` : "—"; },
+        signedScore(value) { return Number.isFinite(value) ? `${value > 0 ? "+" : ""}${this.fmt(value, 1)}` : "—"; },
+        dimensionState(status) { return DIMENSION_STATES[status] ?? DIMENSION_STATES.na; },
+        gradientState(status) { return GRADIENT_STATES[status] ?? GRADIENT_STATES.inconclusive; },
+        standardSource(source) { return STANDARD_SOURCES[source] ?? "—"; },
+        telemetryLabel(mode) { return TELEMETRY_MODES[mode] ?? mode; },
         time(date, showDate = false) { return shortTime(date, showDate); },
         tierName(tier) { return TIERS[tier]?.[0] ?? (tier === "network" ? "纯网络" : "自定义"); },
         suiteHint(suite) { return suite.is_builtin ? TIERS[suite.tier]?.[1] : suite.description; },
@@ -553,6 +611,7 @@ window.sanityDashboard = function () {
                 }
                 draft.sniffer_upstream_url = String(draft.sniffer_upstream_url).trim();
                 draft.sniffer_port = Number(draft.sniffer_port);
+                draft.case_timeout_multiplier = Number(draft.case_timeout_multiplier);
                 draft.openai_api_base_url = String(draft.openai_api_base_url).trim();
                 draft.openai_api_key_env = String(draft.openai_api_key_env).trim();
                 draft.openai_api_key = this.clearApiKey ? "" : String(draft.openai_api_key ?? "").trim() || null;
@@ -585,6 +644,30 @@ window.sanityDashboard = function () {
         selectSuite(id) {
             this.selectedSuite = id;
             this.loadBaseline();
+        },
+        queueStandard(query) {
+            window.clearTimeout(standardTimer);
+            standardRequest?.abort();
+            this.standardPreview = null;
+            this.standardUnavailable = false;
+            this.standardPending = Boolean(query);
+            if (!query) return;
+            standardTimer = window.setTimeout(async () => {
+                const request = new AbortController();
+                standardRequest = request;
+                try {
+                    const response = await api(`/api/standards?${query}`, { signal: request.signal });
+                    if (!request.signal.aborted && query === this.standardQuery) {
+                        this.standardPreview = response.resolved;
+                        this.standardUnavailable = !response.resolved;
+                    }
+                } catch {
+                    if (!request.signal.aborted && query === this.standardQuery) this.standardUnavailable = true;
+                } finally {
+                    if (standardRequest === request) standardRequest = null;
+                    if (!request.signal.aborted && query === this.standardQuery) this.standardPending = false;
+                }
+            }, 250);
         },
         async loadBaseline() {
             const epoch = ++baselineEpoch;
@@ -677,7 +760,7 @@ window.sanityDashboard = function () {
 
         async startRun() {
             if (this.activeId) return this.cancelRun();
-            if (this.starting || this.probing || !this.selectedSuite || !this.modelValid || !this.seedValid) return;
+            if (this.starting || this.probing || !this.currentSuite || !this.modelValid || !this.seedValid || !this.gradientValid) return;
             this.starting = true;
             this.notice = null;
             try {
@@ -686,6 +769,10 @@ window.sanityDashboard = function () {
                     reasoning_effort: this.supportsReasoning ? this.reasoningEffort || null : null,
                     seed: this.seedInput ? Number(this.seedInput) : null,
                     model_profile: this.modelProfile, enable_judge: this.judgeOverride,
+                    effort_gradient_check: this.gradientEnabled,
+                    ...(this.gradientEnabled && {
+                        compare_low_effort: this.compareLowEffort, compare_high_effort: this.gradientHigh,
+                    }),
                     run_network: true, force_refresh: this.forceRefresh,
                 }));
                 if (this.activeId !== record.run_id) this.attachRun(record.run_id, record);
@@ -833,6 +920,11 @@ window.sanityDashboard = function () {
                 case "network.completed":
                     if (feed === "run" || !this.activeId) this.liveNetwork = payload;
                     this.addLog("network", `测量完成 · IPPure ${this.fmt(payload.ippure?.purity_score, 1)}%`, timestamp);
+                    break;
+                case "effort_gradient.phase":
+                    this.progress = null;
+                    this.liveCases = [];
+                    this.addLog("benchmark", `正在执行双强度梯度校验：${payload.phase === "low" ? "第一轮" : "第二轮"} (${payload.effort})`, timestamp);
                     break;
                 case "benchmark.case_started":
                     this.progress = payload;
@@ -1007,6 +1099,65 @@ window.sanityDashboard = function () {
             } finally {
                 this.comparing = false;
             }
+        },
+        queueRadar() {
+            this.$nextTick(() => {
+                if (disposed) return;
+                if (radarAnimation !== null) cancelAnimationFrame(radarAnimation);
+                radarAnimation = requestAnimationFrame(() => {
+                    radarAnimation = null;
+                    this.drawRadar();
+                });
+            });
+        },
+        drawRadar() {
+            radar?.destroy();
+            radar = null;
+            const canvas = this.$refs.dimensionRadar;
+            const dimensions = this.dimensions;
+            if (!window.Chart || !canvas || !dimensions.length) return;
+            const unmeasured = dimension => dimension.status === "na" || dimension.score == null;
+            radar = new Chart(canvas, {
+                type: "radar",
+                data: {
+                    labels: dimensions.map(dimension => unmeasured(dimension)
+                        ? [dimension.label, dimension.status === "na" ? "不适用" : "未测量"] : dimension.label),
+                    datasets: [
+                        {
+                            label: "本次实测", data: dimensions.map(dimension =>
+                                unmeasured(dimension) ? dimension.pass_target : dimension.score),
+                            borderColor: "#4f5bd5", backgroundColor: "rgba(79, 91, 213, 0.17)", fill: true,
+                            pointBackgroundColor: dimensions.map(dimension => unmeasured(dimension) ? "#cbd5e1" : "#4f5bd5"),
+                            pointBorderColor: "#fff", pointRadius: 3, borderWidth: 2,
+                        },
+                        {
+                            label: "当前模型×强度达标线", data: dimensions.map(dimension => dimension.pass_target),
+                            borderColor: "#64748b", borderDash: [5, 4], pointRadius: 0, borderWidth: 1.5, fill: false,
+                        },
+                    ],
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false, animation: false,
+                    interaction: { mode: "index", intersect: false },
+                    scales: {
+                        r: {
+                            min: 0, max: 100, ticks: { display: false, stepSize: 25 },
+                            grid: { color: "rgba(79, 91, 213, 0.18)" }, angleLines: { color: "rgba(15, 23, 42, 0.10)" },
+                            pointLabels: { color: context => unmeasured(dimensions[context.index]) ? "#64748b" : "#334155",
+                                font: { size: 11 } },
+                        },
+                    },
+                    plugins: {
+                        legend: { display: false },
+                        tooltip: { callbacks: { label: context => {
+                            const dimension = dimensions[context.dataIndex];
+                            return context.datasetIndex === 0 && unmeasured(dimension)
+                                ? `本次实测：${dimension.status === "na" ? "不适用" : "未测量"}`
+                                : `${context.dataset.label}：${this.fmt(context.raw, 1)}`;
+                        } } },
+                    },
+                },
+            });
         },
         queueChart() {
             if (animation !== null) cancelAnimationFrame(animation);

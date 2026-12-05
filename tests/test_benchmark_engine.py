@@ -14,19 +14,108 @@ import yaml
 
 from core.events import EventBus
 from core.models import SandboxStateConfig, SandboxStateValidatorSpec, VisionCaptchaValidatorSpec
-from probe import captcha_gen
-from probe.benchmark import BenchmarkEngine, _codex_event_preview
+from probe import benchmark as benchmark_module, captcha_gen
+from probe.benchmark import BenchmarkEngine, _codex_event_preview, _effective_case_budgets
 from probe.codex_runner import (
     CodexCLIInfo, CodexRunner, CodexTurnOutput, SandboxContext, _consume_event, snapshot_hashes,
 )
 from probe.suite_loader import SuiteLoader, SuiteValidationError
 
 
+@pytest.mark.parametrize(("effort", "timeout", "turns", "multiplier", "expected"), [
+    ("low", 100, 1, 1.0, (100, 100, 45)),
+    ("minimal", 100, 1, 1.0, (100, 100, 45)),
+    ("none", 100, 1, 1.0, (100, 100, 45)),
+    (None, 100, 1, 1.0, (125, 125, 45)),
+    ("medium", 100, 2, 1.0, (125, 218.75, 45)),
+    ("high", 100, 2, 1.5, (240, 420, 45)),
+    ("xhigh", 100, 3, 1.0, (200, 500, 45)),
+    ("max", 100, 3, 0.5, (100, 250, 45)),
+    ("ultra", 100, 3, 4.0, (600, 900, 45)),
+    ("xhigh", 1, 2, 1.0, (1, 1.75, 5)),
+    ("high", 5, 1, 2.0, (10, 10, 5)),
+    ("medium", 9, 3, 1.0, (9, 22.5, 9)),
+])
+def test_effective_case_budgets(
+    effort: str | None, timeout: int, turns: int, multiplier: float,
+    expected: tuple[float, float, float], tmp_data_dir: Path,
+) -> None:
+    case = SuiteLoader().get_suite("lite").cases[0]
+    case.timeout_sec = timeout
+    case.follow_up_turns = ["继续"] * (turns - 1)
+    assert _effective_case_budgets(case, effort, multiplier) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_times_out", [False, True])
+async def test_follow_up_receives_remaining_independent_turn_budget(
+    tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch, second_times_out: bool,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = suite.cases[:1]
+    case = suite.cases[0]
+    case.timeout_sec = 100
+    case.follow_up_turns = ["续轮"]
+    clock = 10.0
+    limits = []
+
+    async def execute(*args, timeout_sec: float, **kwargs) -> CodexTurnOutput:
+        nonlocal clock
+        limits.append(timeout_sec)
+        if len(limits) == 1:
+            clock += 95
+        return CodexTurnOutput(
+            exit_code=0, thread_id="thread", input_tokens=12, reasoning_tokens=21,
+            reasoning_duration_ms=200, timed_out=len(limits) == 2 and second_times_out,
+        )
+
+    monkeypatch.setattr(benchmark_module, "perf_counter", lambda: clock)
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    evaluate = AsyncMock(return_value=(100.0, True, []))
+    monkeypatch.setattr(benchmark_module, "evaluate_case_validators", evaluate)
+    report = await BenchmarkEngine(runner, loader, event_bus).run_suite(suite, "multiturn", reasoning_effort="low")
+    result, = report.case_results
+    assert limits == [100, 80] and result.turns_count == 2
+    assert (result.input_tokens, result.reasoning_tokens, result.reasoning_duration_ms) == (24, 42, 400)
+    if second_times_out:
+        assert result.status == "timeout" and "第 2/2 轮模型响应超时（上限 80s" in result.error_message
+        evaluate.assert_not_awaited()
+    else:
+        assert result.status == "passed"
+        evaluate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_local_validation_outlives_case_model_budget(
+    tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = suite.cases[:1]
+    suite.cases[0].timeout_sec = 1
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    monkeypatch.setattr(runner, "execute_turn", AsyncMock(return_value=CodexTurnOutput(exit_code=0, output_tokens=9)))
+
+    async def evaluate(specs, ctx):
+        assert ctx.judge_deadline - perf_counter() == pytest.approx(5, abs=0.1)
+        await asyncio.sleep(1.1)
+        return 100.0, True, []
+
+    monkeypatch.setattr(benchmark_module, "evaluate_case_validators", evaluate)
+    report = await BenchmarkEngine(runner, loader, event_bus).run_suite(suite, "validation", reasoning_effort="xhigh")
+    case, = report.case_results
+    assert case.status == "passed" and case.output_tokens == 9 and case.duration_ms >= 1000
+
+
 def test_builtin_suites_and_template(tmp_data_dir: Path) -> None:
     loader = SuiteLoader()
     suites = loader.list_all_suites()
     assert [(suite.id, len(suite.cases), suite.metadata.detection_confidence) for suite in suites] == [
-        ("lite", 3, 0.78), ("standard", 5, 0.91), ("deep", 9, 0.97), ("ultra", 5, 0.99),
+        ("lite", 3, 0.78), ("standard", 5, 0.91), ("deep", 9, 0.97), ("frontier", 4, 0.98), ("ultra", 5, 0.99),
     ]
     for suite in suites[:3]:
         case, = (case for case in suite.cases if case.id == "state-aliasing-micro")
@@ -432,7 +521,9 @@ async def test_timeout_and_cancel_kill_and_remove_sandbox(
     else:
         suite.cases = suite.cases[:1]
         report = await engine.run_suite(suite, "timeout")
-        assert report.total_cases == 1 and report.case_results[0].status == "timeout"
+        assert report.total_cases == 1 and report.case_results[0].status == "timeout", [
+            (case.status, case.error_message) for case in report.case_results
+        ]
     assert perf_counter() - started < 5
     call, = audit_calls(audit)
     assert not Path(call["cwd"]).exists()
