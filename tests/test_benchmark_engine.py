@@ -117,6 +117,8 @@ def test_builtin_suites_and_template(tmp_data_dir: Path) -> None:
     suites = loader.list_all_suites()
     assert [(suite.id, len(suite.cases), suite.metadata.detection_confidence) for suite in suites] == [
         ("lite", 3, 0.78), ("standard", 5, 0.91), ("deep", 9, 0.97), ("frontier", 4, 0.98), ("ultra", 5, 0.99),
+        ("codex_suite", 4, 0.98), ("claude_suite", 4, 0.98),
+        ("gemini_suite", 4, 0.98), ("openai_api_suite", 4, 0.96),
     ]
     for suite in suites[:3]:
         case, = (case for case in suite.cases if case.id == "state-aliasing-micro")
@@ -837,3 +839,26 @@ async def test_cancel_during_default_retry_backoff_stops_before_new_sandbox(
         report = await task
     execute.assert_awaited_once()
     assert report.case_results[0].status == "cancelled" and report.case_results[0].error_message is None
+
+
+@pytest.mark.asyncio
+async def test_slug_effort_sets_case_budget_and_idle_timeout(
+    tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader = SuiteLoader()
+    case = loader.get_suite('lite').cases[0]
+    case.timeout_sec = 100
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path('mock'))
+    captured = {}
+
+    async def execute(*args, **kwargs):
+        captured.update(kwargs)
+        return CodexTurnOutput(exit_code=0, agent_message='done')
+
+    monkeypatch.setattr(runner, 'execute_turn', execute)
+    monkeypatch.setattr(benchmark_module, 'evaluate_case_validators', AsyncMock(return_value=(100.0, True, [])))
+    await BenchmarkEngine(runner, loader, event_bus)._run_case(case, 'slug-budget', 'gemini-4-neon-xhigh', None)
+    assert captured['timeout_sec'] == pytest.approx(200, abs=0.1)
+    assert captured['idle_timeout_sec'] == 105
+    assert 'reasoning_effort' not in captured

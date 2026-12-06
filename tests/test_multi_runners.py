@@ -702,3 +702,18 @@ def test_cli_proxy_sets_platform_specific_environment_keys(windows: bool, monkey
         keys.update(key.lower() for key in agent_models._PROXY_KEYS)
     assert env == dict.fromkeys(keys, override)
     assert detected == override and set(secrets) == {override, inherited}
+
+
+def test_antigravity_sandbox_approval_and_denied_actions() -> None:
+    from probe.codex_runner import CodexTurnOutput
+
+    runner = GeminiCLIRunner()
+    flags = frozenset({'-p', '--output-format', '--mode', '--sandbox', '--dangerously-skip-permissions'})
+    args = runner.arguments(flags, 'workspace-write')
+    assert args.index('--dangerously-skip-permissions') == args.index('--sandbox') + 1
+    assert '--dangerously-skip-permissions' not in runner.arguments(flags, 'read-only')
+    assert '--dangerously-skip-permissions' not in runner.arguments(flags - {'--sandbox'}, 'workspace-write')
+    result = CodexTurnOutput()
+    runner.consume_event({'type': 'result', 'result': {'status': 'SUCCESS', 'denied_actions': [
+        {'display_name': 'run_command'}, {'action': 'mcp'}]}}, result)
+    assert result.failed and 'run_command' in result.stderr and 'mcp' in result.stderr

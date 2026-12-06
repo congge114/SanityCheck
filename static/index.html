@@ -247,12 +247,13 @@
                     </button>
                 </div>
                 <div class="suite-nav">
-                    <template x-for="suite in suites" :key="suite.id">
+                    <template x-for="suite in visibleSuites" :key="suite.id">
                         <button class="suite-nav-item" :class="suite.id === selectedSuite && 'selected'" type="button"
                                 :aria-pressed="suite.id === selectedSuite" @click="selectSuite(suite.id)">
                             <span class="suite-nav-top">
                                 <span class="suite-nav-dot" aria-hidden="true"></span>
-                                <span class="suite-nav-name" x-text="suite.is_builtin ? tierName(suite.tier) : suite.name"></span>
+                                <span class="suite-nav-name" x-text="suiteDisplayName(suite)"></span>
+                                <span class="chip good" x-show="suite.tier === 'vendor' && suite.is_builtin">专属</span>
                                 <span class="chip info" x-show="suite.id === 'standard' && suite.is_builtin">推荐</span>
                                 <span class="chip info" x-show="suite.id === 'frontier' && suite.is_builtin">旗舰</span>
                                 <span class="chip warn" x-show="suite.id === 'ultra' && suite.is_builtin">极限</span>
@@ -758,6 +759,7 @@
                                     <option value="deep">Deep</option>
                                     <option value="frontier">Frontier</option>
                                     <option value="ultra">Ultra</option>
+                                    <option value="vendor">专属评测</option>
                                     <option value="custom">Custom</option>
                                     <option value="network">纯网络</option>
                                 </select>
@@ -807,7 +809,7 @@
                                        @change="toggleCompare(row.run_id)">
                                 <button class="history-row" type="button" @click="openHistory(row.run_id)" :class="selectedHistory === row.run_id && 'current'">
                                     <time class="mono muted" x-text="time(row.completed_at ?? row.started_at, true)"></time>
-                                    <span x-text="tierName(row.tier)"></span>
+                                    <span x-text="historyTierLabel(row)"></span>
                                     <span class="muted" x-text="statusLabel(row.status)"></span>
                                     <span class="history-model-slot">
                                         <span class="chip info history-agent" x-text="agentName(row.agent_id)"></span>
@@ -832,7 +834,7 @@
                                         <template x-for="(run, index) in (comparison?.runs ?? [])" :key="run.run_id">
                                             <th scope="col">
                                                 <span x-text="(index + 1) + '. ' + (run.codex_model ?? agentName(run.agent_id))"></span>
-                                                <small x-text="[agentName(run.agent_id), tierName(run.tier), time(run.started_at, true)].join(' · ')"></small>
+                                                <small x-text="[agentName(run.agent_id), historyTierLabel(run), time(run.started_at, true)].join(' · ')"></small>
                                                 <small x-text="run.profile_name ?? '—'"></small>
                                                 <small x-show="run.seed != null" x-text="'Seed ' + run.seed"></small>
                                             </th>
@@ -1054,7 +1056,7 @@
                         <details class="drawer-suite" @toggle="loadSuiteDetails(suite, $event.target.open)">
                             <summary>
                                 <b x-text="suite.name"></b>
-                                <span class="chip dim" x-text="suite.is_builtin ? '内置 · ' + tierName(suite.tier) : '自定义'"></span>
+                                <span class="chip dim" x-text="suite.is_builtin ? (suite.tier === 'vendor' ? suiteTargetLabel(suite) : '内置 · ' + tierName(suite.tier)) : '自定义'"></span>
                                 <span class="muted mono" x-text="suite.cases.length + ' 题'"></span>
                                 <svg class="icon chevron"><use href="#i-chevron"/></svg>
                             </summary>

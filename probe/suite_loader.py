@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from core.models import (
-    LlmJudgeValidatorSpec,
+    AgentId, LlmJudgeValidatorSpec,
     AstValidatorSpec, BenchmarkSuite, FormatValidatorSpec, SandboxStateValidatorSpec,
     UnitTestValidatorSpec, VisionCaptchaValidatorSpec,
 )
@@ -20,7 +20,9 @@ from core.paths import get_builtin_suites_dir, get_custom_suites_dir, get_suites
 from probe.case_generator import CaseTemplateEngine
 from probe.codex_runner import case_path_parts, safe_resolve_under_sandbox, sandbox_path_parts
 
-_BUILTINS = ("lite", "standard", "deep", "frontier", "ultra")
+_COMMON_BUILTINS = ("lite", "standard", "deep", "frontier", "ultra")
+_VENDOR_BUILTINS = ("codex_suite", "claude_suite", "gemini_suite", "openai_api_suite")
+_BUILTINS = (*_COMMON_BUILTINS, *_VENDOR_BUILTINS)
 _RESERVED = {*_BUILTINS, "template"}
 _EXTENSIONS = {".yaml", ".yml", ".json"}
 _MAX_BYTES = 2 * 1024 * 1024
@@ -227,15 +229,21 @@ class SuiteLoader:
             result.append((path, suite))
         return result
 
-    def list_all_suites(self) -> list[BenchmarkSuite]:
-        return [*(self.get_suite(suite_id) for suite_id in _BUILTINS),
-                *(suite for _, suite in self._custom_suites())]
+    def list_all_suites(self, agent_id: AgentId | None = None) -> list[BenchmarkSuite]:
+        suites = [*(self.get_suite(suite_id) for suite_id in _BUILTINS),
+                  *(suite for _, suite in self._custom_suites())]
+        if agent_id is None:
+            return suites
+        suites = [suite for suite in suites if not suite.target_agents or agent_id in suite.target_agents]
+        return sorted(suites, key=lambda suite: agent_id not in suite.target_agents)
 
     def get_suite(self, suite_id: str) -> BenchmarkSuite:
         key = suite_id.casefold()
         if key in _BUILTINS:
             suite = self._load_path(self.builtin_dir / f"{key}.yaml", custom=False)
-            if suite.id != key or suite.tier != key or not suite.is_builtin:
+            if (suite.id != key or not suite.is_builtin
+                    or (key in _COMMON_BUILTINS and suite.tier != key)
+                    or (key in _VENDOR_BUILTINS and (suite.tier != "vendor" or not suite.target_agents))):
                 raise _error(["id"], f"Built-in suite does not match {key!r}")
             return suite
         for _, suite in self._custom_suites():

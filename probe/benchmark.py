@@ -9,6 +9,7 @@ from time import perf_counter
 from typing import Any
 
 from core.events import EventBus
+from core.profiles import infer_effort_from_slug
 from core.models import BenchmarkCase, BenchmarkReport, BenchmarkSuite, CaseResult, VisionCaptchaValidatorSpec
 from probe.captcha_gen import write_captcha_png
 from probe.case_generator import CaseTemplateEngine, resolve_seed
@@ -206,8 +207,9 @@ class BenchmarkEngine:
     ) -> CaseResult:
         result = CaseResult(case_id=case.id, title=case.title, category=case.category, status="error", turns_count=0)
         started = perf_counter()
+        budget_effort = reasoning_effort or infer_effort_from_slug(codex_model)
         per_turn, llm_budget, validation_grace = _effective_case_budgets(
-            case, reasoning_effort, self.timeout_multiplier,
+            case, budget_effort, self.timeout_multiplier,
         )
         total_turns = 1 + len(case.follow_up_turns)
         turn, turn_budget = 1, per_turn
@@ -215,7 +217,7 @@ class BenchmarkEngine:
         options = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
         idle_timeout = self.idle_timeout_sec
         if idle_timeout is None:
-            idle_timeout = _automatic_idle_timeout(per_turn, reasoning_effort)
+            idle_timeout = _automatic_idle_timeout(per_turn, budget_effort)
         if self._supports_idle_timeout and idle_timeout is not None and idle_timeout > 0:
             options["idle_timeout_sec"] = idle_timeout
         retry_limit = self.max_stall_retries if case.timeout_sec >= 30 or self.idle_timeout_sec is not None else 0

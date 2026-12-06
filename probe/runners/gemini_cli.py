@@ -49,7 +49,12 @@ class GeminiCLIRunner(JSONLCLIRunner):
             print_flag = "-p" if "-p" in flags else "--print"
             args = [print_flag, "--output-format", "stream-json", "--mode",
                     "plan" if mode == "read-only" else "accept-edits"]
-            args.extend(flag for flag in ("--sandbox", "--disable-slash-commands") if flag in flags)
+            if "--sandbox" in flags:
+                args.append("--sandbox")
+                if mode == "workspace-write" and "--dangerously-skip-permissions" in flags:
+                    args.append("--dangerously-skip-permissions")
+            if "--disable-slash-commands" in flags:
+                args.append("--disable-slash-commands")
             return args
         args = ["--output-format", "stream-json", "--approval-mode", "plan" if mode == "read-only" else "auto_edit"]
         if "--extensions" in flags:
@@ -143,6 +148,13 @@ class GeminiCLIRunner(JSONLCLIRunner):
                 answer = answer.get("content")
             if text := _message_text(answer, result):
                 result.agent_message = text
+            denied = payload.get("denied_actions") or event.get("denied_actions")
+            if isinstance(denied, list) and denied and not result.agent_message.strip():
+                result.failed = True
+                if not result.stderr.strip():
+                    names = [str(item.get("display_name") or item.get("action") or item)
+                             if isinstance(item, dict) else str(item) for item in denied]
+                    result.stderr = "Antigravity CLI denied tool permissions in headless mode: " + ", ".join(names)
             for row in (event, payload) if payload is not event else (event,):
                 for key in ("stats", "usage"):
                     if isinstance(usage := row.get(key), dict):

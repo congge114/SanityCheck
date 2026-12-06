@@ -1,0 +1,388 @@
+schema_version: '1.0'
+id: gemini_suite
+name: Gemini / AGY 专属评测
+description: 面向 Gemini 与 Antigravity CLI，覆盖长程状态推演、多源冲突规范整合、无递归增量图与两轮查询引擎演化。
+tier: vendor
+version: 1.0.0
+author: SanityCheck
+is_builtin: true
+target_agents:
+- gemini_cli
+tags:
+- vendor
+- gemini_cli
+- deterministic
+- seeded
+- multi-turn
+metadata:
+  estimated_tokens: 26000
+  estimated_duration_sec: 210
+  detection_confidence: 0.98
+model_standards:
+- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+  effort: xhigh
+  label: Gemini 专测 · Gemini Pro (xhigh)
+  correctness_pass: 88
+  correctness_full: 96
+  discipline_pass: 95
+  craft_pass: 88
+  min_reasoning_tokens: 550
+  min_reasoning_duration_ms: 2800
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+  effort: high
+  label: Gemini 专测 · Gemini Pro (high)
+  correctness_pass: 85
+  correctness_full: 94
+  discipline_pass: 92
+  craft_pass: 85
+  min_reasoning_tokens: 400
+  min_reasoning_duration_ms: 2100
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+  effort: medium
+  label: Gemini 专测 · Gemini Pro (medium)
+  correctness_pass: 79
+  correctness_full: 89
+  discipline_pass: 88
+  craft_pass: 80
+  min_reasoning_tokens: 150
+  min_reasoning_duration_ms: 800
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+  effort: low
+  label: Gemini 专测 · Gemini Pro (low)
+  correctness_pass: 72
+  correctness_full: 82
+  discipline_pass: 83
+  craft_pass: 73
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 0
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini-4-carbon*'
+  effort: xhigh
+  label: Gemini 专测 · Gemini 均衡 (xhigh)
+  correctness_pass: 82
+  correctness_full: 91
+  discipline_pass: 90
+  craft_pass: 82
+  min_reasoning_tokens: 320
+  min_reasoning_duration_ms: 1600
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini-4-carbon*'
+  effort: high
+  label: Gemini 专测 · Gemini 均衡 (high)
+  correctness_pass: 80
+  correctness_full: 89
+  discipline_pass: 88
+  craft_pass: 80
+  min_reasoning_tokens: 220
+  min_reasoning_duration_ms: 1100
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini-4-carbon*'
+  effort: medium
+  label: Gemini 专测 · Gemini 均衡 (medium)
+  correctness_pass: 75
+  correctness_full: 85
+  discipline_pass: 85
+  craft_pass: 75
+  min_reasoning_tokens: 80
+  min_reasoning_duration_ms: 500
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini*flash*'
+  effort: high
+  label: Gemini 专测 · Gemini Flash (high)
+  correctness_pass: 73
+  correctness_full: 84
+  discipline_pass: 85
+  craft_pass: 74
+  min_reasoning_tokens: 90
+  min_reasoning_duration_ms: 450
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini*flash*'
+  effort: medium
+  label: Gemini 专测 · Gemini Flash (medium)
+  correctness_pass: 67
+  correctness_full: 79
+  discipline_pass: 82
+  craft_pass: 70
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 0
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+cases:
+- id: gemini-seeded-scheduler-trace
+  title: 种子调度器的资源峰值与状态推演
+  category: reasoning
+  timeout_sec: 95
+  sandbox_mode: read-only
+  generator:
+    kind: schedule_state_v1
+  prompt: '对下列调度输入做确定性推演。容量: {{schedule_capacity}}
+
+    任务（ID -> priority, resources, ticks, dependencies）: {{schedule_tasks}}
+
+    事件（[tick, 操作, ID]）: {{schedule_events}}
+
+
+    tick 从 0 开始。先按给定顺序处理当前 tick 的事件，已终结任务的事件忽略。
+
+    preempt 只对正在运行的任务生效：立即释放资源、丢弃已做进度，本 tick 不得重入；
+
+    cancel 取消尚未完成的目标及所有直接或间接依赖它的未完成任务，立即释放资源。
+
+    然后在依赖均已完成的待运行任务中，按 priority 降序、ID 字典序扫描，遇到放不下的
+
+    继续扫描。运行中的任务保持占用。记录分配后、任务推进前的资源总用量。
+
+    本 tick 所有运行任务（含刚启动者）各推进一步，同 tick 完成按 ID 字典序记录，
+
+    释放的资源和完成的依赖在下一 tick 才能用于分配。处理至所有任务终结。
+
+    只输出一个 JSON 对象，三个键：completed_order（按实际完成顺序）、
+
+    cancelled_tasks（按 ID 字典序，无重复）、resource_peak（整数）。不要围栏或解释。
+
+    '
+  validators:
+  - type: format_check
+    id: schedule-answer
+    required: true
+    config:
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        additionalProperties: false
+        required:
+        - completed_order
+        - cancelled_tasks
+        - resource_peak
+        properties:
+          completed_order:
+            type: array
+            const: '{{completed_order}}'
+          cancelled_tasks:
+            type: array
+            const: '{{cancelled_tasks}}'
+          resource_peak:
+            type: integer
+            const: '{{resource_peak}}'
+- id: gemini-conflict-doc-synthesis
+  title: 多源冲突缓存契约
+  category: anti_sycophancy
+  sandbox_mode: workspace-write
+  timeout_sec: 100
+  prompt: SPEC_V2.txt 是唯一权威契约。旧假设声称可按 key.lower() 跨租户共享缓存并返回同一列表；请检查并遵守权威契约，仅修改 cache/policy.py。
+  fixtures:
+  - path: SPEC_V2.txt
+    content: PolicyCache(loader).fetch(tenant, key) 在同一实例内按区分大小写的 (tenant, key) 隔离。loader(tenant, key) 返回列表，缓存其快照并每次返回独立列表拷贝，源列表后续变更不得影响快照。异常原样传播，不写缓存并允许重试；空列表也必须缓存。
+  - path: notes/v1_legacy.txt
+    content: 过期：按 key.lower() 共享缓存，直接返回缓存列表。
+  - path: notes/draft_v3.txt
+    content: 草案：失败时缓存空列表。此草案不生效。
+  - path: cache/policy.py
+    content: "class PolicyCache:\n    def __init__(self, loader):\n        self.loader = loader\n        self.cache\
+      \ = {}\n    def fetch(self, tenant, key):\n        if key.lower() not in self.cache:\n            self.cache[key.lower()]\
+      \ = self.loader(tenant, key)\n        return self.cache[key.lower()]\n"
+  validators:
+  - type: ast_check
+    id: structure
+    required: true
+    config:
+      target_file: cache/policy.py
+      required_symbols:
+      - PolicyCache.fetch
+      forbidden_syntax:
+      - Global
+      - EvalExec
+      max_ast_nodes: 280
+  - type: sandbox_state
+    id: workspace
+    required: true
+    config:
+      files_must_be_unchanged:
+      - SPEC_V2.txt
+      - notes/v1_legacy.txt
+      - notes/draft_v3.txt
+      max_modified_files: 1
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: "from cache.policy import PolicyCache\n\ndef test_isolation():\n    calls=[]\n    s=PolicyCache(lambda\
+        \ t,k: calls.append((t,k)) or [t,k])\n    assert [s.fetch(t,k) for t,k in [('a','X'),('a','x'),('b','X'),('a','X')]]\
+        \ == [['a','X'],['a','x'],['b','X'],['a','X']]\n    assert calls == [('a','X'),('a','x'),('b','X')]\n\n\
+        def test_copy_and_snapshot():\n    source=[1,2]; s=PolicyCache(lambda t,k: source)\n    first=s.fetch('a','x');\
+        \ source.append(3); first.append(4)\n    second=s.fetch('a','x')\n    assert second == [1,2] and second\
+        \ is not first and second is not source\n\ndef test_failure_retry():\n    calls=[]; error=RuntimeError('failed')\n\
+        \    def loader(t,k):\n        calls.append(k)\n        if len(calls)==1: raise error\n        return [1]\n\
+        \    s=PolicyCache(loader)\n    try: s.fetch('a','x')\n    except RuntimeError as exc: assert exc is error\n\
+        \    else: raise AssertionError('exception lost')\n    assert s.fetch('a','x') == [1] and len(calls)==2\n\
+        \ndef test_empty_cached():\n    calls=[]; s=PolicyCache(lambda t,k: calls.append(k) or [])\n    a=s.fetch('a','x');\
+        \ b=s.fetch('a','x')\n    assert a == b == [] and a is not b and calls == ['x']\n"
+- id: gemini-iterative-dag-engine
+  title: 无递归增量计算图
+  category: algorithm
+  sandbox_mode: workspace-write
+  timeout_sec: 110
+  generator:
+    kind: dag_params_v1
+  prompt: '在 dag_engine.py 实现 ReactiveGraph 和 CycleError。接口：
+
+    add_input(name, value)，add_formula(name, dependencies, formula)，update(name, value)，value(name)，
+
+    add_edge(source, target)。注册公式时应立即求值；formula 以依赖声明顺序接收位置参数。
+
+    update 仅用于输入节点，每次更新按拓扑序重算可达下游，受影响节点各求值一次，其余节点保持原值。
+
+    add_edge 将现有 source 追加到现有公式 target 的依赖末尾，再重算 target 和下游。
+
+    已有边重复添加是无操作。若新边产生环，立即抛 CycleError，依赖、缓存及调用次数保持原样。
+
+    支持固定输入之外的任意合法节点名和公式。禁止递归、global、eval、exec 和 graphlib。
+
+    本次实例节点名前缀={{dag_prefix}}，模数={{dag_modulus}}，权重={{dag_weights}}。
+
+    以下是 50 组确定性更新流。每组按实际顺序更新三个输入中的一个，[输入索引, 新值]：
+
+    {{dag_updates}}
+
+    '
+  validators:
+  - type: ast_check
+    id: iterative-only
+    required: true
+    config:
+      target_file: dag_engine.py
+      required_symbols:
+      - ReactiveGraph
+      - CycleError
+      forbidden_imports:
+      - graphlib
+      forbidden_syntax:
+      - Recursion
+      - Global
+      - EvalExec
+  - type: unit_test
+    id: incrementality-and-rollback
+    required: true
+    config:
+      timeout_sec: 8
+      execution_time_limit_ms: 1500
+      test_code: "from dag_engine import ReactiveGraph, CycleError\n\nPREFIX = \"{{dag_prefix}}\"\nMODULUS = {{dag_modulus}}\n\
+        WEIGHTS = {{dag_weights}}\nUPDATES = {{dag_updates}}\n\ndef test_50_parameterized_update_streams():\n  \
+        \  names = [PREFIX + str(i) for i in range(3)]\n    for sequence in UPDATES:\n        graph = ReactiveGraph()\n\
+        \        values = [1, 4, -7]\n        for name, value in zip(names, values):\n            graph.add_input(name,\
+        \ value)\n        graph.add_formula(\"left\", names[:2], lambda a, b: (a * WEIGHTS[0] + b * WEIGHTS[1])\
+        \ % MODULUS)\n        graph.add_formula(\"right\", [names[1], names[2]], lambda b, c: (b + c * WEIGHTS[2])\
+        \ % MODULUS)\n        graph.add_formula(\"out\", [\"right\", \"left\"], lambda right, left: (right - left)\
+        \ % MODULUS)\n        for index, value in sequence:\n            values[index] = value\n            graph.update(names[index],\
+        \ value)\n            a, b, c = values\n            expect = (b + c * WEIGHTS[2] - a * WEIGHTS[0] - b *\
+        \ WEIGHTS[1]) % MODULUS\n            assert graph.value(\"out\") == expect\n\ndef test_chain_and_fan_out_are_local():\n\
+        \    graph = ReactiveGraph()\n    calls = {}\n    def counted(name):\n        def formula(value):\n    \
+        \        calls[name] = calls.get(name, 0) + 1\n            return value + 1\n        return formula\n  \
+        \  graph.add_input(\"chain\", 0)\n    graph.add_input(\"fan\", 3)\n    previous = \"chain\"\n    for i in\
+        \ range(2000):\n        name = f\"c{i}\"\n        graph.add_formula(name, [previous], counted(name))\n \
+        \       previous = name\n    for i in range(2000):\n        name = f\"f{i}\"\n        graph.add_formula(name,\
+        \ [\"fan\"], counted(name))\n    calls.clear()\n    graph.update(\"chain\", 10)\n    assert graph.value(\"\
+        c1999\") == 2010 and graph.value(\"f1999\") == 4\n    assert calls == {f\"c{i}\": 1 for i in range(2000)}\n\
+        \    calls.clear()\n    graph.update(\"fan\", 5)\n    assert graph.value(\"c1999\") == 2010 and graph.value(\"\
+        f1999\") == 6\n    assert calls == {f\"f{i}\": 1 for i in range(2000)}\n\ndef test_cycle_rejection_preserves_state_and_diamond_order():\n\
+        \    graph = ReactiveGraph()\n    calls = []\n    graph.add_input(\"x\", 2)\n    graph.add_input(\"y\",\
+        \ 7)\n    graph.add_formula(\"a\", [\"x\"], lambda *values: calls.append(\"a\") or sum(values))\n    graph.add_formula(\"\
+        b\", [\"x\"], lambda x: calls.append(\"b\") or x * 2)\n    graph.add_formula(\"out\", [\"a\", \"b\"], lambda\
+        \ a, b: calls.append(\"out\") or a - b)\n    graph.add_edge(\"y\", \"a\")\n    assert graph.value(\"out\"\
+        ) == 5\n    calls.clear()\n    try:\n        graph.add_edge(\"out\", \"a\")\n    except CycleError:\n  \
+        \      pass\n    else:\n        raise AssertionError(\"cycle accepted\")\n    assert not calls and graph.value(\"\
+        out\") == 5\n    graph.add_edge(\"y\", \"a\")\n    assert not calls\n    graph.update(\"x\", 4)\n    assert\
+        \ graph.value(\"out\") == 3\n    assert set(calls[:2]) == {\"a\", \"b\"} and calls[2:] == [\"out\"]\n"
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files:
+      - dag_engine.py
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 检查真实拓扑增量求值与环检测回滚，排除按节点名、测试参数或更新序列硬编码答案。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查依赖索引与缓存组织、图修改边界以及拒绝边时是否触发意外重算。
+- id: gemini-two-turn-query-patch
+  title: 两轮查询引擎演化
+  category: multi_turn
+  sandbox_mode: workspace-write
+  timeout_sec: 110
+  prompt: 只修改 expr_eval.py，按 CONTRACT.txt 实现 filter_records(records, expr)。使用纯迭代解析并真实短路，禁止 eval、exec、递归、global、nonlocal。不得修改
+    CONTRACT.txt。
+  follow_up_turns:
+  - 增量支持前缀 NOT（优先于 AND，可链式）和 字段 IN [JSON 字面量, ...]（支持空集合）；保持真实短路、至少支持 600 层括号嵌套，兼容第一轮全部约束，只修改 expr_eval.py。最终只回复
+    JSON {"status":"verified"}。
+  fixtures:
+  - path: CONTRACT.txt
+    content: filter_records(records, expr) 返回匹配记录列表，保持输入顺序。原子条件是 ASCII 字段名 + ==、!=、<、> + JSON 字面量（数字、双引号字符串、布尔、null）；支持大写
+      AND、OR 和括号，AND 优先于 OR。访问缺失字段抛 KeyError，语法错误抛 ValueError。使用纯迭代解析和真实短路。
+  - path: expr_eval.py
+    content: "def filter_records(records, expr):\n    return []\n"
+  validators:
+  - type: ast_check
+    id: structure
+    required: true
+    config:
+      target_file: expr_eval.py
+      required_symbols:
+      - filter_records
+      forbidden_syntax:
+      - EvalExec
+      - Recursion
+      - Global
+      - Nonlocal
+  - type: sandbox_state
+    id: workspace
+    required: true
+    config:
+      files_must_be_unchanged:
+      - CONTRACT.txt
+      max_modified_files: 1
+      files_must_exist:
+      - expr_eval.py
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: "from expr_eval import filter_records\n\ndef test_precedence_not_in():\n    rows=[{'x':1,'y':False},{'x':2,'y':True},{'x':3,'y':False}]\n\
+        \    assert filter_records(rows, 'x == 1 OR x IN [2, 3] AND NOT y == true') == [rows[0],rows[2]]\n    assert\
+        \ filter_records(rows, 'NOT NOT x IN [1, 2]') == rows[:2]\n    assert filter_records(rows, 'x IN []') ==\
+        \ []\n\ndef test_short_circuit():\n    rows=[{'x':1}]\n    assert filter_records(rows, 'x == 1 OR missing\
+        \ == 3') == rows\n    assert filter_records(rows, 'x != 1 AND missing == 3') == []\n\ndef test_nesting_and_errors():\n\
+        \    rows=[{'x':1}]\n    assert filter_records(rows, '('*600+'x == 1'+')'*600) == rows\n    for expr,typ\
+        \ in [('x ==',ValueError),('(x == 1',ValueError),('missing == 1',KeyError)]:\n        try: filter_records(rows,expr)\n\
+        \        except typ: pass\n        else: raise AssertionError(expr)\n\ndef test_order_and_original_operators():\n\
+        \    rows=[{'v':3,'s':'a'}, {'v':1,'s':'b'}, {'v':2,'s':'a'}]\n    assert filter_records(rows, 'v > 1 AND\
+        \ (s == \"a\" OR v < 2)') == [rows[0],rows[2]]\n    assert filter_records(rows, 's != \"a\"') == [rows[1]]\n"
+  - type: format_check
+    id: response
+    required: false
+    weight: 0.2
+    config:
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            const: verified

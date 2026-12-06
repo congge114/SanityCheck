@@ -253,8 +253,15 @@ class AppServices:
                 detected_effort = config.reasoning_effort
                 if detected_effort and REASONING_EFFORT_PATTERN.fullmatch(detected_effort):
                     effort = detected_effort
-            if agent_id not in {"codex", "openai_api"}:
-                effort = None
+            checked_runner = None
+            if agent_id not in {"codex", "openai_api"} and (effort is not None or args.effort_gradient_check):
+                checked_runner = self.runner_for(agent_id, settings)
+                if checked_runner.cli_info is None:
+                    await checked_runner.detect_cli()
+                if not checked_runner.supports_reasoning_effort:
+                    if args.effort_gradient_check:
+                        raise HTTPException(422, "Selected runner cannot set reasoning effort for gradient checks")
+                    effort = None
             low_effort = None
             if args.effort_gradient_check:
                 low_effort = (args.compare_low_effort or "low").lower()
@@ -264,7 +271,9 @@ class AppServices:
                 )).lower()
                 if low_effort == effort:
                     raise HTTPException(422, "Low and high comparison reasoning efforts must differ")
-                if not self.runner_for(agent_id, settings).supports_reasoning_effort:
+                if checked_runner is None:
+                    checked_runner = self.runner_for(agent_id, settings)
+                if not checked_runner.supports_reasoning_effort:
                     raise HTTPException(422, "Selected runner cannot set reasoning effort for gradient checks")
             record = DiagnosticRunRecord(
                 run_id=str(uuid4()), status="running", tier=suite.tier if suite else "network",
@@ -554,9 +563,9 @@ async def probe_network(
 
 
 @router.get("/suites")
-async def list_suites(request: Request) -> list[BenchmarkSuite]:
+async def list_suites(request: Request, agent_id: AgentId | None = None) -> list[BenchmarkSuite]:
     try:
-        return await asyncio.to_thread(_services(request).suites.list_all_suites)
+        return await asyncio.to_thread(_services(request).suites.list_all_suites, agent_id=agent_id)
     except SuiteValidationError as exc:
         raise HTTPException(422, exc.field_errors) from None
 
@@ -655,7 +664,7 @@ async def compare(request: Request, run_ids: Annotated[str, Query(min_length=3, 
             raise HTTPException(404, "One or more diagnostic runs were not found")
         benchmark, score = record.benchmark_report, record.sanity_result
         runs.append({
-            "run_id": record.run_id, "started_at": record.started_at, "seed": record.seed,
+            "run_id": record.run_id, "started_at": record.started_at, "seed": record.seed, "suite_id": record.suite_id,
             "agent_id": record.agent_id, "codex_model": record.codex_model, "tier": record.tier,
             "profile_name": score.profile_name if score else None, "sanity_score": score.sanity_score if score else None,
             "deterministic_score": (score.deterministic_score if score and score.deterministic_score is not None

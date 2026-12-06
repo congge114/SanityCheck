@@ -563,7 +563,8 @@
                 "standard",
                 "deep",
                 "frontier",
-                "ultra"
+                "ultra",
+                "vendor"
               ],
               "type": "string"
             },
@@ -824,10 +825,22 @@
         "deep",
         "frontier",
         "ultra",
+        "vendor",
         "custom"
       ],
       "title": "Tier",
       "type": "string"
+    },
+    "target_agents": {
+      "default": [],
+      "items": {
+        "enum": ["codex", "claude_code", "gemini_cli", "openai_api"],
+        "type": "string"
+      },
+      "maxItems": 4,
+      "title": "Target Agents",
+      "type": "array",
+      "uniqueItems": true
     },
     "version": {
       "default": "1.0.0",

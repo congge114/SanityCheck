@@ -10,12 +10,12 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.0.6`（commit `c335240`），最新已推送 commit：`386369c`（六瓣花结背景水印）
-  - 本地工作区：T13 评判标准校准、单测 Python 3.10+ 修复与题库梯度计分优化（**待 `git commit` / `git push`**）
+  - 最新 Tag：`v3.0.7`（commit `b29e6fd`，T13 评判标准校准与单题梯度计分优化）
+  - 本地工作区：T14 四家厂商专属评测题库（16 题）+ `agy` 沙盒权限/超时预算修复与 UI 智能联动（**待 `git commit` / `git push`**）
 - **验证基线**：
-  - `pytest -q`：**463 passed**
+  - `pytest -q`：**468 passed**
   - `scripts/build_app.py --check`：**6/6 PASS**
-  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T13 全部改动）
+  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T14 全部改动）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -42,7 +42,7 @@
 | `probe/benchmark.py` | 评测编排引擎、LLM/校验超时解耦、Turn-1 0-token 重试、A/B 梯度校验、用例间冷却 |
 | `probe/validators.py` | 单测校验器与 Windows AppContainer 沙箱（含只读 Python 运行时缓存） |
 | `probe/case_generator.py` | 基于固定种子的动态题目生成器（含 `schedule_state_v1`、`vision_captcha` 纯 stdlib PNG） |
-| `suites/builtin/` | 5 套内置题库：`lite` / `standard` / `deep` / `frontier` / `ultra` + `template.yaml` & `suites/schema.json` |
+| `suites/builtin/` | 5 套通用题库（`lite`/`standard`/`deep`/`frontier`/`ultra`）+ 4 套厂商专属题库（`codex_suite`/`claude_suite`/`gemini_suite`/`openai_api_suite`）+ `template.yaml` & `suites/schema.json` |
 | `api/routes.py` | REST API 与 WebSocket 实时事件流（含 `GET /api/agents`、`GET /api/standards`、`GET /api/suites`） |
 | `static/` | 离线前端（`index.html`、`app.js`、`styles.css`、`favicon.png`、`vendor/`） |
 | `scripts/build_app.py` / `sanitycheck.spec` | PyInstaller 打包脚本、资源校验（`--check`）、vendored 资源拉取（`--fetch-vendor`） |
@@ -51,20 +51,39 @@
 
 ## 2. 待办与下一步规划（Next Up）
 
-### P1 · 可选：Antigravity (`agy`) 手动推理强度透传与 A/B 梯度校验联动
-- **现状**：`api/routes.py` L255–267 仍将非 `codex` / `openai_api` 的 `reasoning_effort` 置为 `None`，且梯度校验检查 `supports_reasoning_effort` 前未调用 `detect_cli()`。由于 `agy models` 已按 `-low` / `-medium` / `-high` / `-xhigh` 变体列出模型且 T11 已支持从 slug 推断标准强度，日常评测不受影响；后续如需对基础模型名（如 `gemini-4-neon`）在 UI 手动切换 `--effort` 或开启 A/B 梯度校验，可单独放开。
-
 ### P1 · 可选：GitHub Actions 跨平台自动 CI 与 Release 打包
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
 ### P2 · 待提交/推送改动
-- 本次 **T13** 评判标准与题库校准改动（14 个核心/题库/测试文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议顺手打 `v3.0.7` Tag）。
+- 本次 **T14** 四家专属题库与执行器修复改动（13 个修改文件 + 5 个新增文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议打 `v3.1.0` Tag）。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地工作区 · T13，待 commit / push）
+### [Unreleased] — 2026-12-06（本地工作区 · T14，待 commit / push）
+**主题：四家厂商专属内置题库体系 + Antigravity (`agy`) 沙盒权限/超时预算与强度透传修复**
+
+- **修复 Antigravity (`agy`) 无头模式权限静默中断与 `denied_actions` 误判**（`probe/runners/gemini_cli.py`）：
+  - `workspace-write` 模式在同时支持 `--sandbox` 与 `--dangerously-skip-permissions` 时自动附带 `--dangerously-skip-permissions`（`read-only` 保持 `--mode plan --sandbox` 隔离），解决模型调用 `python3` 自测或全局 MCP 工具（如 `agy-fast`）时被静默 auto-deny 中断却返回 `RC=0` 空回复导致原始文件被误判的顽疾。
+  - `consume_event` 新增解析 `result.denied_actions`：若权限被拒绝且无正文输出，主动标记 `failed=True` 并记录可读 `stderr`。
+- **修复 slug 推断强度超时预算与非 OpenAI CLI 强度透传**（`probe/benchmark.py`、`api/routes.py`）：
+  - `_run_case` 使用 `reasoning_effort or infer_effort_from_slug(codex_model)` 计算单轮超时与静默看门狗，使 `gemini-4-neon-xhigh` 等 slug 编码强度模型自动获得 `2.0×` 预算与 `105s` 静默阈值。
+  - `AppServices.start_run` 复用已 `detect_cli()` 的 runner，放开具备 `--effort` 能力的 `gemini_cli` (`agy`) 手动强度透传与双强度梯度校验；`/api/compare` 补充返回 `suite_id`。
+- **四家厂商专属内置评测题库（`tier: vendor`，16 题）**（`core/models.py`、`core/scorer.py`、`suites/schema.json`、`probe/suite_loader.py`、`suites/builtin/{codex,claude,gemini,openai_api}_suite.yaml`）：
+  - 扩展 `BenchmarkTier` 新增 `"vendor"`（评分权重 `0.72 / 0.18 / 0.10`），`BenchmarkSuite` 新增可选 `target_agents: list[AgentId]`，`GET /api/suites` 支持 `?agent_id=...` 过滤并置顶专属题库，保留原有 5 套通用题库不变。
+  - 新增 4 套各 4 题（覆盖 4D 雷达全维度 + 专属 `model_standards`）：
+    - `codex_suite`（Codex 专属评测）：发挥完整沙盒 Shell 自测闭环（动态种子账本、报表管线修复、O(1) 滑动窗口限流压测、两轮协议熔断补丁）。
+    - `claude_suite`（Claude Code 专属评测）：零 Bash 依赖（反迎合缓存契约、跨模块事务回滚、单遍 O(n) 惰性去重、两轮权限规范演化）。
+    - `gemini_suite`（Gemini / AGY 专属评测）：长程推演与抗干扰（动态种子调度推演、多源冲突缓存契约、参数化无递归 DAG 计算图、两轮迭代查询引擎）。
+    - `openai_api_suite`（OpenAI API 专属评测）：零 Bash 且每题 ≤2 文件适配 8 轮工具预算（动态种子账本、预约时区修复、O(1) TTL-LRU 缓存、两轮订单状态机）。
+- **前端按软件智能联动**（`static/app.js`、`static/index.html`）：
+  - 侧边栏「评测档位」按当前软件置顶其专属评测（绿色 `专属` 徽章）并隐藏其他三家专属；切换软件时若处于别家专属题库则自动跟切；历史筛选下拉框、历史列表、横向对比表头与题库管理抽屉全面支持 `专属评测` 与适用软件标签。
+- **测试**：新增 `tests/test_vendor_suites.py`（含全部 4 套 16 题参考解答在真实 `sandbox-exec` 下通过 `evaluate_case_validators` 验证 100.0 分）并扩充 `tests/test_{multi_runners,benchmark_engine,api_ws,ultra_and_generator}.py`；全量 **468 passed**，`scripts/build_app.py --check` **6/6 PASS**；本机实测 `agy 1.5.25` 跑 `gemini-conflict-doc-synthesis` 获 100.0 分通过。
+
+---
+
+### `v3.0.7` — 2026-12-06（commit `b29e6fd` · T13）
 **主题：评判标准校准、macOS 打包版 Python 3.10+ 修复与题库梯度计分优化**
 
 - **消除 `reasoning_bypass_warning` 误杀与 78 分硬封顶**（`core/scorer.py`）：
@@ -261,7 +280,7 @@
 ```bash
 PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3
 
-# 1. 全量单元测试（当前基线：450 passed）
+# 1. 全量单元测试（当前基线：468 passed）
 $PY -m pytest -q
 
 # 2. 打包前检查（当前基线：6/6 PASS）

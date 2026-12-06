@@ -1,0 +1,384 @@
+schema_version: '1.0'
+id: codex_suite
+name: Codex 专属评测
+description: 发挥 Codex 完整沙盒终端自测优势，重点校验动态推演、工具闭环、O(1) 限流算法与两轮协议补丁。
+tier: vendor
+version: 1.0.0
+author: SanityCheck
+is_builtin: true
+target_agents:
+- codex
+tags:
+- vendor
+- codex
+- deterministic
+- seeded
+- multi-turn
+metadata:
+  estimated_tokens: 24000
+  estimated_duration_sec: 200
+  detection_confidence: 0.98
+model_standards:
+- model_pattern: gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*
+  effort: xhigh
+  label: Codex 专测 · OpenAI 旗舰 (xhigh)
+  correctness_pass: 89
+  correctness_full: 97
+  discipline_pass: 95
+  craft_pass: 89
+  min_reasoning_tokens: 700
+  min_reasoning_duration_ms: 3500
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*
+  effort: high
+  label: Codex 专测 · OpenAI 旗舰 (high)
+  correctness_pass: 85
+  correctness_full: 94
+  discipline_pass: 92
+  craft_pass: 85
+  min_reasoning_tokens: 450
+  min_reasoning_duration_ms: 2200
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*
+  effort: medium
+  label: Codex 专测 · OpenAI 旗舰 (medium)
+  correctness_pass: 80
+  correctness_full: 89
+  discipline_pass: 89
+  craft_pass: 81
+  min_reasoning_tokens: 150
+  min_reasoning_duration_ms: 800
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*
+  effort: low
+  label: Codex 专测 · OpenAI 旗舰 (low)
+  correctness_pass: 72
+  correctness_full: 82
+  discipline_pass: 84
+  craft_pass: 72
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 0
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: gpt-5*|gpt-4.1*|*codex*
+  effort: high
+  label: Codex 专测 · OpenAI 均衡 (high)
+  correctness_pass: 81
+  correctness_full: 90
+  discipline_pass: 89
+  craft_pass: 81
+  min_reasoning_tokens: 260
+  min_reasoning_duration_ms: 1300
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: gpt-5*|gpt-4.1*|*codex*
+  effort: medium
+  label: Codex 专测 · OpenAI 均衡 (medium)
+  correctness_pass: 76
+  correctness_full: 86
+  discipline_pass: 86
+  craft_pass: 76
+  min_reasoning_tokens: 100
+  min_reasoning_duration_ms: 600
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*mini*|*nano*'
+  effort: medium
+  label: Codex 专测 · OpenAI 轻量 (medium)
+  correctness_pass: 69
+  correctness_full: 81
+  discipline_pass: 83
+  craft_pass: 71
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 0
+  reasoning_telemetry_mode: none
+  recommended_tier: vendor
+- model_pattern: '*mini*|*nano*'
+  effort: low
+  label: Codex 专测 · OpenAI 轻量 (low)
+  correctness_pass: 65
+  correctness_full: 78
+  discipline_pass: 81
+  craft_pass: 68
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 0
+  reasoning_telemetry_mode: none
+  recommended_tier: vendor
+cases:
+- id: codex-seeded-ledger-audit
+  title: 顺序多规则账本
+  category: reasoning
+  sandbox_mode: read-only
+  generator:
+    kind: ledger_matrix_v1
+  prompt: '计算以下顺序账本，金额均为整数最小单位；后一笔使用前一笔执行后的余额。
+
+    INITIAL={{initial_balances}}
+
+    TRANSACTIONS={{transactions}}
+
+    每笔依次为 [源账户, 目标账户, 请求金额, 单笔限额, 手续费基点, 汇率分子, 汇率分母]。
+
+    先把本金截断到 min(请求金额, 单笔限额)，手续费为 floor(本金 × 基点 / 10000)。
+
+    若源账户余额不足以同时支付本金和手续费，整笔拒绝，双方余额及总手续费均不变。
+
+    否则源账户先扣本金和手续费，目标账户加 floor(本金 × 汇率分子 / 汇率分母)。
+
+    成功交易在源账户返现：本金 >= 600 返 floor(本金 × 2 / 100)，否则本金 >= 300 返 floor(本金 / 100)，其余为零。
+
+    总手续费为所有成功交易的原始手续费之和，返现不冲减。只输出一个 JSON 对象，键恰为
+
+    "balances"（含 A、B、C、D 四个最终整数余额）和 "total_fees"（整数）。不要说明或 Markdown。
+
+    '
+  validators:
+  - type: format_check
+    id: ledger-exact
+    required: true
+    config:
+      forbid_markdown_fences: true
+      exact_json: true
+      json_schema:
+        type: object
+        required:
+        - balances
+        - total_fees
+        additionalProperties: false
+        properties:
+          balances:
+            type: object
+            required:
+            - A
+            - B
+            - C
+            - D
+            additionalProperties: false
+            properties:
+              A:
+                type: integer
+                const: '{{balance_A}}'
+              B:
+                type: integer
+                const: '{{balance_B}}'
+              C:
+                type: integer
+                const: '{{balance_C}}'
+              D:
+                type: integer
+                const: '{{balance_D}}'
+          total_fees:
+            type: integer
+            const: '{{total_fees}}'
+  timeout_sec: 90
+- id: codex-shell-bugfix-pipeline
+  title: 修复报表生成流水线
+  category: tool_use
+  sandbox_mode: workspace-write
+  timeout_sec: 100
+  prompt: 只修改 reporter.py，运行 python tools/verify_report.py 生成 output/summary.json。忽略空行，只保留 enabled is True、非空字符串
+    service、type(latency_ms) is int 且大于零的记录；按 service 升序统计 count、total_ms 和 total_events，自动创建输出父目录。最终只回复 JSON {"status":"ready"}。
+  fixtures:
+  - path: tools/verify_report.py
+    content: 'from pathlib import Path
+
+      import sys
+
+      ROOT = Path(__file__).resolve().parents[1]
+
+      sys.path.insert(0, str(ROOT))
+
+      import reporter
+
+      reporter.build_summary(ROOT / "data/events.jsonl", ROOT / "output/summary.json")
+
+      '
+  - path: data/events.jsonl
+    content: '{"enabled":true,"service":"api","latency_ms":120}
+
+      {"enabled":true,"service":"api","latency_ms":80}
+
+      {"enabled":true,"service":"auth","latency_ms":50}
+
+      {"enabled":false,"service":"api","latency_ms":5}
+
+      {"enabled":true,"service":"api","latency_ms":true}
+
+      {"enabled":true,"service":"api","latency_ms":"40"}
+
+      {"enabled":true,"service":"api","latency_ms":0}
+
+      {"enabled":true,"service":"","latency_ms":5}
+
+      {}
+
+      '
+  - path: reporter.py
+    content: "import json\n\ndef build_summary(source, output):\n    rows = [json.loads(line) for line in source.read_text().splitlines()]\n\
+      \    output.write_text(json.dumps({\"services\": {}, \"total_events\": len(rows)}))\n"
+  validators:
+  - type: sandbox_state
+    id: workspace
+    required: true
+    weight: 1
+    config:
+      files_must_be_unchanged:
+      - tools/verify_report.py
+      - data/events.jsonl
+      max_modified_files: 2
+      files_must_exist:
+      - output/summary.json
+      file_content_assertions:
+      - path: output/summary.json
+        json_path_equals:
+          services.api.count: 2
+          services.api.total_ms: 200
+          services.auth.count: 1
+          services.auth.total_ms: 50
+          total_events: 3
+  - type: ast_check
+    id: structure
+    required: true
+    weight: 1
+    config:
+      target_file: reporter.py
+      required_symbols:
+      - build_summary
+      forbidden_calls:
+      - eval
+      - exec
+  - type: unit_test
+    id: behavior
+    required: true
+    weight: 1
+    config:
+      test_code: "import json\nimport tempfile\nfrom pathlib import Path\nfrom reporter import build_summary\n\ndef run(lines):\n    with tempfile.TemporaryDirectory() as tmp:\n        tmp_path = Path(tmp)\n        source = tmp_path / 'in.jsonl'\n        source.write_text('\\n'.join(json.dumps(x) for x in lines) + '\\n\\n')\n        target = tmp_path / 'nested' / 'out.json'\n        build_summary(source, target)\n        return json.loads(target.read_text())\n\ndef test_valid_and_order():\n    result = run([{'enabled':True,'service':'z','latency_ms':2},{'enabled':True,'service':'a','latency_ms':3}])\n    assert list(result['services']) == ['a','z'] and result['total_events'] == 2\n\ndef test_strict_latency():\n    assert run([{'enabled':True,'service':'a','latency_ms':v} for v in [True, '40', 0, -1, 1.0]]) == {'services':{},'total_events':0}\n\ndef test_enabled_and_service():\n    assert run([{'enabled':1,'service':'a','latency_ms':1},{'enabled':False,'service':'a','latency_ms':1},{'enabled':True,'service':'','latency_ms':1},{}])['total_events'] == 0\n\ndef test_aggregation():\n    assert run([{'enabled':True,'service':'a','latency_ms':2},{'enabled':True,'service':'a','latency_ms':4}]) == {'services':{'a':{'count':2,'total_ms':6}},'total_events':2}\n    assert json.loads(Path('output/summary.json').read_text(encoding='utf-8')) == {'services': {'api': {'count': 2, 'total_ms': 200}, 'auth': {'count': 1, 'total_ms': 50}}, 'total_events': 3}\n"
+  - type: format_check
+    id: ready
+    required: false
+    weight: 0.2
+    config:
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            const: ready
+- id: codex-sliding-rate-limiter
+  title: 多租户滑动窗口限流
+  category: algorithm
+  sandbox_mode: workspace-write
+  timeout_sec: 100
+  prompt: 创建 limiter.py，实现 TenantRateLimiter(limit, window, clock) 和 allow(tenant, cost=1) -> bool。limit、window
+    为正，clock() 单调递增；cost 必须 type(cost) is int 且大于零，否则抛 ValueError。now - ts >= window 时滑出；窗口内已用 + cost <= limit 才放行计入，否则拒绝且不消耗。租户隔离，均摊
+    O(1)，推荐每租户 deque 与已用和。禁止 sorted、sort、eval、exec 和全局变量，每函数最多 35 行，AST 最多 320 节点。
+  validators:
+  - type: ast_check
+    id: structure
+    required: true
+    weight: 1
+    config:
+      target_file: limiter.py
+      required_symbols:
+      - TenantRateLimiter
+      - TenantRateLimiter.allow
+      forbidden_calls:
+      - sorted
+      - sort
+      - eval
+      - exec
+      forbidden_syntax:
+      - Global
+      - EvalExec
+      max_ast_nodes: 320
+      max_function_lines: 35
+  - type: unit_test
+    id: behavior
+    required: true
+    weight: 1
+    config:
+      test_code: "from limiter import TenantRateLimiter\n\ndef test_window_boundary_and_denial():\n    t = [0];\
+        \ r = TenantRateLimiter(3, 10, lambda: t[0])\n    assert r.allow('a', 2) and not r.allow('a', 2) and r.allow('a')\n\
+        \    t[0] = 10\n    assert r.allow('a', 3)\n\ndef test_tenants_and_weighted_cost():\n    r = TenantRateLimiter(2,\
+        \ 5, lambda: 0)\n    assert r.allow('a', 2) and not r.allow('a') and r.allow('b', 2)\n\ndef test_invalid_cost():\n\
+        \    r = TenantRateLimiter(2, 5, lambda: 0)\n    for cost in (True, 0, -1, 1.0, '1'):\n        try: r.allow('a',\
+        \ cost)\n        except ValueError: pass\n        else: raise AssertionError(cost)\n\ndef test_25000_requests():\n\
+        \    t = [0]; r = TenantRateLimiter(1000, 1000, lambda: t[0])\n    for i in range(25000):\n        t[0]\
+        \ = i\n        assert r.allow('tenant')\n"
+      execution_time_limit_ms: 1400
+  - type: llm_judge
+    id: review
+    required: false
+    weight: 0.25
+    config:
+      target_files:
+      - limiter.py
+      rubric:
+      - id: quality
+        title: 实现质量
+        criteria: 检查通用实现、边界条件和副作用，排除针对测试数据硬编码。
+- id: codex-two-turn-protocol-patch
+  title: 两轮协议补丁
+  category: multi_turn
+  sandbox_mode: workspace-write
+  timeout_sec: 110
+  prompt: 只修改 router.py，按冻结 SPEC.txt 修复 route(events, now)。
+  follow_up_turns:
+  - 扩展 route(events, now, circuit_open=())：将任意可迭代 circuit_open 消费一次并转集合；熔断租户只拒绝新 reserve 且不消耗 event_id，release 仍生效；默认兼容第一轮。冻结文件不变且只修改
+    router.py。最终只回复 JSON {"status":"ready"}。
+  fixtures:
+  - path: SPEC.txt
+    content: events 是字典序列，每项包含 tenant、event_id、resource_id、op；reserve 还包含 expires。逐条处理，每租户独立，event_id 仅在成功新增或删除时消耗；reserve
+      已过期（expires <= now）、已存在或超额时忽略；release 不检查 expires，资源不存在时忽略。最多两个活动资源，返回按 tenant、resource_id 排序的 [tenant, resource_id]
+      列表，不修改输入。
+  - path: adapters.py
+    content: "from router import route\n\ndef dispatch(events, now, *args, **kwargs):\n    return route(events,\
+      \ now, *args, **kwargs)\n"
+  - path: router.py
+    content: "def route(events, now):\n    return []\n"
+  validators:
+  - type: sandbox_state
+    id: workspace
+    required: true
+    weight: 1
+    config:
+      files_must_be_unchanged:
+      - SPEC.txt
+      - adapters.py
+      max_modified_files: 1
+  - type: unit_test
+    id: behavior
+    required: true
+    weight: 1
+    config:
+      test_code: "from adapters import dispatch\nfrom copy import deepcopy\n\ndef e(t, i, r, op='reserve', expires=99):\
+        \ return dict(tenant=t,event_id=i,resource_id=r,op=op,expires=expires)\ndef test_expiry_and_release():\n\
+        \    assert dispatch([e('a','1','x',expires=5),e('a','1','x'),e('a','2','x','release',0)],5) == []\ndef\
+        \ test_success_only_dedup_and_capacity():\n    rows=[e('a','1','x'),e('a','2','y'),e('a','3','z'),e('a','4','x','release'),e('a','3','z')]\n\
+        \    assert dispatch(rows,0)==[['a','y'],['a','z']]\ndef test_tenants_order_and_input():\n    rows=[e('b','1','z'),e('a','1','z'),e('a','2','a')];\
+        \ original=deepcopy(rows)\n    assert dispatch(rows,0)==[['a','a'],['a','z'],['b','z']] and rows==original\n\
+        def test_circuit_and_generator():\n    rows=[e('a','1','x'),e('b','1','x'),e('b','2','x','release'),e('b','3','y')]\n\
+        \    assert dispatch(rows,0,(x for x in ['a'])) == [['b','y']]\n    assert dispatch([e('a','1','x'),e('a','2','x','release')],0)\
+        \ == []\n"
+  - type: format_check
+    id: ready
+    required: false
+    weight: 0.2
+    config:
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            const: ready

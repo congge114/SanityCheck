@@ -19,6 +19,7 @@ _WEIGHTS = {
     "deep": (0.68, 0.20, 0.12),
     "frontier": (0.72, 0.18, 0.10),
     "ultra": (0.74, 0.16, 0.10),
+    "vendor": (0.72, 0.18, 0.10),
     "custom": (0.60, 0.25, 0.15),
 }
 _GATEWAY_CAP = {GatewayStatus.GEO_RESTRICTED, GatewayStatus.UNREACHABLE}

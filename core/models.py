@@ -296,7 +296,7 @@ ValidatorSpec = Annotated[
           VisionCaptchaValidatorSpec, LlmJudgeValidatorSpec],
     Field(discriminator="type"),
 ]
-BenchmarkTier = Literal["lite", "standard", "deep", "frontier", "ultra", "custom"]
+BenchmarkTier = Literal["lite", "standard", "deep", "frontier", "ultra", "vendor", "custom"]
 
 
 class CaseGeneratorSpec(BaseModel):
@@ -348,7 +348,7 @@ class ModelStandardRule(BaseModel):
     min_reasoning_duration_ms: int = Field(default=0, ge=0, le=300000)
     fast_downgrade_ratio: float = Field(default=0.45, gt=0.0, le=1.0)
     slow_ratio_threshold: float = Field(default=1.45, ge=1.0, le=5.0)
-    recommended_tier: Literal["lite", "standard", "deep", "frontier", "ultra"] | None = None
+    recommended_tier: Literal["lite", "standard", "deep", "frontier", "ultra", "vendor"] | None = None
 
     @field_validator("model_pattern")
     @classmethod
@@ -403,6 +403,7 @@ class BenchmarkSuite(BaseModel):
     author: str = "SanityCheck"
     tags: list[str] = Field(default_factory=list)
     is_builtin: bool = False
+    target_agents: list[AgentId] = Field(default_factory=list)
     metadata: SuiteMetadata
     cases: list[BenchmarkCase]
     model_standards: list[ModelStandardRule] = Field(default_factory=list, max_length=32)

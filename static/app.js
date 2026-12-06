@@ -37,6 +37,7 @@ const TIERS = {
     deep: ["Deep", "覆盖不变量、压力测试与多轮约束"],
     frontier: ["Frontier", "旗舰分水岭：约束审计与动态调度"],
     ultra: ["Ultra", "参数化账本、并发、增量图与三轮约束"],
+    vendor: ["专属评测", "按所选软件与模型特性定制的高区分度专属题库"],
     custom: ["Custom", "自定义题库"],
 };
 const CAPS = {
@@ -315,6 +316,10 @@ window.sanityDashboard = function () {
             return this.viewMode === "live" && this.activeId
                 ? this.liveCases : this.record?.benchmark_report?.case_results ?? [];
         },
+        get visibleSuites() {
+            return this.suites.filter(suite => !suite.target_agents?.length || suite.target_agents.includes(this.agent))
+                .sort((a, b) => Number(Boolean(b.target_agents?.includes(this.agent))) - Number(Boolean(a.target_agents?.includes(this.agent))));
+        },
         get currentSuite() { return this.suites.find(suite => suite.id === this.selectedSuite); },
         get choosingManualModel() { return this.selectedModel === MANUAL_MODEL; },
         get agentOptions() {
@@ -449,7 +454,13 @@ window.sanityDashboard = function () {
         telemetryLabel(mode) { return TELEMETRY_MODES[mode] ?? mode; },
         time(date, showDate = false) { return shortTime(date, showDate); },
         tierName(tier) { return TIERS[tier]?.[0] ?? (tier === "network" ? "纯网络" : "自定义"); },
-        suiteHint(suite) { return suite.is_builtin ? TIERS[suite.tier]?.[1] : suite.description; },
+        suiteDisplayName(suite) { return suite.tier === "vendor" || !suite.is_builtin ? suite.name : this.tierName(suite.tier); },
+        suiteTargetLabel(suite) {
+            const names = {codex: "Codex", claude_code: "Claude", gemini_cli: "Gemini", openai_api: "API"};
+            return (suite.target_agents ?? []).map(id => `${names[id] ?? id} 专属`).join(" / ");
+        },
+        historyTierLabel(row) { return row.tier === "vendor" ? this.suites.find(suite => suite.id === row.suite_id)?.name ?? "专属评测" : this.tierName(row.tier); },
+        suiteHint(suite) { return suite.tier === "vendor" || !suite.is_builtin ? suite.description : TIERS[suite.tier]?.[1]; },
         routeLabel(mode) { return ROUTES[mode] ?? "待检测"; },
         agentName(agentId) { return AGENTS[agentId ?? "codex"]?.name ?? agentId; },
         statusLabel(status) { return STATES[status]?.[0] ?? "待测量"; },
@@ -545,6 +556,10 @@ window.sanityDashboard = function () {
                 selectedModel: this.selectedModel, manualModel: this.manualModel, reasoningEffort: this.reasoningEffort,
             });
             this.agent = id;
+            if (this.currentSuite?.target_agents?.length && !this.currentSuite.target_agents.includes(id)) {
+                this.selectedSuite = this.visibleSuites.find(suite => suite.target_agents?.includes(id))?.id ?? this.visibleSuites[0]?.id ?? "standard";
+                this.loadBaseline();
+            }
             if (this.viewMode === "history") this.returnLive();
             Object.assign(this, modelSelections.get(id) ?? {
                 selectedModel: id === "codex" ? this.config.codex_model ?? "" : "", manualModel: "", reasoningEffort: "",
@@ -709,7 +724,7 @@ window.sanityDashboard = function () {
 
         async loadSuites() {
             this.suites = await api("/api/suites");
-            if (!this.currentSuite) this.selectedSuite = this.suites[0]?.id ?? "";
+            if (!this.currentSuite || (this.currentSuite.target_agents?.length && !this.currentSuite.target_agents.includes(this.agent))) this.selectedSuite = this.visibleSuites[0]?.id ?? "";
             this.loadBaseline();
         },
         selectSuite(id) {

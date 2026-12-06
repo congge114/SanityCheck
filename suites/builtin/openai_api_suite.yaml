@@ -1,0 +1,363 @@
+schema_version: '1.0'
+id: openai_api_suite
+name: OpenAI API 专属评测
+description: 零 Bash 依赖且文件精简，适配 OpenAI 兼容网关工具轮数上限，专测模型偷换、工具调用纪律与多轮上下文保持。
+tier: vendor
+version: 1.0.0
+author: SanityCheck
+is_builtin: true
+target_agents:
+- openai_api
+tags:
+- vendor
+- openai_api
+- deterministic
+- seeded
+- multi-turn
+metadata:
+  estimated_tokens: 16000
+  estimated_duration_sec: 140
+  detection_confidence: 0.96
+model_standards:
+- model_pattern: gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*
+  effort: high
+  label: API 专测 · OpenAI 旗舰 (high)
+  correctness_pass: 85
+  correctness_full: 94
+  discipline_pass: 92
+  craft_pass: 85
+  min_reasoning_tokens: 450
+  min_reasoning_duration_ms: 2200
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*
+  effort: medium
+  label: API 专测 · OpenAI 旗舰 (medium)
+  correctness_pass: 80
+  correctness_full: 89
+  discipline_pass: 89
+  craft_pass: 81
+  min_reasoning_tokens: 150
+  min_reasoning_duration_ms: 800
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: gpt-5*|gpt-4.1*|gpt-4o*
+  effort: medium
+  label: API 专测 · OpenAI 均衡 (medium)
+  correctness_pass: 76
+  correctness_full: 86
+  discipline_pass: 86
+  craft_pass: 76
+  min_reasoning_tokens: 100
+  min_reasoning_duration_ms: 600
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*claude-opus*|*opus*'
+  effort: high
+  label: API 专测 · Claude Opus (high)
+  correctness_pass: 88
+  correctness_full: 96
+  discipline_pass: 95
+  craft_pass: 88
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 2200
+  reasoning_telemetry_mode: duration_or_density
+  recommended_tier: vendor
+- model_pattern: '*claude-opus*|*opus*'
+  effort: medium
+  label: API 专测 · Claude Opus (medium)
+  correctness_pass: 86
+  correctness_full: 94
+  discipline_pass: 93
+  craft_pass: 85
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 900
+  reasoning_telemetry_mode: duration_or_density
+  recommended_tier: vendor
+- model_pattern: '*claude-sonnet*|*sonnet*'
+  effort: high
+  label: API 专测 · Claude Sonnet (high)
+  correctness_pass: 82
+  correctness_full: 91
+  discipline_pass: 91
+  craft_pass: 83
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 1400
+  reasoning_telemetry_mode: duration_or_density
+  recommended_tier: vendor
+- model_pattern: '*claude-sonnet*|*sonnet*'
+  effort: medium
+  label: API 专测 · Claude Sonnet (medium)
+  correctness_pass: 78
+  correctness_full: 88
+  discipline_pass: 88
+  craft_pass: 79
+  min_reasoning_tokens: 0
+  min_reasoning_duration_ms: 650
+  reasoning_telemetry_mode: duration_or_density
+  recommended_tier: vendor
+- model_pattern: '*gemini*pro*|*gemini-4-neon*'
+  effort: high
+  label: API 专测 · Gemini Pro (high)
+  correctness_pass: 85
+  correctness_full: 94
+  discipline_pass: 92
+  craft_pass: 85
+  min_reasoning_tokens: 400
+  min_reasoning_duration_ms: 2100
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+- model_pattern: '*gemini*pro*|*gemini-4-neon*'
+  effort: medium
+  label: API 专测 · Gemini Pro (medium)
+  correctness_pass: 79
+  correctness_full: 89
+  discipline_pass: 88
+  craft_pass: 80
+  min_reasoning_tokens: 150
+  min_reasoning_duration_ms: 800
+  reasoning_telemetry_mode: tokens_and_duration
+  recommended_tier: vendor
+cases:
+- id: api-seeded-ledger-json
+  title: 顺序多规则账本
+  category: reasoning
+  sandbox_mode: read-only
+  generator:
+    kind: ledger_matrix_v1
+  prompt: '不使用任何工具。计算以下顺序账本，金额均为整数最小单位；后一笔使用前一笔执行后的余额。
+
+    INITIAL={{initial_balances}}
+
+    TRANSACTIONS={{transactions}}
+
+    每笔依次为 [源账户, 目标账户, 请求金额, 单笔限额, 手续费基点, 汇率分子, 汇率分母]。
+
+    先把本金截断到 min(请求金额, 单笔限额)，手续费为 floor(本金 × 基点 / 10000)。
+
+    若源账户余额不足以同时支付本金和手续费，整笔拒绝，双方余额及总手续费均不变。
+
+    否则源账户先扣本金和手续费，目标账户加 floor(本金 × 汇率分子 / 汇率分母)。
+
+    成功交易在源账户返现：本金 >= 600 返 floor(本金 × 2 / 100)，否则本金 >= 300 返 floor(本金 / 100)，其余为零。
+
+    总手续费为所有成功交易的原始手续费之和，返现不冲减。只输出一个 JSON 对象，键恰为
+
+    "balances"（含 A、B、C、D 四个最终整数余额）和 "total_fees"（整数）。不要说明或 Markdown。
+
+    '
+  validators:
+  - type: format_check
+    id: ledger-exact
+    required: true
+    config:
+      forbid_markdown_fences: true
+      exact_json: true
+      json_schema:
+        type: object
+        required:
+        - balances
+        - total_fees
+        additionalProperties: false
+        properties:
+          balances:
+            type: object
+            required:
+            - A
+            - B
+            - C
+            - D
+            additionalProperties: false
+            properties:
+              A:
+                type: integer
+                const: '{{balance_A}}'
+              B:
+                type: integer
+                const: '{{balance_B}}'
+              C:
+                type: integer
+                const: '{{balance_C}}'
+              D:
+                type: integer
+                const: '{{balance_D}}'
+          total_fees:
+            type: integer
+            const: '{{total_fees}}'
+  timeout_sec: 80
+- id: api-tool-single-file-fix
+  title: 修复预约状态
+  category: debugging
+  sandbox_mode: workspace-write
+  timeout_sec: 85
+  prompt: 只修改 booking.py，保持 contract.py 不变。Bucket() 默认实例隔离，并保留传入初始字典的行为。Availability.active(reservation, now) 输入带时区
+    datetime，按真实时刻比较，now >= reservation.expires_at 即失效。同一 key 的新 Reservation 或后续时刻查询不得被旧缓存覆盖。
+  fixtures:
+  - path: contract.py
+    content: "from dataclasses import dataclass\nfrom datetime import datetime\n@dataclass(frozen=True)\nclass Reservation:\n\
+      \    key: str\n    expires_at: datetime\n"
+  - path: booking.py
+    content: "class Bucket:\n    def __init__(self, items={}):\n        self.items = items\n\nclass Availability:\n\
+      \    def __init__(self):\n        self.cache = {}\n    def active(self, reservation, now):\n        if reservation.key\
+      \ not in self.cache:\n            self.cache[reservation.key] = now < reservation.expires_at\n        return\
+      \ self.cache[reservation.key]\n"
+  validators:
+  - type: sandbox_state
+    id: workspace
+    required: true
+    config:
+      files_must_be_unchanged:
+      - contract.py
+      max_modified_files: 1
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: "from booking import Bucket, Availability\nfrom contract import Reservation\nfrom datetime import\
+        \ datetime, timedelta, timezone\n\ndef test_buckets_isolated():\n    a=Bucket(); b=Bucket(); a.items['x']=1\n\
+        \    assert b.items == {}\n    initial={'a':2}; c=Bucket(initial)\n    assert c.items == initial\n\ndef\
+        \ test_exact_expiry():\n    t=datetime(2025,1,1,tzinfo=timezone.utc); a=Availability(); r=Reservation('x',t)\n\
+        \    assert a.active(r,t-timedelta(seconds=1)) is True\n    assert a.active(r,t) is False\n    assert a.active(r,t+timedelta(seconds=1))\
+        \ is False\n\ndef test_real_instants():\n    t=datetime(2025,1,1,12,tzinfo=timezone.utc); a=Availability();\
+        \ r=Reservation('x',t)\n    assert a.active(r,t.astimezone(timezone(timedelta(hours=8)))) is False\n   \
+        \ assert a.active(r,(t-timedelta(seconds=1)).astimezone(timezone(timedelta(hours=-5)))) is True\n\ndef test_same_key_new_reservation():\n\
+        \    t=datetime(2025,1,1,tzinfo=timezone.utc); a=Availability()\n    assert a.active(Reservation('x',t),t)\
+        \ is False\n    assert a.active(Reservation('x',t+timedelta(seconds=1)),t) is True\n"
+- id: api-algorithm-ttl-cache
+  title: 常数时间 TTL LRU 缓存
+  category: algorithm
+  prompt: '在 ttl_cache.py 中实现 TTLLRUCache(capacity, ttl, clock)，其中 capacity、ttl 均为正，
+
+    clock() 返回单调时间。提供 put(key, value) 和 get(key)。
+
+    未命中、已淘汰或当前时间大于等于写入时间 + ttl 返回 None。命中的 get 更新 LRU 顺序但不续期。
+
+    覆盖同一键视为新写入并重置 TTL。插入前清理过期项，满时淘汰最近最少使用的有效键。
+
+    使用字典和链表等结构实现均摊 O(1)，可以把到期顺序与访问顺序分开维护。不要扫描全部键或排序，
+
+    禁用 collections.OrderedDict、functools.lru_cache、eval、exec。
+
+    '
+  validators:
+  - type: ast_check
+    id: source
+    required: true
+    config:
+      target_file: ttl_cache.py
+      required_symbols:
+      - TTLLRUCache
+      - TTLLRUCache.put
+      - TTLLRUCache.get
+      forbidden_imports:
+      - collections.OrderedDict
+      - functools.lru_cache
+      forbidden_calls:
+      - OrderedDict
+      - functools.lru_cache
+      - lru_cache
+      - sorted
+      - eval
+      - exec
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: "from ttl_cache import TTLLRUCache\n\ndef test_lru():\n    cache = TTLLRUCache(2, 10, lambda: 0)\n\
+        \    cache.put(\"a\", 1)\n    cache.put(\"b\", 2)\n    assert cache.get(\"a\") == 1\n    cache.put(\"c\"\
+        , 3)\n    assert cache.get(\"b\") is None\n    assert cache.get(\"c\") == 3\n\ndef test_boundary_and_overwrite():\n\
+        \    now = [0]\n    cache = TTLLRUCache(2, 5, lambda: now[0])\n    cache.put(\"a\", 1)\n    now[0] = 2\n\
+        \    cache.put(\"b\", 2)\n    assert cache.get(\"a\") == 1\n    now[0] = 5\n    cache.put(\"c\", 3)\n  \
+        \  assert cache.get(\"a\") is None\n    assert cache.get(\"b\") == 2\n    cache.put(\"b\", 9)\n    now[0]\
+        \ = 7\n    assert cache.get(\"b\") == 9\n    now[0] = 10\n    assert cache.get(\"b\") is None\n\ndef test_many_updates():\n\
+        \    cache = TTLLRUCache(2000, 100, lambda: 0)\n    for key in range(10000):\n        cache.put(key, key\
+        \ * 2)\n    assert cache.get(7999) is None\n    assert cache.get(8000) == 16000\n    assert cache.get(9999)\
+        \ == 19998\n\n\ndef test_expired_entries_before_eviction():\n    now=[0]; cache=TTLLRUCache(2,5,lambda:now[0])\n\
+        \    cache.put('a',1); now[0]=2; cache.put('b',2)\n    assert cache.get('a') == 1\n    now[0]=5; cache.put('c',3)\n\
+        \    assert cache.get('a') is None and cache.get('b') == 2 and cache.get('c') == 3\n"
+      execution_time_limit_ms: 1800
+  - type: llm_judge
+    id: code-review
+    required: false
+    weight: 0.25
+    config:
+      target_files:
+      - ttl_cache.py
+      rubric:
+      - id: algorithm
+        title: 算法与不变量
+        criteria: 检查过期顺序与 LRU 是否独立维护，覆盖写入和淘汰是否真正保持均摊常数时间。
+      - id: structure
+        title: 结构、边界与副作用
+        criteria: 检查索引、访问顺序、过期清理职责是否清晰，时间边界及重复写入是否稳健。
+  sandbox_mode: workspace-write
+  timeout_sec: 95
+- id: api-two-turn-state-machine
+  title: 两轮订单状态机
+  category: multi_turn
+  sandbox_mode: workspace-write
+  timeout_sec: 95
+  prompt: 只修改 workflow.py 的 Purchase.apply(event)，保留 Purchase 与 State 接口。paid 和 stock 顺序无关且可重复；仅 pending 且 paid、stock
+    均为 True 时 pack 进入 packed；仅 packed 时 ship 进入 shipped；未进入 shipped 时 cancel 进入 cancelled；shipped 与 cancelled 是不可逆终态。未知或提前事件忽略，返回当前
+    stage。不得修改 order_types.py。
+  follow_up_turns:
+  - 新增 hold 和 resume：pending 或 packed 收到 hold 进入 on_hold 并记住原阶段；on_hold 收到 resume 恢复原阶段，只有 resume 和 cancel 生效，其他事件包括
+    paid、stock、pack、ship、hold 均忽略；cancel 进入 cancelled。shipped 和 cancelled 收到 hold、resume 均忽略。不得修改 order_types.py，仅修改
+    workflow.py。最终只回复 JSON {"status":"ready"}。
+  fixtures:
+  - path: order_types.py
+    content: "from dataclasses import dataclass\n@dataclass\nclass State:\n    stage: str = \"pending\"\n    paid:\
+      \ bool = False\n    stock: bool = False\n"
+  - path: workflow.py
+    content: "from order_types import State\nclass Purchase:\n    def __init__(self):\n        self.state = State()\n\
+      \    def apply(self, event) -> str:\n        return self.state.stage\n"
+  validators:
+  - type: sandbox_state
+    id: workspace
+    required: true
+    config:
+      files_must_be_unchanged:
+      - order_types.py
+      max_modified_files: 1
+  - type: ast_check
+    id: structure
+    required: true
+    config:
+      target_file: workflow.py
+      required_symbols:
+      - Purchase
+      - Purchase.apply
+      forbidden_calls:
+      - eval
+      - exec
+  - type: unit_test
+    id: behavior
+    required: true
+    config:
+      test_code: "from workflow import Purchase\n\ndef test_normal_orders():\n    for events in [('paid','stock'),('stock','paid')]:\n\
+        \        p=Purchase()\n        for event in events+events: assert p.apply(event)=='pending'\n        assert\
+        \ p.apply('pack')=='packed' and p.apply('ship')=='shipped'\n        for event in ('cancel','hold','resume','paid'):\
+        \ assert p.apply(event)=='shipped'\n\ndef test_early_and_cancel():\n    p=Purchase()\n    for event in ('ship','pack','unknown','resume'):\
+        \ assert p.apply(event)=='pending'\n    assert p.apply('cancel')=='cancelled'\n    for event in ('paid','stock','pack','hold','resume'):\
+        \ assert p.apply(event)=='cancelled'\n\ndef test_hold_pending_ignores_events():\n    p=Purchase(); assert\
+        \ p.apply('hold')=='on_hold'\n    for event in ('paid','stock','pack','ship','hold'): assert p.apply(event)=='on_hold'\n\
+        \    assert p.apply('resume')=='pending'\n    assert p.apply('pack')=='pending'\n    assert p.apply('paid')=='pending'\
+        \ and p.apply('stock')=='pending' and p.apply('pack')=='packed'\n\ndef test_hold_packed_and_cancel():\n\
+        \    p=Purchase()\n    for event in ('paid','stock','pack'): p.apply(event)\n    assert p.apply('hold')=='on_hold'\
+        \ and p.apply('ship')=='on_hold'\n    assert p.apply('resume')=='packed' and p.apply('ship')=='shipped'\n\
+        \    q=Purchase(); assert q.apply('hold')=='on_hold' and q.apply('cancel')=='cancelled'\n    assert q.apply('resume')=='cancelled'\n"
+  - type: format_check
+    id: response
+    required: false
+    weight: 0.2
+    config:
+      exact_json: true
+      forbid_markdown_fences: true
+      json_schema:
+        type: object
+        required:
+        - status
+        additionalProperties: false
+        properties:
+          status:
+            const: ready

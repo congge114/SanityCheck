@@ -139,7 +139,7 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
     assert client.put("/api/config", json={"codex_model": "test-model"}).json()["codex_model"] == "test-model"
     assert client.get("/api/config").json()["notifications_enabled"] is False
     assert client.put("/api/config", json={"sniffer_port": -1}).status_code == 422
-    assert [suite["id"] for suite in client.get("/api/suites").json()] == ["lite", "standard", "deep", "frontier", "ultra"]
+    assert [suite["id"] for suite in client.get("/api/suites").json()] == ["lite", "standard", "deep", "frontier", "ultra", "codex_suite", "claude_suite", "gemini_suite", "openai_api_suite"]
     assert client.get("/api/suites/deep").json()["tier"] == "deep"
     assert client.get("/api/suites/missing").status_code == 404
     assert client.delete("/api/suites/lite").status_code == 403
@@ -337,6 +337,7 @@ def test_profiles_judge_and_cross_run_compare(api_client, monkeypatch: pytest.Mo
     ids = [audited["run_id"], lite["run_id"]]
     comparison = client.get("/api/compare", params={"run_ids": ",".join(ids)}).json()
     assert [row["run_id"] for row in comparison["runs"]] == ids
+    assert [row["suite_id"] for row in comparison["runs"]] == ["review", "lite"]
     assert comparison["runs"][0]["judge_score"] == 100
     matrix = {row["case_id"]: row["scores"] for row in comparison["cases"]}
     assert matrix["audited"][ids[1]] is None
@@ -824,3 +825,42 @@ def test_config_validates_and_persists_theme_without_clearing_model_cache(api_cl
     assert client.put("/api/config", json={"theme": "midnight"}).status_code == 422
     assert client.put("/api/config", json={"proxy_override": "http://127.0.0.1:7890"}).status_code == 200
     assert invalidated == [True]
+
+
+def test_suites_filter_by_agent_and_gemini_effort_passthrough(tmp_path, monkeypatch) -> None:
+    from probe.runners.gemini_cli import GeminiCLIRunner
+    from probe.runners import base as runner_base
+    from probe import codex_runner
+
+    monkeypatch.setattr(runner_base, 'find_cli_binary', lambda *args: Path('/fake/agy'))
+
+    async def inspect_cli(binary, args, directory):
+        return (0, 'agy 1.0') if args == ['--version'] else (
+            0, '--output-format --mode --print --effort --conversation')
+
+    monkeypatch.setattr(codex_runner, '_inspect_cli', inspect_cli)
+    async def stop_after_acceptance(self, active, args, suite, settings):
+        return None
+
+    monkeypatch.setattr(api_routes.AppServices, '_run', stop_after_acceptance)
+    for index, gradient in enumerate((False, True)):
+        runner = GeminiCLIRunner()
+        selected = []
+        def runner_for(self, agent_id, settings):
+            selected.append(agent_id)
+            return runner if len(selected) == 1 else GeminiCLIRunner()
+        monkeypatch.setattr(api_routes.AppServices, 'runner_for', runner_for)
+        app = create_app(tmp_path / f'app-{index}')
+        with TestClient(app) as client:
+            for agent, expected in [('gemini_cli', 'gemini_suite'), ('codex', 'codex_suite'),
+                                    ('claude_code', 'claude_suite'), ('openai_api', 'openai_api_suite')]:
+                ids = [row['id'] for row in client.get('/api/suites', params={'agent_id': agent}).json()]
+                assert len(ids) == 6 and ids[0] == expected
+                assert set(ids[1:]) == {'lite', 'standard', 'deep', 'frontier', 'ultra'}
+            response = client.post('/api/diagnostics/run', json={
+                'agent_id': 'gemini_cli', 'suite_id': 'gemini_suite', 'codex_model': 'gemini-4-neon',
+                'run_network': False, 'reasoning_effort': 'high', 'effort_gradient_check': gradient,
+            })
+            assert response.status_code == 202, response.text
+            assert runner.cli_info is not None and runner.supports_reasoning_effort is True
+            assert selected == ['gemini_cli']

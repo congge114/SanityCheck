@@ -312,7 +312,7 @@ def test_frontier_scheduler_varies_and_replays_with_independent_simulation(tmp_d
 def test_frontier_is_discoverable_and_uses_suite_standards(tmp_data_dir: Path) -> None:
     with TestClient(create_app(tmp_data_dir)) as client:
         suites = client.get("/api/suites").json()
-        assert [suite["id"] for suite in suites] == ["lite", "standard", "deep", "frontier", "ultra"]
+        assert [suite["id"] for suite in suites] == ["lite", "standard", "deep", "frontier", "ultra", "codex_suite", "claude_suite", "gemini_suite", "openai_api_suite"]
         assert client.get("/api/suites/frontier").json() == suites[3]
         assert client.get("/api/baseline?tier=frontier").status_code == 200
         for agent, model, effort in (
