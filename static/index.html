@@ -51,33 +51,18 @@
         <symbol id="i-radio" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4"/></symbol>
     </svg>
 
-    <!-- Giant Codex Icon Backdrop (refracted through Liquid Glass) -->
+    <!-- Giant Blossom Watermark Backdrop (refracted through Liquid Glass) -->
     <div class="codex-backdrop" aria-hidden="true">
         <svg class="codex-watermark" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
             <defs>
-                <linearGradient id="codex-shell-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stop-color="#5e6ad2" stop-opacity="0.22"/>
-                    <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.16"/>
-                    <stop offset="100%" stop-color="#10b981" stop-opacity="0.18"/>
-                </linearGradient>
-                <linearGradient id="codex-stroke-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stop-color="#4f5bd5" stop-opacity="0.42"/>
-                    <stop offset="100%" stop-color="#0284c7" stop-opacity="0.32"/>
-                </linearGradient>
-                <linearGradient id="codex-glyph-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stop-color="#4f5bd5" stop-opacity="0.46"/>
-                    <stop offset="100%" stop-color="#0284c7" stop-opacity="0.36"/>
+                <linearGradient id="codex-blossom-grad" gradientUnits="userSpaceOnUse" x1="56" y1="56" x2="456" y2="456">
+                    <stop offset="0%" stop-color="var(--watermark-c1)"/>
+                    <stop offset="52%" stop-color="var(--watermark-c2)"/>
+                    <stop offset="100%" stop-color="var(--watermark-c3)"/>
                 </linearGradient>
             </defs>
-            <!-- Outer Rounded Squircle Shell -->
-            <rect x="44" y="44" width="424" height="424" rx="116" fill="url(#codex-shell-grad)" stroke="url(#codex-stroke-grad)" stroke-width="5"/>
-            <!-- Inner Glass Ring -->
-            <rect class="codex-watermark-ring" x="76" y="76" width="360" height="360" rx="88" fill="none" stroke="rgba(255,255,255,0.65)" stroke-width="3"/>
-            <!-- Subtle Hexagonal Neural Orbit -->
-            <polygon points="256,104 388,180 388,332 256,408 124,332 124,180" fill="none" stroke="url(#codex-stroke-grad)" stroke-width="3" stroke-dasharray="10 10"/>
-            <!-- Iconic Codex Prompt Glyph: >_ -->
-            <path d="M164 196 L246 256 L164 316" fill="none" stroke="url(#codex-glyph-grad)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
-            <line x1="264" y1="316" x2="348" y2="316" stroke="url(#codex-glyph-grad)" stroke-width="26" stroke-linecap="round"/>
+            <path d="M314.00 289.49L314.00 138.00A92 92 0 0 0 130.06 134.69 M256.00 322.97L387.19 247.23A92 92 0 0 0 298.08 86.28 M198.00 289.49L329.19 365.23A92 92 0 0 0 424.03 207.59 M198.00 222.51L198.00 374.00A92 92 0 0 0 381.94 377.31 M256.00 189.03L124.81 264.77A92 92 0 0 0 213.92 425.72 M314.00 222.51L182.81 146.77A92 92 0 0 0 87.97 304.41"
+                  fill="none" stroke="url(#codex-blossom-grad)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
     </div>
 

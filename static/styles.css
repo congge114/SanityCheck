@@ -39,6 +39,9 @@
     --info: #4f5bd5;
     --warn: #d97706;
     --bad: #dc2626;
+    --watermark-c1: #4f5bd5;
+    --watermark-c2: #0284c7;
+    --watermark-c3: #10b981;
 
     --radius-xs: 6px;
     --radius-sm: 9px;
@@ -88,11 +91,11 @@ body {
     place-items: center;
 }
 .codex-watermark {
-    width: min(86vmin, 820px);
-    height: min(86vmin, 820px);
-    transform: translate(6%, 2%) rotate(-6deg);
-    opacity: 0.92;
-    filter: drop-shadow(0 28px 60px rgba(79, 91, 213, 0.11));
+    width: min(84vmin, 780px);
+    height: min(84vmin, 780px);
+    transform: translate(6%, 2%);
+    opacity: 0.34;
+    filter: drop-shadow(0 28px 60px rgba(79, 91, 213, 0.14));
 }
 
 h1, h2, h3, h4, p { margin: 0; }
@@ -1361,6 +1364,9 @@ dialog::backdrop {
     --info: #818cf8;
     --warn: #fbbf24;
     --bad: #f87171;
+    --watermark-c1: #818cf8;
+    --watermark-c2: #38bdf8;
+    --watermark-c3: #34d399;
 
     scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
 }
@@ -1373,11 +1379,8 @@ dialog::backdrop {
     background-attachment: fixed;
 }
 :root[data-theme="dark"] .codex-watermark {
-    opacity: 0.42;
-    filter: drop-shadow(0 28px 60px rgba(56, 189, 248, 0.14));
-}
-:root[data-theme="dark"] .codex-watermark-ring {
-    stroke: rgba(148, 163, 184, 0.24);
+    opacity: 0.22;
+    filter: drop-shadow(0 28px 60px rgba(56, 189, 248, 0.18));
 }
 :root[data-theme="dark"] .sidebar {
     box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.05), 10px 0 32px rgba(2, 6, 23, 0.42);

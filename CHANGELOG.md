@@ -10,12 +10,12 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.0.5`（commit `049e08a`，`origin/main` 已同步）
-  - 本地工作区：含 **T12 + 亮暗主题切换** 改动（**待 `git commit` / `git push`**）
+  - 最新 Tag：`v3.0.6`（commit `c335240`，`origin/main` 已同步）
+  - 本地工作区：大号背景水印更换为六瓣花结矢量 SVG（**待 `git commit` / `git push`**）
 - **验证基线**：
   - `pytest -q`：**450 passed**
   - `scripts/build_app.py --check`：**6/6 PASS**
-  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（均含 T12 与亮暗主题切换）
+  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含六瓣花结背景水印）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -58,13 +58,19 @@
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
 ### P2 · 待提交/推送改动
-- 本次 **T12 + 亮暗主题切换** 改动位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（必要时顺手打 `v3.0.6` tag）。
+- 本次背景水印更换（`static/index.html`、`static/styles.css`、`CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地工作区 · T12 + 亮暗主题，待 commit / push）
+### [Unreleased] — 2026-12-06（本地工作区，待 commit / push）
+- **背景水印更新**（`static/index.html`、`static/styles.css`）：
+  - 将大号 Liquid Glass 背景水印从圆角方框 `>_` 更换为纯矢量无缝单路径 **六瓣交织花结 SVG**（100% 离线，零缩放失真、零交叉叠色），通过 `--watermark-c1/c2/c3` 与 `.codex-watermark` 透明度自动适配浅色与深色（Obsidian Liquid Glass）主题。
+
+---
+
+### `v3.0.6` — 2026-12-06（commit `c335240` · T12 + 亮暗主题）
 **主题：全 CLI 跑题代理透传与脱敏 + `agy` 报错可观测性/硬错误止损 + 液态玻璃亮/暗/跟随系统主题切换**
 
 - **公共 CLI 代理透传与 JSON 转义脱敏**（`probe/runners/base.py`、`probe/codex_runner.py`、`probe/agent_models.py`、`api/routes.py`）：
