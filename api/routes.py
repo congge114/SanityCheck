@@ -16,13 +16,13 @@ from core.events import EventBus
 from core.models import (
     AgentId, AgentStatusItem, AppliedModelStandard, BenchmarkReport, BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus,
     CodexAuthResetResult, CodexModelsResponse, DiagnosticRunRecord, ModelStandardRule, NetworkProbeReport,
-    SnifferMetricEvent, SnifferStatus, utc_now,
+    ModelVendorInfo, SnifferMetricEvent, SnifferStatus, VendorDetectionResult, utc_now,
 )
 from core.notifier import send_notification
 from core.paths import get_data_dir
 from core.profiles import (
-    BUILTIN_MODEL_STANDARDS, MODEL_PROFILES, ModelProfileId, ModelProfileSpec,
-    resolve_model_standard,
+    BUILTIN_MODEL_STANDARDS, MODEL_PROFILES, MODEL_VENDORS, VALID_VENDOR_IDS,
+    ModelProfileId, ModelProfileSpec, detect_model_vendor, resolve_model_standard,
 )
 from core.proxy_detect import ProxyDetector
 from core.scorer import SanityScorer, evaluate_effort_gradient
@@ -481,6 +481,26 @@ class BuiltinStandardEntry(BaseModel):
 class StandardsResponse(BaseModel):
     builtin: list[BuiltinStandardEntry]
     resolved: AppliedModelStandard | None = None
+    detected_vendor: VendorDetectionResult | None = None
+
+
+class VendorsResponse(BaseModel):
+    vendors: list[ModelVendorInfo]
+    detected: VendorDetectionResult | None = None
+
+
+@router.get("/vendors")
+async def vendors(
+    model: str | None = None,
+    agent_id: AgentId | None = None,
+    vendor_id: str | None = None,
+) -> VendorsResponse:
+    if vendor_id and vendor_id != "auto" and vendor_id not in VALID_VENDOR_IDS:
+        raise HTTPException(422, "Invalid vendor_id")
+    detected = None
+    if any(value is not None for value in (model, agent_id, vendor_id)):
+        detected = detect_model_vendor(model, agent_id, vendor_id)
+    return VendorsResponse(vendors=list(MODEL_VENDORS), detected=detected)
 
 
 @router.get("/standards")
@@ -493,12 +513,15 @@ async def standards(
     suite_id: str | None = None,
 ) -> StandardsResponse:
     resolved = None
+    detected = None
     if any(value is not None for value in (model, reasoning_effort, agent_id, profile_id, suite_id)):
         suite = await _get_suite(_services(request), suite_id) if suite_id is not None else None
         _, resolved = resolve_model_standard(profile_id or "auto", agent_id or "codex", model, reasoning_effort, suite)
+        detected = detect_model_vendor(model, agent_id)
     return StandardsResponse(
         builtin=[BuiltinStandardEntry(vendor_family=family, rule=rule) for family, rule in BUILTIN_MODEL_STANDARDS],
         resolved=resolved,
+        detected_vendor=detected,
     )
 
 
@@ -563,9 +586,22 @@ async def probe_network(
 
 
 @router.get("/suites")
-async def list_suites(request: Request, agent_id: AgentId | None = None) -> list[BenchmarkSuite]:
+async def list_suites(
+    request: Request,
+    agent_id: AgentId | None = None,
+    vendor_id: str | None = None,
+    model: str | None = None,
+) -> list[BenchmarkSuite]:
+    if vendor_id is not None and vendor_id != "auto":
+        if vendor_id not in VALID_VENDOR_IDS:
+            raise HTTPException(422, "Invalid vendor_id")
+    elif model is not None or vendor_id == "auto":
+        vendor_id = detect_model_vendor(model, agent_id).vendor_id
+    loader = _services(request).suites
     try:
-        return await asyncio.to_thread(_services(request).suites.list_all_suites, agent_id=agent_id)
+        if vendor_id is not None:
+            return await asyncio.to_thread(loader.list_all_suites, vendor_id=vendor_id)
+        return await asyncio.to_thread(loader.list_all_suites, agent_id=agent_id)
     except SuiteValidationError as exc:
         raise HTTPException(422, exc.field_errors) from None
 
@@ -608,6 +644,8 @@ async def get_suite(request: Request, suite_id: str) -> BenchmarkSuite:
 async def delete_suite(request: Request, suite_id: str) -> Response:
     services = _services(request)
     async with services._suite_lock:
+        if suite_id.casefold() == "vendor_cases":
+            raise HTTPException(403, "Built-in suites cannot be deleted")
         suite = await _get_suite(services, suite_id)
         if suite.is_builtin:
             raise HTTPException(403, "Built-in suites cannot be deleted")

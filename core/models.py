@@ -6,7 +6,9 @@ from typing import Annotated, Any, Literal, Union
 from unicodedata import category
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, ValidationInfo, field_validator, model_serializer,
+)
 
 Score = Annotated[float, Field(ge=0, le=100)]
 Confidence = Annotated[float, Field(ge=0, le=1)]
@@ -52,6 +54,23 @@ class GatewayStatus(StrEnum):
 
 
 AgentId = Literal["codex", "claude_code", "gemini_cli", "openai_api"]
+
+
+class ModelVendorInfo(BaseModel):
+    vendor_id: str
+    name: str
+    short_name: str
+    description: str
+    example_models: list[str] = Field(default_factory=list)
+
+
+class VendorDetectionResult(BaseModel):
+    vendor_id: str
+    name: str
+    short_name: str
+    matched_by: Literal["model", "agent_default", "manual", "fallback"]
+    model_family: str
+    recommended_tier: Literal["lite", "standard", "deep", "ultra"] = "standard"
 
 
 class AgentStatusItem(BaseModel):
@@ -407,6 +426,15 @@ class BenchmarkSuite(BaseModel):
     metadata: SuiteMetadata
     cases: list[BenchmarkCase]
     model_standards: list[ModelStandardRule] = Field(default_factory=list, max_length=32)
+    vendor_id: str | None = None
+
+    @model_serializer(mode="wrap", when_used="json")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        # Keep the legacy JSON shape for suites with no vendor association.
+        data = handler(self)
+        if self.vendor_id is None:
+            data.pop("vendor_id", None)
+        return data
 
 
 class ValidatorResult(BaseModel):

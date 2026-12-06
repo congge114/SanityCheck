@@ -156,9 +156,12 @@
                     <label class="side-field" x-show="choosingManualModel">
                         <span>自定义模型 ID</span>
                         <input class="control mono" :maxlength="agent === 'openai_api' ? 256 : 128" x-model.trim="manualModel"
-                               placeholder="例如 gpt-5.3-codex" spellcheck="false" autocomplete="off"
-                               :aria-invalid="!modelValid" @input.debounce.250ms="modelChanged()">
+                               list="relay-model-presets" placeholder="例如 deepseek-r1、qwen3-coder-plus、glm-4.7"
+                               spellcheck="false" autocomplete="off" :aria-invalid="!modelValid" @input="modelChanged()">
                     </label>
+                    <datalist id="relay-model-presets">
+                        <template x-for="slug in vendorPresetModels" :key="slug"><option :value="slug"></option></template>
+                    </datalist>
 
                     <label class="side-field">
                         <span>推理强度</span>
@@ -246,6 +249,21 @@
                         <svg class="icon"><use href="#i-folder"/></svg>
                     </button>
                 </div>
+                <div class="vendor-bar">
+                    <div class="vendor-bar-head">
+                        <strong x-text="activeVendorInfo.name"></strong>
+                        <span class="chip info" x-show="vendorOverride !== 'auto'">手动指定</span>
+                        <span class="chip good" x-show="vendorOverride === 'auto' && detectedVendor?.matched_by === 'model'">自动识别</span>
+                        <span class="chip dim" x-show="vendorOverride === 'auto' && detectedVendor?.matched_by === 'agent_default'">软件默认</span>
+                        <span class="chip dim" x-show="vendorOverride === 'auto' && (!detectedVendor || detectedVendor.matched_by === 'fallback')">通用回退</span>
+                    </div>
+                    <select class="control select-control vendor-select" aria-label="模型厂商题库" x-model="vendorOverride" @change="vendorOverrideChanged()">
+                        <option value="auto" x-text="'自动识别 · ' + detectedVendorShortName"></option>
+                        <template x-for="vendor in vendors" :key="vendor.vendor_id">
+                            <option :value="vendor.vendor_id" x-text="vendor.name"></option>
+                        </template>
+                    </select>
+                </div>
                 <div class="suite-nav">
                     <template x-for="suite in visibleSuites" :key="suite.id">
                         <button class="suite-nav-item" :class="suite.id === selectedSuite && 'selected'" type="button"
@@ -253,16 +271,16 @@
                             <span class="suite-nav-top">
                                 <span class="suite-nav-dot" aria-hidden="true"></span>
                                 <span class="suite-nav-name" x-text="suiteDisplayName(suite)"></span>
-                                <span class="chip good" x-show="suite.tier === 'vendor' && suite.is_builtin">专属</span>
-                                <span class="chip info" x-show="suite.id === 'standard' && suite.is_builtin">推荐</span>
-                                <span class="chip info" x-show="suite.id === 'frontier' && suite.is_builtin">旗舰</span>
-                                <span class="chip warn" x-show="suite.id === 'ultra' && suite.is_builtin">极限</span>
+                                <span class="chip dim" x-show="suite.tier === 'lite' && suite.is_builtin">快速</span>
+                                <span class="chip info" x-show="suite.tier === 'standard' && suite.is_builtin">推荐</span>
+                                <span class="chip good" x-show="suite.tier === 'deep' && suite.is_builtin">满血</span>
+                                <span class="chip warn" x-show="suite.tier === 'ultra' && suite.is_builtin">极限</span>
                                 <span class="chip dim" x-show="!suite.is_builtin">自定义</span>
                             </span>
                             <span class="suite-nav-meta mono">
                                 <span><b x-text="suite.cases.length"></b> 题</span>
                                 <span><b x-text="suite.metadata.estimated_duration_sec + 's'"></b></span>
-                                <span style="margin-left:auto" class="good" x-text="pct(suite.metadata.detection_confidence)"></span>
+                                <span class="good" x-text="pct(suite.metadata.detection_confidence)"></span>
                             </span>
                         </button>
                     </template>
@@ -316,7 +334,7 @@
                 <div class="breadcrumb">
                     <span class="breadcrumb-title">诊断总览</span>
                     <span class="breadcrumb-sep">/</span>
-                    <span class="breadcrumb-meta" x-text="baseline?.sample_count ? (tierName(currentSuite?.tier) + ' 基线 · ' + baseline.sample_count + ' 样本 · 中位 ' + fmt(baseline.baseline_median_score, 1)) : (currentSuite ? suiteHint(currentSuite) : '就绪')"></span>
+                    <span class="breadcrumb-meta" x-text="baseline?.sample_count ? ((currentSuite?.vendor_id ? currentSuite.name : tierName(currentSuite?.tier)) + ' 基线 · ' + baseline.sample_count + ' 样本 · 中位 ' + fmt(baseline.baseline_median_score, 1)) : (currentSuite ? currentSuite.name + ' · ' + suiteHint(currentSuite) : '就绪')"></span>
                 </div>
 
                 <div class="stage-actions">
@@ -1027,7 +1045,7 @@
                 </button>
             </header>
             <div class="drawer-body">
-                <p class="template-note">下载 YAML / JSON 标准模板（含 OpenAI / Claude / Gemini 多模型标准示例）。</p>
+                <p class="template-note">支持 12 家主流厂商的多模型评判标准。下载 YAML / JSON 标准模板查看示例。</p>
                 <div class="template-buttons">
                     <a class="btn btn-xs btn-ghost" href="/api/suites/template?format=yaml" download><svg class="icon"><use href="#i-download"/></svg>YAML 模板</a>
                     <a class="btn btn-xs btn-ghost" href="/api/suites/template?format=json" download><svg class="icon"><use href="#i-download"/></svg>JSON 模板</a>
@@ -1057,7 +1075,7 @@
                         <details class="drawer-suite" @toggle="loadSuiteDetails(suite, $event.target.open)">
                             <summary>
                                 <b x-text="suite.name"></b>
-                                <span class="chip dim" x-text="suite.is_builtin ? (suite.tier === 'vendor' ? suiteTargetLabel(suite) : '内置 · ' + tierName(suite.tier)) : '自定义'"></span>
+                                <span class="chip dim" x-text="suiteDrawerLabel(suite)"></span>
                                 <span class="muted mono" x-text="suite.cases.length + ' 题'"></span>
                                 <svg class="icon chevron"><use href="#i-chevron"/></svg>
                             </summary>

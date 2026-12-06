@@ -10,12 +10,12 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.1.1`（commit `db9a2f5`，T15 Windows 11 实机兼容修复 + `agy` 实时事件流归一化与超时归因校准）
-  - 本地工作区：T16 瞬时网络 EOF 容错重试 + 执行报错题归因/基线保护（**待 `git commit` / `git push`，拟发布 `v3.1.2`**）
+  - 最新 Tag：`v3.1.2`（commit `fbc487a`，T16 启动阶段瞬时网络 EOF 容错重试 + 执行报错题归因与基线保护）
+  - 本地工作区：T17 全主流 12 家厂商模型自动识别 × 4 档专属融合评测体系（**待 `git commit` / `git push`，拟发布 `v3.2.0`**）
 - **验证基线**：
-  - `pytest -q`：**493 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
-  - `scripts/build_app.py --check`：**6/6 PASS**
-  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T16 全部改动）
+  - `pytest -q`：**601 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `scripts/build_app.py --check`：**6/6 PASS**（`node --check static/app.js` PASS）
+  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T17 全部改动）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -32,7 +32,7 @@
 | `core/config.py` | `AppSettings` 配置持久化（含 `case_timeout_multiplier` 0.5–4.0 等） |
 | `core/models.py` | Pydantic v2 核心数据模型（评测结果、4D 维度分、标准规则、梯度报告等） |
 | `core/platform.py` | 跨平台代理探测、数据目录、CLI 路径自动发现（macOS `/etc/paths*`、`.app` 映射、Windows 常见目录） |
-| `core/profiles.py` | 模型画像 & 二维 `BUILTIN_MODEL_STANDARDS`（Model Family × Reasoning Effort）匹配引擎 |
+| `core/profiles.py` | 12 家主流厂商模型自动识别（`detect_model_vendor`）、模型画像 & 二维 `BUILTIN_MODEL_STANDARDS` 满血标准矩阵 |
 | `core/scorer.py` | 综合评分、4D 降智雷达、降智归因（含 `REASONING_BYPASS_WARNING`、`EFFORT_GRADIENT_FLAT` 等） |
 | `core/storage.py` | SQLite WAL 持久化、幂等 `ALTER TABLE` 迁移、WAL 并发锁指数退避重试 |
 | `probe/codex_runner.py` | Codex CLI JSONL 执行器、推理 token 遥测解析、空闲卡死看门狗、`cli_secrets()` 脱敏 |
@@ -43,8 +43,8 @@
 | `probe/benchmark.py` | 评测编排引擎、LLM/校验超时解耦、Turn-1 0-token 重试、A/B 梯度校验、用例间冷却 |
 | `probe/validators.py` | 单测校验器与 Windows AppContainer 沙箱（含只读 Python 运行时缓存） |
 | `probe/case_generator.py` | 基于固定种子的动态题目生成器（含 `schedule_state_v1`、`vision_captcha` 纯 stdlib PNG） |
-| `suites/builtin/` | 5 套通用题库（`lite`/`standard`/`deep`/`frontier`/`ultra`）+ 4 套厂商专属题库（`codex_suite`/`claude_suite`/`gemini_suite`/`openai_api_suite`）+ `template.yaml` & `suites/schema.json` |
-| `api/routes.py` | REST API 与 WebSocket 实时事件流（含 `GET /api/agents`、`GET /api/standards`、`GET /api/suites`） |
+| `suites/builtin/` | 原 9 套兼容内置题库 + `vendor_cases.yaml`（9 大新增厂商 18 道零 Bash 招牌题）动态组合 13 厂商×4 档（52 套融合题库）+ `template.yaml` & `suites/schema.json` |
+| `api/routes.py` | REST API 与 WebSocket 实时事件流（含 `GET /api/vendors`、`GET /api/agents`、`GET /api/standards`、`GET /api/suites`） |
 | `static/` | 离线前端（`index.html`、`app.js`、`styles.css`、`favicon.png`、`vendor/`） |
 | `scripts/build_app.py` / `sanitycheck.spec` | PyInstaller 打包脚本、资源校验（`--check`）、vendored 资源拉取（`--fetch-vendor`） |
 
@@ -56,13 +56,30 @@
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
 ### P2 · 待提交/推送改动
-- 本次 **T16** 瞬时网络 EOF 容错重试与执行报错归因/基线保护改动（8 个代码/测试文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议打 `v3.1.2` Tag 并发布 GitHub Release）。
+- 本次 **T17** 全厂商模型自动识别 × 4 档专属融合评测体系（9 个修改文件 + 2 个新增文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议打 `v3.2.0` Tag 并发布 GitHub Release）。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地工作区 · T16，拟发布 `v3.1.2`）
+### [Unreleased] — 2026-12-06（本地工作区 · T17，拟发布 `v3.2.0`）
+**主题：全主流 12 家厂商模型自动识别 × 4 档专属融合评测体系（中转站满血度通用检测）**
+
+- **全主流 12 家厂商模型自动识别与满血标准矩阵**（`core/models.py`、`core/profiles.py`）：
+  - 新增 `ModelVendorInfo`、`VendorDetectionResult`、`MODEL_VENDORS`（12 家命名厂商：**OpenAI / Anthropic · Claude / Google · Gemini / DeepSeek / Qwen · 通义千问 / GLM · 智谱 / Kimi · 月之暗面 / MiniMax / Doubao · 豆包 Seed / xAI · Grok / Mistral / Meta · Llama** + `generic` 通用回退）与 `detect_model_vendor()`。
+  - 采用 leaf-first → 路径前缀 → 软件默认 → 通用回退策略，精准识别中转站常见前后缀模型名（如 `Pro/deepseek-ai/DeepSeek-R1`、`openai-compat/deepseek-chat`、`siliconflow/Qwen/Qwen3-Coder-480B-A35B-Instruct`、`zai-org/GLM-4.7`、`moonshotai/Kimi-K2-Thinking`、`MiniMax-M2.5`、`x-ai/grok-4` 等），并支持手动指定厂商覆盖以应对中转站私有别名。
+  - 扩充 `BUILTIN_MODEL_STANDARDS` 覆盖全部 12 家厂商的旗舰推理/均衡编程/轻量分层与思考遥测标准，确保 `MiniMax-M2.5`、`grok-3-mini`、`doubao-mini`、`qwen-mini` 绝不被 `*mini*` 误判为 `openai_fast`，且 100% 保留原有 45 条内置标准不变。
+- **18 道原创零 Bash 厂商招牌题 + 52 套可组合 4 档融合题库**（`suites/builtin/vendor_cases.yaml`、`suites/schema.json`、`probe/suite_loader.py`、`api/routes.py`）：
+  - 为 9 家新增厂商各原创 2 道零 Bash 招牌题（每家均含 1 道防中转站静态缓存的动态种子推演题 + 1 道高区分度文件编辑/算法/反迎合/状态机题），并与跨厂商高区分度锚点题动态组合为 **13 厂商 × 4 档 = 52 套融合题库**（`{vendor}_lite` 2 题 / `{vendor}_standard` 4 题 / `{vendor}_deep` 6 题 / `{vendor}_ultra` 8 题，100% 零 Bash 依赖、零视觉门槛，全兼容 Codex / Claude Code / Gemini CLI / OpenAI API 中转站）。
+  - 新增 `GET /api/vendors`，扩展 `GET /api/suites?vendor_id|model` 与 `GET /api/standards`（返回 `detected_vendor`），同时 100% 兼容原有 9 套内置题库 ID 与历史数据库记录。
+- **左侧栏融合交互与中转站体验升级**（`static/index.html`、`static/app.js`、`static/styles.css`）：
+  - 左侧栏「评测档位」融合为 **模型厂商识别与覆盖栏（`.vendor-bar`）+ 2×2 四档融合卡片（轻量 / 标准 / 深度 / 极限压测）+ 自定义题库**，完全替代原通用 5 档与独立专属项；切换模型或软件时实时识别厂商并自动保持同档位。
+  - 「自定义模型 ID」输入框新增 `<datalist id="relay-model-presets">` 汇聚 12 家厂商高频模型预设；同步适配浅/深 Liquid Glass 主题、顶部面包屑、题库管理抽屉、历史记录与横向对比表的厂商档位展示。
+- **测试与验证**：新增 `tests/test_vendor_matrix.py` 并扩充 `tests/test_api_ws.py`（全部 18 道新增招牌题参考解答均通过真实 `sandbox-exec` 判分获 `100.0`，含 DeepSeek 中转模型端到端运行闭环测试）；宿主机全量 **601 passed, 3 skipped, 0 failed**，`node --check static/app.js` PASS，`scripts/build_app.py --check` **6/6 PASS**。
+
+---
+
+### `v3.1.2` — 2026-12-06（commit `fbc487a` · T16）
 **主题：启动阶段瞬时网络 EOF 容错自动重试 + 执行报错题归因与历史基线保护**
 
 - **启动阶段瞬时传输错误识别与自动重试**（`probe/benchmark.py`、`probe/codex_runner.py`、`probe/runners/gemini_cli.py`）：

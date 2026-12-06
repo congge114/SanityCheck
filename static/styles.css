@@ -268,7 +268,7 @@ svg { vertical-align: middle; }
 .gradient-toggle input { flex: none; }
 .gradient-toggle .chip { margin-left: auto; }
 .gradient-efforts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
-.standard-preview, .result-standard, .dimension-panel, .gradient-result, .suite-standards {
+.standard-preview, .vendor-bar, .result-standard, .dimension-panel, .gradient-result, .suite-standards {
     border: 1px solid var(--border-glass);
     border-radius: var(--radius-md);
     background: var(--glass-inset);
@@ -280,14 +280,18 @@ svg { vertical-align: middle; }
 .standard-preview-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; margin-top: 3px; }
 
 /* Suite List */
-.suite-nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 124px), 1fr)); gap: 4px; }
+.vendor-bar { display: grid; gap: 5px; padding: 6px 8px; }
+.vendor-bar-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.vendor-bar-head strong { font-size: 12px; font-weight: 640; color: var(--text-primary); overflow-wrap: anywhere; }
+.vendor-bar .chip, .suite-nav .chip { flex: none; padding: 1px 5px; font-size: 10px; }
+.suite-nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
 .suite-nav-item {
     width: 100%;
     text-align: left;
     border: 1px solid transparent;
     background: transparent;
     border-radius: var(--radius-md);
-    padding: 8px 9px;
+    padding: 7px 6px;
     display: grid;
     gap: 3px;
     transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
@@ -304,7 +308,7 @@ svg { vertical-align: middle; }
         0 4px 14px rgba(15, 23, 42, 0.06),
         0 0 0 1px rgba(79, 91, 213, 0.18);
 }
-.suite-nav-top { display: flex; align-items: center; gap: 6px; }
+.suite-nav-top { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .suite-nav-dot {
     width: 7px;
     height: 7px;
@@ -329,12 +333,15 @@ svg { vertical-align: middle; }
 .suite-nav-meta {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding-left: 13px;
-    font-size: 11px;
+    flex-wrap: wrap;
+    gap: 2px 4px;
+    font-size: 10.5px;
     color: var(--text-muted);
 }
 .suite-nav-meta b { color: var(--text-secondary); font-weight: 560; }
+.suite-nav-meta span:last-child { margin-left: auto; }
+:root:not([data-theme="dark"]) :is(.vendor-bar, .suite-nav) .good { color: #047857; }
+:root:not([data-theme="dark"]) .suite-nav .warn { color: #92400e; }
 
 /* Sidebar Footer */
 .sidebar-footer {
@@ -558,6 +565,8 @@ svg { vertical-align: middle; }
     background-repeat: no-repeat;
     background-position: right 8px center;
 }
+.control.vendor-select { height: 25px; font-size: 11px; background-color: var(--glass-elevated); }
+.control.vendor-select:hover { background-color: var(--glass-active); }
 .control-inline { width: auto; height: 24px; font-size: 11.5px; padding: 0 22px 0 8px; border-radius: var(--radius-pill); }
 
 .switch-track {
@@ -1400,6 +1409,7 @@ dialog::backdrop {
     box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.18);
 }
 :root[data-theme="dark"] .standard-preview,
+:root[data-theme="dark"] .vendor-bar,
 :root[data-theme="dark"] .result-standard,
 :root[data-theme="dark"] .dimension-panel,
 :root[data-theme="dark"] .gradient-result,
@@ -1410,6 +1420,7 @@ dialog::backdrop {
     border-color: var(--border-glass);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
+:root[data-theme="dark"] .vendor-bar { background: var(--glass-inset); }
 :root[data-theme="dark"] .suite-nav-item:hover {
     background: rgba(30, 41, 66, 0.56);
     border-color: rgba(148, 163, 184, 0.18);
@@ -1487,6 +1498,8 @@ dialog::backdrop {
 :root[data-theme="dark"] .select-control {
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='m3.2 4.7 2.8 2.8 2.8-2.8' fill='none' stroke='%2394a3b8' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
+:root[data-theme="dark"] .vendor-select { background-color: var(--glass-elevated); }
+:root[data-theme="dark"] .vendor-select:hover { background-color: var(--glass-active); }
 :root[data-theme="dark"] .select-control option {
     background: #0f172a;
     color: #f1f5f9;

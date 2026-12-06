@@ -12,18 +12,111 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from core.models import (
-    AgentId, LlmJudgeValidatorSpec,
-    AstValidatorSpec, BenchmarkSuite, FormatValidatorSpec, SandboxStateValidatorSpec,
-    UnitTestValidatorSpec, VisionCaptchaValidatorSpec,
+    AgentId, AstValidatorSpec, BenchmarkCase, BenchmarkSuite, FormatValidatorSpec, LlmJudgeValidatorSpec,
+    SandboxStateValidatorSpec, SuiteMetadata, UnitTestValidatorSpec, VisionCaptchaValidatorSpec,
 )
 from core.paths import get_builtin_suites_dir, get_custom_suites_dir, get_suites_dir
+from core.profiles import MODEL_VENDOR_MAP, VALID_VENDOR_IDS
 from probe.case_generator import CaseTemplateEngine
 from probe.codex_runner import case_path_parts, safe_resolve_under_sandbox, sandbox_path_parts
 
 _COMMON_BUILTINS = ("lite", "standard", "deep", "frontier", "ultra")
 _VENDOR_BUILTINS = ("codex_suite", "claude_suite", "gemini_suite", "openai_api_suite")
 _BUILTINS = (*_COMMON_BUILTINS, *_VENDOR_BUILTINS)
-_RESERVED = {*_BUILTINS, "template"}
+VendorTier = Literal["lite", "standard", "deep", "ultra"]
+_VENDOR_TIERS: dict[VendorTier, tuple[int, str, float]] = {
+    "lite": (2, "轻量", 0.86),
+    "standard": (4, "标准", 0.94),
+    "deep": (6, "深度", 0.97),
+    "ultra": (8, "极限压测", 0.99),
+}
+_LEGACY_RESERVED = {*_BUILTINS, "template"}
+_RESERVED = {*_LEGACY_RESERVED, "vendor_cases",
+             *(f"{vendor}_{tier}" for vendor in VALID_VENDOR_IDS for tier in _VENDOR_TIERS)}
+
+_VENDOR_SIGNATURES = {
+    "deepseek": ("deepseek-seeded-ledger-verify", "deepseek-iterative-interval-index"),
+    "qwen": ("qwen-seeded-schedule-audit", "qwen-patch-config-merger"),
+    "glm": ("glm-seeded-ledger-audit", "glm-quota-window-guard"),
+    "kimi": ("kimi-seeded-schedule-audit", "kimi-multi-doc-precedence"),
+    "minimax": ("minimax-seeded-ledger-audit", "minimax-retry-backoff-fsm"),
+    "doubao": ("doubao-seeded-schedule-audit", "doubao-order-idempotency-fix"),
+    "xai": ("xai-seeded-ledger-audit", "xai-dag-topo-planner"),
+    "mistral": ("mistral-seeded-schedule-audit", "mistral-stream-chunk-framer"),
+    "meta": ("meta-seeded-ledger-audit", "meta-lru-ttl-shard-fix"),
+}
+_VENDOR_ANCHORS = {
+    "openai": (
+        "codex-seeded-ledger-audit", "codex-sliding-rate-limiter",
+        "api-tool-single-file-fix", "codex-two-turn-protocol-patch",
+        "frontier-anti-sycophancy", "frontier-surgical-refactor",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "anthropic": (
+        "frontier-seeded-scheduler", "claude-anti-sycophancy-contract",
+        "claude-cross-module-rollback", "claude-two-turn-spec-evolution",
+        "claude-surgical-stream-dedup", "order-invariant",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "google": (
+        "gemini-seeded-scheduler-trace", "gemini-conflict-doc-synthesis",
+        "gemini-iterative-dag-engine", "gemini-two-turn-query-patch",
+        "frontier-surgical-refactor", "order-invariant",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "deepseek": (
+        "api-algorithm-ttl-cache", "codex-two-turn-protocol-patch",
+        "order-invariant", "frontier-conflicting-spec-audit",
+        "ultra-async-singleflight", "ultra-incremental-dag",
+    ),
+    "qwen": (
+        "codex-sliding-rate-limiter", "claude-two-turn-spec-evolution",
+        "frontier-surgical-refactor", "frontier-conflicting-spec-audit",
+        "ultra-async-singleflight", "ultra-three-turn-query",
+    ),
+    "glm": (
+        "claude-surgical-stream-dedup", "api-two-turn-state-machine",
+        "frontier-anti-sycophancy", "order-invariant",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "kimi": (
+        "api-algorithm-ttl-cache", "claude-two-turn-spec-evolution",
+        "frontier-conflicting-spec-audit", "unicode-fuzz",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "minimax": (
+        "codex-sliding-rate-limiter", "codex-two-turn-protocol-patch",
+        "frontier-surgical-refactor", "order-invariant",
+        "ultra-async-singleflight", "ultra-incremental-dag",
+    ),
+    "doubao": (
+        "claude-surgical-stream-dedup", "api-two-turn-state-machine",
+        "frontier-anti-sycophancy", "frontier-conflicting-spec-audit",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "xai": (
+        "codex-sliding-rate-limiter", "codex-two-turn-protocol-patch",
+        "frontier-surgical-refactor", "order-invariant",
+        "ultra-async-singleflight", "ultra-three-turn-query",
+    ),
+    "mistral": (
+        "claude-surgical-stream-dedup", "claude-two-turn-spec-evolution",
+        "frontier-surgical-refactor", "unicode-fuzz",
+        "ultra-async-singleflight", "ultra-incremental-dag",
+    ),
+    "meta": (
+        "api-algorithm-ttl-cache", "api-two-turn-state-machine",
+        "frontier-anti-sycophancy", "unicode-fuzz",
+        "ultra-async-singleflight", "ultra-three-turn-query",
+    ),
+    "generic": (
+        "api-seeded-ledger-json", "merge-intervals",
+        "api-tool-single-file-fix", "api-two-turn-state-machine",
+        "frontier-anti-sycophancy", "frontier-surgical-refactor",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+}
+_ANCHOR_IDS = {case_id for anchor_ids in _VENDOR_ANCHORS.values() for case_id in anchor_ids}
 _EXTENSIONS = {".yaml", ".yml", ".json"}
 _MAX_BYTES = 2 * 1024 * 1024
 _ID_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
@@ -197,8 +290,8 @@ class SuiteLoader:
             sandbox_path_parts(f"{suite.id}.json")
         except ValueError as exc:
             raise _error(["id"], str(exc)) from exc
-        if custom and (suite.id.casefold() in _RESERVED or suite.is_builtin or suite.tier != "custom"):
-            raise _error(["id"] if suite.id.casefold() in _RESERVED else ["tier"],
+        if custom and (suite.id.casefold() in _LEGACY_RESERVED or suite.is_builtin or suite.tier != "custom"):
+            raise _error(["id"] if suite.id.casefold() in _LEGACY_RESERVED else ["tier"],
                          "Custom suites must use an unreserved ID, tier custom, and is_builtin false")
         _check_cases(suite)
         return suite
@@ -223,13 +316,72 @@ class SuiteLoader:
                 continue
             suite = self._load_path(path, custom=True)
             key = suite.id.casefold()
+            if key in _RESERVED:
+                # A custom suite saved before this ID was reserved is shadowed by the built-in.
+                continue
             if key in seen:
                 raise _error(["id"], f"Duplicate custom suite ID: {suite.id!r}")
             seen.add(key)
             result.append((path, suite))
         return result
 
-    def list_all_suites(self, agent_id: AgentId | None = None) -> list[BenchmarkSuite]:
+    def _load_vendor_cases_map(self) -> dict[str, BenchmarkCase]:
+        suite = self._load_path(self.builtin_dir / "vendor_cases.yaml", custom=False)
+        if suite.id != "vendor_cases" or suite.tier != "vendor" or not suite.is_builtin:
+            raise _error(["id"], "Built-in suite does not match 'vendor_cases'")
+        return {case.id: case for case in suite.cases}
+
+    def _load_anchor_cases_map(self) -> dict[str, BenchmarkCase]:
+        return {case.id: case for suite_id in _BUILTINS for case in self.get_suite(suite_id).cases
+                if case.id in _ANCHOR_IDS}
+
+    def _vendor_case_sequence(self, vendor_id: str) -> list[BenchmarkCase]:
+        if vendor_id not in VALID_VENDOR_IDS:
+            raise KeyError(vendor_id)
+        anchors = self._load_anchor_cases_map()
+        signatures = self._load_vendor_cases_map() if vendor_id in _VENDOR_SIGNATURES else {}
+        cases_by_id = {**anchors, **signatures}
+        case_ids = (*_VENDOR_SIGNATURES.get(vendor_id, ()), *_VENDOR_ANCHORS[vendor_id])
+        missing = set(case_ids) - cases_by_id.keys()
+        if missing:
+            raise _error(["cases"], f"Missing built-in vendor cases: {', '.join(sorted(missing))}")
+        return [cases_by_id[case_id] for case_id in case_ids]
+
+    def _compose_vendor_suite(
+        self, vendor_id: str, tier: VendorTier, sequence: list[BenchmarkCase],
+    ) -> BenchmarkSuite:
+        count, label, confidence = _VENDOR_TIERS[tier]
+        vendor = MODEL_VENDOR_MAP[vendor_id]
+        cases = [case.model_copy(deep=True) for case in sequence[:count]]
+        for case in cases:
+            case.validators = [spec for spec in case.validators if spec.type != "llm_judge"]
+        # Budget about a third of each turn's timeout, plus prompt, fixture and reply tokens.
+        duration = sum((case.timeout_sec // 3) * (1 + len(case.follow_up_turns)) for case in cases)
+        tokens = sum(
+            1200 * (1 + len(case.follow_up_turns))
+            + (len(case.prompt) + sum(map(len, case.follow_up_turns))
+               + sum(len(fixture.content) for fixture in case.fixtures)) // 3
+            for case in cases
+        )
+        return BenchmarkSuite(
+            id=f"{vendor_id}_{tier}", name=f"{vendor.short_name} · {label}",
+            description=f"{vendor.name}的种子推演与本地代码评测。",
+            tier=tier, version="3.2.0", vendor_id=vendor_id, is_builtin=True,
+            metadata=SuiteMetadata(estimated_duration_sec=duration, estimated_tokens=tokens,
+                                   detection_confidence=confidence),
+            cases=cases,
+        )
+
+    def list_vendor_suites(self, vendor_id: str) -> list[BenchmarkSuite]:
+        cases = self._vendor_case_sequence(vendor_id)
+        return [self._compose_vendor_suite(vendor_id, tier, cases) for tier in _VENDOR_TIERS]
+
+    def get_vendor_suite(self, vendor_id: str, tier: VendorTier) -> BenchmarkSuite:
+        return self._compose_vendor_suite(vendor_id, tier, self._vendor_case_sequence(vendor_id))
+
+    def list_all_suites(self, agent_id: AgentId | None = None, vendor_id: str | None = None) -> list[BenchmarkSuite]:
+        if vendor_id is not None:
+            return [*self.list_vendor_suites(vendor_id), *(suite for _, suite in self._custom_suites())]
         suites = [*(self.get_suite(suite_id) for suite_id in _BUILTINS),
                   *(suite for _, suite in self._custom_suites())]
         if agent_id is None:
@@ -246,6 +398,11 @@ class SuiteLoader:
                     or (key in _VENDOR_BUILTINS and (suite.tier != "vendor" or not suite.target_agents))):
                 raise _error(["id"], f"Built-in suite does not match {key!r}")
             return suite
+        vendor_id, _, tier = key.rpartition("_")
+        if vendor_id in VALID_VENDOR_IDS and tier in _VENDOR_TIERS:
+            return self.get_vendor_suite(vendor_id, tier)
+        if key == "vendor_cases":
+            raise KeyError(suite_id)
         for _, suite in self._custom_suites():
             if suite.id.casefold() == key:
                 return suite
@@ -258,6 +415,8 @@ class SuiteLoader:
         except ValueError as exc:
             raise _error(["filename"], str(exc)) from exc
         suite = self._decode(filename, content, custom=True)
+        if suite.id.casefold() in _RESERVED:
+            raise _error(["id"], "Custom suites must use an unreserved ID")
         for _, existing in self._custom_suites():
             if existing.id.casefold() == suite.id.casefold():
                 if existing == suite:

@@ -40,6 +40,32 @@ const TIERS = {
     vendor: ["专属评测", "按所选软件与模型特性定制的高区分度专属题库"],
     custom: ["Custom", "自定义题库"],
 };
+const FUSED_TIER_LABELS = { lite: "轻量", standard: "标准", deep: "深度", ultra: "极限压测" };
+const LEGACY_VENDOR_NAMES = {
+    codex_suite: "Codex 专属评测", claude_suite: "Claude 专属评测",
+    gemini_suite: "Gemini 专属评测", openai_api_suite: "OpenAI API 专属评测",
+};
+const AGENT_DEFAULT_VENDORS = { codex: "openai", claude_code: "anthropic", gemini_cli: "google" };
+// Keep the leaf and path patterns in the order used in core/profiles.py.
+const MODEL_VENDOR_PATTERNS = [
+    ["deepseek", "*deepseek*", "deepseek-ai/*"],
+    ["anthropic", "*claude*|*opus*|*sonnet*|*haiku*", "anthropic/*"],
+    ["google", "*gemini*|*gemma*", "google/*|vertex*gemini*"],
+    ["qwen", "*qwen*|*qwq*|*qvq*", "qwen/*|alibaba/*"],
+    ["glm", "*glm*|*chatglm*", "zai-org/*|zhipu*/*"],
+    ["kimi", "*kimi*|*moonshot*", "moonshotai/*"],
+    ["minimax", "*minimax*|*abab*", "minimax/*"],
+    ["doubao", "*doubao*|*seed-code*|*seed-1.*|*seed-2.*|*seed-thinking*", "bytedance/*|volcengine/*"],
+    ["xai", "*grok*", "x-ai/*|xai/*"],
+    ["mistral", "*mistral*|*devstral*|*codestral*|*magistral*|*mixtral*", "mistralai/*"],
+    ["meta", "*llama*", "meta-llama/*"],
+    ["openai", "gpt-*|chatgpt-*|*codex*|o1|o1-*|o3|o3-*|o4|o4-*", "openai/*"],
+].map(([id, leaf, path]) => [id, modelVendorPattern(leaf), modelVendorPattern(path)]);
+const ASCII_CASE_FOLDS = {
+    "ß": "ss", "ŉ": "ʼn", "ſ": "s", "ǰ": "j\u030c", "ẖ": "h\u0331", "ẗ": "t\u0308",
+    "ẘ": "w\u030a", "ẙ": "y\u030a", "ẚ": "aʾ", "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl",
+    "ﬃ": "ffi", "ﬄ": "ffl", "ﬅ": "st", "ﬆ": "st",
+};
 const CAPS = {
     BENCHMARK_BELOW_40: "算力低于 40，指数封顶 55",
     BENCHMARK_BELOW_60: "算力低于 60，指数封顶 72",
@@ -93,6 +119,26 @@ const GRADIENT_STATES = {
 const STANDARD_SOURCES = { suite: "题库自定义标准", builtin: "内置模型标准", profile: "评判画像标准" };
 const TELEMETRY_MODES = { tokens_and_duration: "Token 与耗时", duration_or_density: "耗时或事件密度", none: "不要求遥测" };
 
+function modelVendorPattern(globs) {
+    const alternatives = globs.split("|").map(glob => glob.split("*")
+        .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*"));
+    return new RegExp(`^(?:${alternatives.join("|")})(?!.)`, "s");
+}
+
+function inferVendorLocally(model, agent) {
+    // Python's casefold has additional mappings that can affect the ASCII vendor patterns.
+    const path = (model ?? "").replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, "")
+        .toLowerCase().replace(/[ßŉſǰẖẗẘẙẚﬀﬁﬂﬃﬄﬅﬆ]/g, char => ASCII_CASE_FOLDS[char]).replaceAll("_", "-");
+    const leaf = path.slice(path.lastIndexOf("/") + 1);
+    const base = leaf.replace(/(?::(?:free|thinking))+$/, "");
+    const match = MODEL_VENDOR_PATTERNS.find(([, pattern]) => pattern.test(leaf) || pattern.test(base))
+        ?? MODEL_VENDOR_PATTERNS.find(([, , pattern]) => pattern.test(path));
+    if (match) return { vendor_id: match[0], matched_by: "model" };
+    const defaultVendor = path ? null : AGENT_DEFAULT_VENDORS[agent];
+    return defaultVendor ? { vendor_id: defaultVendor, matched_by: "agent_default" }
+        : { vendor_id: "generic", matched_by: "fallback" };
+}
+
 document.addEventListener("DOMContentLoaded", () => {
     if (!window.Alpine) document.getElementById("cdn-error").hidden = false;
 });
@@ -143,6 +189,10 @@ window.sanityDashboard = function () {
     let historyEpoch = 0;
     let baselineEpoch = 0;
     let modelEpoch = 0;
+    let suiteEpoch = 0;
+    let vendorEpoch = 0;
+    let suiteRequestVendorId = null;
+    let vendorContextReady = false;
     let selectionEpoch = 0;
     let chart = null;
     let animation = null;
@@ -167,6 +217,7 @@ window.sanityDashboard = function () {
         standardPreview: null, standardPending: false, standardUnavailable: false,
         effortGradientCheck: false, compareLowEffort: "low", compareHighEffort: "",
         seedInput: "",
+        vendors: [], vendorOverride: "auto", detectedVendor: null, selectedTier: "standard",
         suites: [], selectedSuite: "standard", suiteDetails: Object.create(null), suiteError: "", suiteNotice: "",
         importErrors: [], uploading: false, dragging: false, pendingDelete: null,
         activeId: null, liveRecord: null, liveNetwork: null, liveCases: [], progress: null,
@@ -206,9 +257,13 @@ window.sanityDashboard = function () {
             this.refreshSniffer(true);
             api("/api/profiles").then(profiles => this.profiles = profiles)
                 .catch(error => this.reportError(error, "加载评判画像失败"));
-            this.loadConfig().then(() => Promise.all([
-                this.loadSuites(), this.refreshModels(), this.refreshAgents(), this.loadHistory(0),
-            ])).catch(error => {
+            const vendors = api("/api/vendors").then(response => this.vendors = response.vendors)
+                .catch(error => this.reportError(error, "加载模型厂商失败"));
+            Promise.all([vendors, this.loadConfig()]).then(() => {
+                this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent);
+                vendorContextReady = true;
+                return Promise.all([this.loadSuites(), this.refreshModels(), this.refreshAgents(), this.loadHistory(0)]);
+            }).catch(error => {
                 this.reportError(error, "加载配置或题库失败");
             });
             poll = window.setInterval(() => {
@@ -294,7 +349,7 @@ window.sanityDashboard = function () {
             const params = new URLSearchParams({
                 agent_id: this.agent, profile_id: this.modelProfile, suite_id: this.currentSuite.id,
             });
-            const model = this.effectiveModel ?? (this.agent === "openai_api" ? "gpt-4o" : null);
+            const model = this.effectiveModel;
             const effort = this.supportsReasoning && (this.gradientEnabled ? this.gradientHigh : (
                 this.reasoningEffort || (this.agent === "codex" && this.effectiveModel === this.detectedModel
                     ? this.detectedEffort : null)
@@ -316,10 +371,25 @@ window.sanityDashboard = function () {
             return this.viewMode === "live" && this.activeId
                 ? this.liveCases : this.record?.benchmark_report?.case_results ?? [];
         },
-        get visibleSuites() {
-            return this.suites.filter(suite => !suite.target_agents?.length || suite.target_agents.includes(this.agent))
-                .sort((a, b) => Number(Boolean(b.target_agents?.includes(this.agent))) - Number(Boolean(a.target_agents?.includes(this.agent))));
+        get effectiveVendorId() {
+            return this.vendorOverride !== "auto" ? this.vendorOverride
+                : (this.detectedVendor?.vendor_id ?? inferVendorLocally(this.effectiveModel, this.agent).vendor_id);
         },
+        get activeVendorInfo() {
+            const id = this.effectiveVendorId;
+            const detected = this.detectedVendor?.vendor_id === id ? this.detectedVendor : null;
+            return this.vendors.find(vendor => vendor.vendor_id === id) ?? {
+                vendor_id: id, name: detected?.name ?? id, short_name: detected?.short_name ?? id,
+            };
+        },
+        get detectedVendorShortName() {
+            const detected = this.detectedVendor ?? inferVendorLocally(this.effectiveModel, this.agent);
+            return detected.short_name ?? this.vendors.find(vendor => vendor.vendor_id === detected.vendor_id)?.short_name
+                ?? detected.vendor_id;
+        },
+        get vendorPresetModels() { return [...new Set(this.vendors.flatMap(vendor => vendor.example_models))]; },
+        get loadedVendorId() { return this.suites.find(suite => suite.is_builtin && suite.vendor_id)?.vendor_id; },
+        get visibleSuites() { return this.suites; },
         get currentSuite() { return this.suites.find(suite => suite.id === this.selectedSuite); },
         get choosingManualModel() { return this.selectedModel === MANUAL_MODEL; },
         get agentOptions() {
@@ -454,13 +524,34 @@ window.sanityDashboard = function () {
         telemetryLabel(mode) { return TELEMETRY_MODES[mode] ?? mode; },
         time(date, showDate = false) { return shortTime(date, showDate); },
         tierName(tier) { return TIERS[tier]?.[0] ?? (tier === "network" ? "纯网络" : "自定义"); },
-        suiteDisplayName(suite) { return suite.tier === "vendor" || !suite.is_builtin ? suite.name : this.tierName(suite.tier); },
+        suiteDisplayName(suite) {
+            if (suite.is_builtin && suite.vendor_id) return FUSED_TIER_LABELS[suite.tier] ?? suite.name;
+            return suite.tier === "vendor" || !suite.is_builtin ? suite.name : this.tierName(suite.tier);
+        },
         suiteTargetLabel(suite) {
             const names = {codex: "Codex", claude_code: "Claude", gemini_cli: "Gemini", openai_api: "API"};
             return (suite.target_agents ?? []).map(id => `${names[id] ?? id} 专属`).join(" / ");
         },
-        historyTierLabel(row) { return row.tier === "vendor" ? this.suites.find(suite => suite.id === row.suite_id)?.name ?? "专属评测" : this.tierName(row.tier); },
-        suiteHint(suite) { return suite.tier === "vendor" || !suite.is_builtin ? suite.description : TIERS[suite.tier]?.[1]; },
+        suiteDrawerLabel(suite) {
+            if (!suite.is_builtin) return "自定义";
+            if (suite.vendor_id) {
+                const vendor = this.vendors.find(item => item.vendor_id === suite.vendor_id);
+                return `${vendor?.short_name ?? suite.vendor_id} · ${FUSED_TIER_LABELS[suite.tier] ?? suite.tier}`;
+            }
+            return suite.tier === "vendor" ? this.suiteTargetLabel(suite) : `内置 · ${this.tierName(suite.tier)}`;
+        },
+        historyTierLabel(row) {
+            const suiteId = row.suite_id ?? "";
+            const separator = suiteId.lastIndexOf("_");
+            if (separator !== -1) {
+                const vendor = this.vendors.find(item => item.vendor_id === suiteId.slice(0, separator));
+                const tier = suiteId.slice(separator + 1);
+                if (vendor && Object.hasOwn(FUSED_TIER_LABELS, tier)) return `${vendor.short_name} · ${FUSED_TIER_LABELS[tier]}`;
+            }
+            if (row.tier === "vendor" && Object.hasOwn(LEGACY_VENDOR_NAMES, suiteId)) return LEGACY_VENDOR_NAMES[suiteId];
+            return this.tierName(row.tier);
+        },
+        suiteHint(suite) { return suite.vendor_id || suite.tier === "vendor" || !suite.is_builtin ? suite.description : TIERS[suite.tier]?.[1]; },
         routeLabel(mode) { return ROUTES[mode] ?? "待检测"; },
         agentName(agentId) { return AGENTS[agentId ?? "codex"]?.name ?? agentId; },
         statusLabel(status) { return STATES[status]?.[0] ?? "待测量"; },
@@ -542,7 +633,10 @@ window.sanityDashboard = function () {
                 this.queueChart();
                 this.queueRadar();
             }
-            this.agent = this.config.default_agent ?? "codex";
+            if (modelSelections.size || this.selectedModel) return;
+            const agent = this.config.default_agent ?? "codex";
+            if (agent !== this.agent) this.detectedModel = this.detectedEffort = null;
+            this.agent = agent;
             this.selectedModel = this.agent === "codex" ? this.config.codex_model ?? "" : "";
         },
         async refreshAgents() {
@@ -556,10 +650,6 @@ window.sanityDashboard = function () {
                 selectedModel: this.selectedModel, manualModel: this.manualModel, reasoningEffort: this.reasoningEffort,
             });
             this.agent = id;
-            if (this.currentSuite?.target_agents?.length && !this.currentSuite.target_agents.includes(id)) {
-                this.selectedSuite = this.visibleSuites.find(suite => suite.target_agents?.includes(id))?.id ?? this.visibleSuites[0]?.id ?? "standard";
-                this.loadBaseline();
-            }
             if (this.viewMode === "history") this.returnLive();
             Object.assign(this, modelSelections.get(id) ?? {
                 selectedModel: id === "codex" ? this.config.codex_model ?? "" : "", manualModel: "", reasoningEffort: "",
@@ -592,8 +682,8 @@ window.sanityDashboard = function () {
                 if (epoch !== modelEpoch) return;
                 this.codexModels = catalog.models;
                 this.agentCatalogs[agent] = catalog.models;
-                this.updateDetectedModel(catalog.current_model ?? (agent === "openai_api" ? catalog.models[0]?.slug : null),
-                    catalog.current_reasoning_effort);
+                this.detectedModel = catalog.current_model ?? (agent === "openai_api" ? catalog.models[0]?.slug : null) ?? null;
+                this.detectedEffort = catalog.current_reasoning_effort ?? null;
                 if (this.selectedModel && !this.choosingManualModel
                     && !this.modelOptions.some(model => model.slug === this.selectedModel)) {
                     this.manualModel = this.selectedModel;
@@ -608,7 +698,11 @@ window.sanityDashboard = function () {
         },
         modelChanged() {
             if (this.reasoningEffort && (!this.supportsReasoning || !this.effortOptions.includes(this.reasoningEffort))) this.reasoningEffort = "";
-            this.loadBaseline();
+            this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent);
+            if (vendorContextReady) this.refreshVendorSuites();
+        },
+        vendorOverrideChanged() {
+            if (vendorContextReady) this.refreshVendorSuites(true);
         },
         async openSettings() {
             this.settingsDraft = { ...DEFAULT_SETTINGS, ...this.config };
@@ -711,7 +805,10 @@ window.sanityDashboard = function () {
                 this.queueRadar();
                 this.settingsDraft.openai_api_key = "";
                 this.settingsDraft.judge_api_key = "";
-                if (this.agent === "codex" && this.config.codex_model !== previous) this.selectedModel = this.config.codex_model ?? "";
+                if (this.agent === "codex" && this.config.codex_model !== previous) {
+                    this.selectedModel = this.config.codex_model ?? "";
+                    this.modelChanged();
+                }
                 this.$refs.settingsDialog.close();
                 this.notify("设置已保存");
                 await Promise.all([this.refreshHealth(), this.refreshModels(), this.refreshAgents()]);
@@ -722,16 +819,50 @@ window.sanityDashboard = function () {
             }
         },
 
-        async loadSuites() {
-            this.suites = await api("/api/suites");
-            if (!this.currentSuite || (this.currentSuite.target_agents?.length && !this.currentSuite.target_agents.includes(this.agent))) this.selectedSuite = this.visibleSuites[0]?.id ?? "";
+        refreshVendorSuites(force = false) {
+            const vendorId = this.effectiveVendorId;
+            if (!force && suiteRequestVendorId === vendorId) return;
+            if (force || suiteRequestVendorId !== null || this.loadedVendorId !== vendorId) {
+                return this.loadSuites().catch(error => this.reportError(error, "加载题库失败"));
+            }
             this.loadBaseline();
+        },
+        async loadSuites() {
+            const epoch = ++suiteEpoch;
+            const vendorId = this.effectiveVendorId;
+            suiteRequestVendorId = vendorId;
+            const params = new URLSearchParams({ vendor_id: this.vendorOverride });
+            if (this.vendorOverride === "auto") {
+                params.set("agent_id", this.agent);
+                if (this.effectiveModel) params.set("model", this.effectiveModel);
+            }
+            if (this.loadedVendorId && this.loadedVendorId !== vendorId) {
+                this.suites = this.suites.filter(suite => !suite.is_builtin);
+                this.loadBaseline();
+            }
+            try {
+                const suites = await api(`/api/suites?${params}`);
+                if (epoch !== suiteEpoch || disposed) return;
+                this.suites = suites;
+                if (!this.currentSuite) {
+                    const loadedVendor = this.loadedVendorId ?? vendorId;
+                    this.selectedSuite = suites.find(suite => suite.id === `${loadedVendor}_${this.selectedTier}`)?.id
+                        ?? suites.find(suite => suite.id === `${loadedVendor}_standard`)?.id ?? suites[0]?.id ?? "";
+                }
+                this.loadBaseline();
+            } catch (error) {
+                if (epoch === suiteEpoch && !disposed) throw error;
+            } finally {
+                if (epoch === suiteEpoch) suiteRequestVendorId = null;
+            }
         },
         selectSuite(id) {
             this.selectedSuite = id;
+            if (this.currentSuite?.vendor_id) this.selectedTier = this.currentSuite.tier;
             this.loadBaseline();
         },
         queueStandard(query) {
+            const epoch = ++vendorEpoch;
             window.clearTimeout(standardTimer);
             standardRequest?.abort();
             this.standardPreview = null;
@@ -741,17 +872,24 @@ window.sanityDashboard = function () {
             standardTimer = window.setTimeout(async () => {
                 const request = new AbortController();
                 standardRequest = request;
+                const current = () => epoch === vendorEpoch && !request.signal.aborted && query === this.standardQuery;
                 try {
                     const response = await api(`/api/standards?${query}`, { signal: request.signal });
-                    if (!request.signal.aborted && query === this.standardQuery) {
+                    if (current()) {
                         this.standardPreview = response.resolved;
                         this.standardUnavailable = !response.resolved;
+                        if (response.detected_vendor) {
+                            this.detectedVendor = response.detected_vendor;
+                            if (this.vendorOverride === "auto" && this.loadedVendorId !== this.effectiveVendorId) {
+                                this.refreshVendorSuites();
+                            }
+                        }
                     }
                 } catch {
-                    if (!request.signal.aborted && query === this.standardQuery) this.standardUnavailable = true;
+                    if (current()) this.standardUnavailable = true;
                 } finally {
                     if (standardRequest === request) standardRequest = null;
-                    if (!request.signal.aborted && query === this.standardQuery) this.standardPending = false;
+                    if (current()) this.standardPending = false;
                 }
             }, 250);
         },

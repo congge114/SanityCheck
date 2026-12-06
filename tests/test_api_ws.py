@@ -140,6 +140,7 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
     assert client.get("/api/config").json()["notifications_enabled"] is False
     assert client.put("/api/config", json={"sniffer_port": -1}).status_code == 422
     assert [suite["id"] for suite in client.get("/api/suites").json()] == ["lite", "standard", "deep", "frontier", "ultra", "codex_suite", "claude_suite", "gemini_suite", "openai_api_suite"]
+    assert all("vendor_id" not in suite for suite in client.get("/api/suites").json())
     assert client.get("/api/suites/deep").json()["tier"] == "deep"
     assert client.get("/api/suites/missing").status_code == 404
     assert client.delete("/api/suites/lite").status_code == 403
@@ -160,21 +161,113 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
     assert client.post("/api/suites/import", files={"file": ("invalid.yaml", "{}")}).status_code == 422
 
 
+def test_vendors_registry_and_detection(api_client) -> None:
+    client, _, _ = api_client
+    response = client.get("/api/vendors")
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["vendors"]) == 13 and body["detected"] is None
+    assert {vendor["vendor_id"] for vendor in body["vendors"]} == {
+        "openai", "anthropic", "google", "deepseek", "qwen", "glm", "kimi", "minimax",
+        "doubao", "xai", "mistral", "meta", "generic",
+    }
+    model = client.get("/api/vendors", params={"model": "Pro/deepseek-ai/DeepSeek-R1", "agent_id": "codex"})
+    assert model.status_code == 200
+    detected = model.json()["detected"]
+    assert (detected["vendor_id"], detected["matched_by"], detected["model_family"]) == (
+        "deepseek", "model", "deepseek_reasoning",
+    )
+    manual = client.get("/api/vendors", params={"vendor_id": "kimi", "model": "gpt-5.4"})
+    assert manual.status_code == 200
+    assert manual.json()["detected"]["vendor_id"] == "kimi" and manual.json()["detected"]["matched_by"] == "manual"
+    assert client.get("/api/vendors", params={"vendor_id": "unknown"}).status_code == 422
+
+
+def test_fused_vendor_suites_and_standards(api_client) -> None:
+    client, _, _ = api_client
+    for params, vendor in (
+        ({"vendor_id": "deepseek"}, "deepseek"),
+        ({"model": "glm-4.7", "agent_id": "codex"}, "glm"),
+        ({"vendor_id": "auto", "agent_id": "gemini_cli"}, "google"),
+        ({"vendor_id": "auto", "agent_id": "openai_api"}, "generic"),
+        ({"vendor_id": "qwen", "model": "glm-4.7"}, "qwen"),
+    ):
+        response = client.get("/api/suites", params=params)
+        assert response.status_code == 200
+        suite_list = response.json()
+        assert [suite["id"] for suite in suite_list] == [f"{vendor}_{tier}" for tier in ("lite", "standard", "deep", "ultra")]
+        assert [len(suite["cases"]) for suite in suite_list] == [2, 4, 6, 8]
+        assert all(suite["vendor_id"] == vendor for suite in suite_list)
+    assert client.get("/api/suites", params={"vendor_id": "unknown"}).status_code == 422
+    detail = client.get("/api/suites/deepseek_standard")
+    assert detail.status_code == 200 and len(detail.json()["cases"]) == 4
+    assert client.delete("/api/suites/deepseek_standard").status_code == 403
+    assert client.get("/api/suites/vendor_cases").status_code == 404
+    assert client.delete("/api/suites/vendor_cases").status_code == 403
+    standards = client.get("/api/standards", params={"model": "deepseek-r1", "agent_id": "codex"})
+    assert standards.status_code == 200
+    assert standards.json()["detected_vendor"]["vendor_id"] == "deepseek"
+    assert standards.json()["resolved"]["vendor_family"] == "deepseek_reasoning"
+    assert client.get("/api/standards").json()["detected_vendor"] is None
+
+
 def test_dashboard_static_files(api_client) -> None:
     client, _, _ = api_client
     for url, markers in (
         ("/", ("SanityCheck", "多域名分流一致性", "认证缓存体检", "疑似跳过思考", "筛选历史软件",
-               "四维降智雷达", "双强度梯度校验", "suite-standard-table")),
+               "四维降智雷达", "双强度梯度校验", "suite-standard-table", 'list="relay-model-presets"',
+               'id="relay-model-presets"', 'class="vendor-bar"', 'x-model="vendorOverride"')),
         ("/static/app.js", ("/ws/events", "/api/codex/auth/status", "/api/codex/auth/reset", 'vision_captcha: "VIS"',
-                            "/api/agents", "/api/standards", "effort_gradient_check", "effort_gradient.phase", 'type: "radar"')),
+                            "/api/agents", "/api/standards", "effort_gradient_check", "effort_gradient.phase", 'type: "radar"',
+                            "/api/vendors", "vendorOverride", "FUSED_TIER_LABELS")),
         ("/static/styles.css", (".app-shell", ".domain-routing", ".auth-cache-card", ".agent-switch",
-                               ".dimension-layout", ".standard-preview", ".gradient-result")),
+                               ".dimension-layout", ".standard-preview", ".gradient-result", ".vendor-bar")),
         ("/static/vendor/chart.umd.min.js", ("Chart.js v4.4.9",)),
         ("/static/vendor/alpine.min.js", ("3.14.9",)),
     ):
         response = client.get(url)
         assert response.status_code == 200
         assert all(marker in response.text for marker in markers)
+
+
+def test_relay_model_runs_fused_suite_and_persists_history(api_client) -> None:
+    client, network, runner = api_client
+    model = "Pro/deepseek-ai/DeepSeek-R1"
+    listing = client.get("/api/suites", params={"model": model, "agent_id": "codex"})
+    assert listing.status_code == 200, listing.text
+    suite = next(suite for suite in listing.json() if suite["id"] == "deepseek_lite")
+    assert len(suite["cases"]) == 2
+
+    start = client.post("/api/diagnostics/run", json={
+        "suite_id": suite["id"], "codex_model": model, "agent_id": "codex", "run_network": False,
+    })
+    assert start.status_code == 202, start.text
+    run_id = start.json()["run_id"]
+    with client.websocket_connect(f"/ws/events?run_id={run_id}") as ws:
+        for _ in range(20):
+            event = ws.receive_json()
+            if event["event"] == "run.completed":
+                completed = event["payload"]
+                break
+        else:
+            pytest.fail("The fused relay diagnostic never sent a completion event")
+
+    response = client.get(f"/api/diagnostics/{run_id}")
+    assert response.status_code == 200, response.text
+    record = response.json()
+    assert record == completed
+    assert (record["status"], record["suite_id"], record["tier"]) == ("completed", "deepseek_lite", "lite")
+    assert len(record["benchmark_report"]["case_results"]) == 2
+    assert runner.model_calls == [(model, None)] * 2
+    assert not network.calls
+
+    history = client.get("/api/history", params={"agent_id": "codex", "tier": "lite", "model": model})
+    assert history.status_code == 200, history.text
+    page = history.json()
+    assert page["total"] == 1
+    assert [(row["run_id"], row["suite_id"], row["tier"], row["codex_model"]) for row in page["runs"]] == [
+        (run_id, "deepseek_lite", "lite", model),
+    ]
 
 
 def test_config_validates_and_persists_case_timeout_multiplier(api_client) -> None:
