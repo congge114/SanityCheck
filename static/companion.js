@@ -1,0 +1,1141 @@
+(() => {
+    "use strict";
+
+    const art = window.SanityPetArt;
+    const agents = [
+        { id: "codex", label: "Codex" }, { id: "claude_code", label: "Claude" },
+        { id: "gemini_cli", label: "Gemini" }, { id: "openai_api", label: "API" },
+    ];
+    const tiers = [
+        { id: "lite", label: "轻量", count: 2 }, { id: "standard", label: "标准", count: 4 },
+        { id: "deep", label: "深度", count: 6 }, { id: "ultra", label: "极限", count: 8 },
+    ];
+    const IDLE_TO_EDGE_MS = 35000;
+    const WALK_SPEED_PX_PER_SEC = 210;
+    const randomDelay = (min, max) => min + Math.random() * (max - min);
+    const nearestSide = ({ x, width, screen_width }) => x + width / 2 < screen_width / 2 ? "left" : "right";
+    const wallX = (side, { screen_width, width }) => side === "left" ? 0 : Math.max(0, screen_width - width);
+    const petScales = { sm: .85, md: 1, lg: 1.18 };
+    const commonEfforts = ["low", "medium", "high", "xhigh"];
+    const stages = {
+        detect_routing: "正在检测网络路由…", probe_ip_and_gateways: "正在探测 IP 和网关…",
+        compare_exits: "正在比对网络出口…",
+    };
+
+    async function request(path, method = "GET", body) {
+        const options = { method, cache: "no-store" };
+        if (body !== undefined) {
+            options.headers = { "Content-Type": "application/json" };
+            options.body = JSON.stringify(body);
+        }
+        const response = await fetch(path, options);
+        const data = await response.json().catch(() => null);
+        if (response.ok) return data;
+        const detail = typeof data?.detail === "string" ? data.detail : data?.detail?.[0]?.msg;
+        throw new Error(detail || `请求失败（${response.status}）`);
+    }
+
+    function nativeCall(name, ...args) {
+        return window.pywebview?.api?.[name]?.(...args);
+    }
+
+    function previewDimensions(mode, scale) {
+        if (mode === "floating") return [364, 428];
+        const canvasScale = Math.max(scale, .96);
+        return [Math.min(488, Math.round(452 * canvasScale)), Math.min(472, Math.round(446 * canvasScale))];
+    }
+
+    document.addEventListener("alpine:init", () => {
+        Alpine.data("sanityCompanion", () => {
+            let socket, reconnectTimer, clock, speakTimer, quitTimer, dragFrame;
+            let idleActionTimer, runPoseTimer, patHoverTimer, patTimer, chatterTimer, interactTimer;
+            let edgeTimer, peekTimer, peekEndTimer, autoCollapseTimer, blurTimer, walkFrame, wakeFrame, resolveWakeFrame;
+            let walkEpoch = 0, lastClickAt = -Infinity, lastIdlePick = null, interactIndex = 0;
+            let animator, hitObserver, hitRoot, lastHitRects;
+            let hitQueued = false, hitSending = false, pendingHitRects;
+            let patReadyAt = 0, headHover = false, peekHeld = false;
+            let selectGuardUntil = 0, verdictGraceUntil = 0;
+            let previewPosition, previewSize = previewDimensions("pet", 1);
+            let previewScreen = [window.innerWidth, window.innerHeight];
+            let pointer = null;
+            let modelEpoch = 0, vendorEpoch = 0, lastSequence = 0, resizeEpoch = 0;
+            let resizeQueue = Promise.resolve();
+            let dragRelease = Promise.resolve();
+            let edgeMotion = Promise.resolve();
+            let stopped = false, quitting = false, handledRunEvent = false, completedRunId = null, displayedProbe = null;
+            const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+            const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+            return {
+                agents, tiers, characters: art.PET_CHARACTERS,
+                config: {}, view: "collapsed", desktopMode: false, companionVisible: false,
+                agent: "codex", modelChoice: "", manualModel: "", currentModel: "", models: [],
+                vendors: [], detectedVendor: null, agentCapabilities: {}, loadingModels: true,
+                tier: "standard", effort: "",
+                activeRunId: null, activeAgent: null, activeModel: null,
+                pending: "", cancelling: false, runStartedAt: 0, now: Date.now(),
+                progressLabel: "", caseIndex: 0, caseTotal: 0, caseDone: 0,
+                lastVerdict: null, lastTitle: "", reaction: 0, actionError: "",
+                speaking: false, dragging: false, confirmQuit: false,
+                idleAction: null, runPoseAlt: false, patting: false,
+                interactPose: null, interactSpeech: "", chatterLine: "", speechSeed: 0,
+                edgeState: "none", edgeSide: null, edgePeeking: false, walkFacing: null,
+                bubbleSide: "right", lastActiveAt: Date.now(), waking: false,
+
+                init() {
+                    // These callbacks must use Alpine's reactive proxy.
+                    systemTheme.addEventListener("change", this._themeListener = () => this.applyTheme());
+                    window.addEventListener("pywebviewready", this._desktopListener = () => this.refreshDesktop());
+                    window.addEventListener("sanity:companion-shown", this._desktopListener);
+                    window.addEventListener("pagehide", this._pageListener = (event) => {
+                        if (!event.persisted) this.destroy();
+                    });
+                    window.addEventListener("resize", this._resizeListener = () => {
+                        this.queueHitRects();
+                        if (this.desktopMode) return;
+                        previewScreen = [window.innerWidth, window.innerHeight];
+                        this.syncWindowSize();
+                    });
+                    window.addEventListener("blur", this._blurListener = () => this.onWindowBlur());
+                    window.addEventListener("focus", this._focusListener = () => this.refreshNativeTransparency());
+                    this._selectListener = ({ target }) => {
+                        if (target.closest?.(".panel select")) selectGuardUntil = Date.now() + 700;
+                    };
+                    document.addEventListener("focusin", this._selectListener, true);
+                    document.addEventListener("mousedown", this._selectListener, true);
+                    this.$watch("animationKey", () => this.syncAnimator());
+                    this.$watch("hitLayoutKey", () => this.queueHitRects());
+                    this.$watch("idleActionEligible", () => this.scheduleIdleAction());
+                    this.$watch("canPlayIdle", (eligible) => {
+                        if (eligible) return;
+                        this.clearPat();
+                    });
+                    this.$watch("busy", () => {
+                        this.scheduleRunPose();
+                        this.panelActivity();
+                    });
+                    document.body.classList.toggle("browser-preview", !window.pywebview);
+                    this.applyTheme();
+                    this.$nextTick(() => {
+                        if (stopped) return;
+                        const Animator = window.SanityPetAnimator?.PetCanvasAnimator;
+                        if (Animator && this.$refs.petCanvas) {
+                            animator = new Animator(this.$refs.petCanvas, { active: false, characterId: this.characterId, mood: this.mood });
+                            this.syncAnimator();
+                        }
+                        if (window.ResizeObserver) hitObserver = new window.ResizeObserver(() => this.syncHitRects());
+                        this.syncHitRects();
+                    });
+                    this.syncWindowSize();
+                    this.refreshDesktop();
+                    this.loadInitialState();
+                    this.scheduleIdleAction();
+                    this.touchActivity();
+                    clock = setInterval(() => { if (this.busy) this.now = Date.now(); }, 1000);
+                },
+
+                async loadInitialState() {
+                    try {
+                        const config = await request("/api/config");
+                        if (!stopped) this.applyConfig(config, true);
+                    } catch (error) {
+                        if (stopped) return;
+                        this.reportError("无法加载伴侣设置", error);
+                        this.loadModels();
+                    }
+                    if (stopped) return;
+                    this.connectEvents();
+                    request("/api/agents").then((items) => {
+                        if (!stopped) {
+                            this.agentCapabilities = Object.fromEntries(items.map((item) => [item.agent_id, item.supports_reasoning_effort]));
+                        }
+                    }).catch(() => {});
+                    request("/api/health").then(({ active_run_id }) => {
+                        if (!stopped && active_run_id && !handledRunEvent) this.trackRun(active_run_id);
+                    }).catch(() => {});
+                },
+
+                destroy() {
+                    if (stopped) return;
+                    stopped = true;
+                    for (const timer of [reconnectTimer, speakTimer, quitTimer, idleActionTimer,
+                        patHoverTimer, patTimer, chatterTimer, interactTimer, edgeTimer, peekTimer, peekEndTimer,
+                        autoCollapseTimer, blurTimer]) clearTimeout(timer);
+                    clearInterval(clock);
+                    clearInterval(runPoseTimer);
+                    for (const frame of [dragFrame, walkFrame, wakeFrame]) cancelAnimationFrame(frame);
+                    resolveWakeFrame?.();
+                    animator?.destroy();
+                    hitObserver?.disconnect();
+                    socket?.close();
+                    systemTheme.removeEventListener("change", this._themeListener);
+                    window.removeEventListener("pywebviewready", this._desktopListener);
+                    window.removeEventListener("sanity:companion-shown", this._desktopListener);
+                    window.removeEventListener("pagehide", this._pageListener);
+                    window.removeEventListener("resize", this._resizeListener);
+                    window.removeEventListener("blur", this._blurListener);
+                    window.removeEventListener("focus", this._focusListener);
+                    document.removeEventListener("focusin", this._selectListener, true);
+                    document.removeEventListener("mousedown", this._selectListener, true);
+                },
+
+                get mode() { return this.config.companion_mode ?? "pet"; },
+                get petScale() { return petScales[this.config.pet_size] ?? 1; },
+                get edgeClingEnabled() { return this.config.pet_edge_cling_enabled !== false; },
+                get edgeClingDelayMs() {
+                    const sec = Number(this.config.pet_edge_cling_delay_sec);
+                    return (Number.isFinite(sec) ? Math.max(10, Math.min(600, sec)) : 35) * 1000;
+                },
+                get characterId() {
+                    return art.resolvePetCharacter(this.config, (!this.busy && this.view === "chat" ? null : this.activeAgent) || this.agent);
+                },
+                get character() { return this.characters[this.characterId]; },
+                get busy() { return Boolean(this.activeRunId || this.pending); },
+                get mood() {
+                    if (this.dragging) return "dragging";
+                    if (this.busy) return this.runPoseAlt ? "thinking" : "running";
+                    if (this.edgeState === "clinging") return `edge_${this.edgeSide}${this.edgePeeking ? "_peek" : ""}`;
+                    if (this.edgeState === "walking") return "walk";
+                    if (this.interactPose) return this.interactPose;
+                    if (this.view === "chat") return "chat";
+                    if (this.patting) return "pat";
+                    return this.idleAction ?? this.lastVerdict?.mood ?? "idle";
+                },
+                get animationKey() {
+                    return [this.characterId, this.mood, this.edgeSide, this.walkFacing, this.speaking,
+                        this.mode, this.desktopMode, this.companionVisible].join(":");
+                },
+                get hitLayoutKey() {
+                    return [this.mode, this.view, this.edgeState, this.bubbleSide, this.petScale].join(":");
+                },
+                get canPlayIdle() {
+                    return this.mode === "pet" && this.view === "collapsed" && !this.busy && !this.dragging &&
+                        !this.waking && this.edgeState === "none" && (!this.desktopMode || this.companionVisible);
+                },
+                get idleActionEligible() { return this.canPlayIdle && !this.lastVerdict; },
+                get speechLine() {
+                    if (this.interactSpeech && this.view === "chat" && !this.busy) return this.interactSpeech;
+                    const mood = this.busy ? "running" : this.view === "result" ? this.lastVerdict?.mood : "greeting";
+                    return art.buildSpeechLine(this.characterId, mood, this.lastVerdict, this.speechSeed);
+                },
+                get statusState() { return this.busy ? "running" : this.lastVerdict?.mood ?? "idle"; },
+                get statusText() {
+                    if (this.busy) {
+                        if (this.pending === "network") return "网络探测中";
+                        return this.caseTotal ? `评测中 ${this.caseIndex}/${this.caseTotal}` : "评测中";
+                    }
+                    const verdict = this.lastVerdict;
+                    if (!verdict) return this.mode === "pet" ? `${this.character.name} · 就绪` : "就绪";
+                    const label = verdict.mood === "degraded" ? "降智" : verdict.label;
+                    return verdict.score == null ? label : `${label} ${this.formatScore(verdict.score)}`;
+                },
+                get elapsed() { return Math.max(0, Math.floor((this.now - this.runStartedAt) / 1000)); },
+                get effectiveModel() {
+                    return this.modelChoice === "@manual" ? this.manualModel.trim() : this.modelChoice || this.currentModel;
+                },
+                get agentModelLabel() {
+                    const name = agents.find(({ id }) => id === (this.activeAgent || this.agent))?.label ?? "API";
+                    const model = this.activeAgent ? this.activeModel : this.effectiveModel;
+                    return `${name} · ${model || "默认模型"}`;
+                },
+                get modelExamples() { return [...new Set(this.vendors.flatMap((vendor) => vendor.example_models))]; },
+                get vendorLabel() {
+                    const vendor = this.vendors.find((item) => item.vendor_id === this.detectedVendor?.vendor_id);
+                    return vendor?.short_name || this.detectedVendor?.short_name || "";
+                },
+                get supportsEffort() {
+                    return this.agentCapabilities[this.agent] ?? ["codex", "openai_api"].includes(this.agent);
+                },
+                get effortOptions() {
+                    const supported = this.models.find((model) => model.slug === this.effectiveModel)?.supported_reasoning_levels;
+                    return supported?.length ? commonEfforts.filter((level) => supported.includes(level)) : commonEfforts;
+                },
+
+                syncAnimator() {
+                    if (stopped || !animator) return;
+                    animator.setActive(this.mode === "pet" && (!this.desktopMode || this.companionVisible));
+                    animator.setState({
+                        characterId: this.characterId, pose: this.mood, motion: art.getPoseMotion(this.mood),
+                        edgeSide: this.edgeState === "clinging" ? this.edgeSide : null,
+                        walkFacing: this.walkFacing, speaking: this.speaking,
+                    });
+                },
+                queueHitRects() {
+                    if (stopped || hitQueued) return;
+                    hitQueued = true;
+                    this.$nextTick(() => {
+                        hitQueued = false;
+                        this.syncHitRects();
+                    });
+                },
+                async syncHitRects() {
+                    if (stopped || quitting || !this.$root) return;
+                    const root = this.$root;
+                    const selector = { pet: ".pet-stage", floating: ".floating-pill", off: ".disabled-mode" }[this.mode];
+                    const elements = [root.querySelector(selector)];
+                    if (this.view !== "collapsed" && this.mode !== "off") elements.push(root.querySelector(".panel"));
+
+                    // x-if can replace the floating pill. Observe the new element as well as the stable canvas root.
+                    if (hitObserver && hitRoot !== elements[0]) {
+                        hitObserver.disconnect();
+                        hitObserver.observe(root);
+                        const panel = root.querySelector(".panel");
+                        if (panel) hitObserver.observe(panel);
+                        hitRoot = elements[0];
+                        if (hitRoot) hitObserver.observe(hitRoot);
+                    }
+                    if (!window.pywebview?.api?.set_hit_rects) return;
+                    pendingHitRects = elements.filter(Boolean).map(element => {
+                        const { x, y, width, height } = element.getBoundingClientRect();
+                        return [x, y, width, height];
+                    }).filter(([, , width, height]) => width > 0 && height > 0);
+                    if (hitSending) return;
+                    hitSending = true;
+                    try {
+                        while (!stopped && pendingHitRects) {
+                            const rects = pendingHitRects;
+                            pendingHitRects = null;
+                            const signature = JSON.stringify(rects);
+                            if (signature !== lastHitRects) {
+                                await nativeCall("set_hit_rects", rects);
+                                lastHitRects = signature;
+                            }
+                        }
+                    } catch {
+                        lastHitRects = null;
+                    } finally {
+                        hitSending = false;
+                    }
+                },
+                showChatter(kind = "chatter", durationMs = 4200) {
+                    if (stopped || this.mode !== "pet" || this.view !== "collapsed" || this.edgeState === "clinging") return;
+                    this.speechSeed++;
+                    this.chatterLine = art.buildSpeechLine(this.characterId, kind, this.lastVerdict, this.speechSeed);
+                    clearTimeout(chatterTimer);
+                    chatterTimer = setTimeout(() => { this.chatterLine = ""; }, durationMs);
+                },
+                clearChatter() {
+                    clearTimeout(chatterTimer);
+                    this.chatterLine = "";
+                },
+                triggerSignatureInteract() {
+                    if (stopped || this.mode !== "pet" || this.busy) return;
+                    if (this.edgeState !== "none") this.leaveEdgeCling();
+                    this.touchActivity();
+                    const actions = this.character.signatureActions?.length ? this.character.signatureActions : [this.character.interactAction?.id ?? "pat"];
+                    const pose = actions[interactIndex++ % actions.length];
+                    this.speechSeed++;
+                    const line = art.buildSpeechLine(this.characterId, "interact", this.lastVerdict, this.speechSeed);
+                    this.interactPose = pose;
+                    this.speak();
+                    if (this.view === "chat") {
+                        this.interactSpeech = line;
+                        this.panelActivity();
+                    } else if (this.view === "collapsed") {
+                        this.chatterLine = line;
+                        clearTimeout(chatterTimer);
+                        chatterTimer = setTimeout(() => { this.chatterLine = ""; }, 4200);
+                    }
+                    clearTimeout(interactTimer);
+                    interactTimer = setTimeout(() => {
+                        this.interactPose = null;
+                        this.interactSpeech = "";
+                    }, 3600);
+                },
+                scheduleIdleAction() {
+                    clearTimeout(idleActionTimer);
+                    if (stopped || !this.idleActionEligible) {
+                        this.idleAction = null;
+                        return;
+                    }
+                    const waitMs = this.edgeClingEnabled ? randomDelay(10000, 17000) : randomDelay(6500, 12000);
+                    idleActionTimer = setTimeout(() => {
+                        if (!this.idleActionEligible) return;
+                        if (this.patting || this.interactPose) {
+                            this.scheduleIdleAction();
+                            return;
+                        }
+                        const poses = this.character.idleActions?.length ? this.character.idleActions : ["stretch", "yawn", "hum"];
+                        let pick = poses[Math.floor(Math.random() * poses.length)];
+                        if (poses.length > 1 && pick === lastIdlePick) {
+                            pick = poses[(poses.indexOf(pick) + 1) % poses.length];
+                        }
+                        lastIdlePick = pick;
+                        this.idleAction = pick;
+                        const isSignature = Boolean(art.PET_SIGNATURE_ACTIONS && Object.hasOwn(art.PET_SIGNATURE_ACTIONS, pick));
+                        if (!this.edgeClingEnabled || isSignature) {
+                            this.showChatter("chatter", 4200);
+                        }
+                        idleActionTimer = setTimeout(() => {
+                            this.idleAction = null;
+                            this.scheduleIdleAction();
+                        }, randomDelay(3200, 4200));
+                    }, waitMs);
+                },
+                scheduleRunPose() {
+                    clearInterval(runPoseTimer);
+                    this.runPoseAlt = false;
+                    if (this.busy && !stopped) {
+                        runPoseTimer = setInterval(() => { this.runPoseAlt = !this.runPoseAlt; }, 4800);
+                    }
+                },
+                petPointerEnter(event) {
+                    this.touchActivity();
+                    this.petHoverMove(event);
+                },
+                petHoverMove(event) {
+                    if (event.pointerType !== "mouse" || pointer) return;
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    const x = (event.clientX - bounds.left) / bounds.width;
+                    const y = (event.clientY - bounds.top) / bounds.height;
+                    animator?.setPointer(x * 2 - 1, y * 2 - 1);
+                    if (this.edgeState === "clinging") {
+                        if (!peekHeld) {
+                            peekHeld = true;
+                            clearTimeout(peekTimer);
+                            clearTimeout(peekEndTimer);
+                            this.edgePeeking = true;
+                        }
+                        return;
+                    }
+                    if (!this.canPlayIdle) return;
+                    if (Date.now() - this.lastActiveAt >= 300) this.touchActivity();
+                    const overHead = y <= .45;
+                    if (overHead === headHover) return;
+                    headHover = overHead;
+                    clearTimeout(patHoverTimer);
+                    if (!overHead || Date.now() < patReadyAt) return;
+                    patHoverTimer = setTimeout(() => {
+                        if (!headHover || pointer || !this.canPlayIdle) return;
+                        this.patting = true;
+                        this.showChatter("pat", 2800);
+                        patReadyAt = Date.now() + 5000;
+                        clearTimeout(patTimer);
+                        patTimer = setTimeout(() => { this.patting = false; }, 1600);
+                    }, 420);
+                },
+                petPointerLeave() {
+                    animator?.setPointer(0, 0);
+                    headHover = false;
+                    clearTimeout(patHoverTimer);
+                    if (!peekHeld) return;
+                    peekHeld = false;
+                    this.edgePeeking = false;
+                    this.schedulePeek();
+                },
+                clearPat() {
+                    headHover = false;
+                    clearTimeout(patHoverTimer);
+                    clearTimeout(patTimer);
+                    this.patting = false;
+                },
+                backdropPointerDown(event) {
+                    if (this.view !== "collapsed" && !event.target.closest(".panel, .pet-stage, .floating-pill")) {
+                        this.collapse();
+                    }
+                },
+                onWindowBlur() {
+                    clearTimeout(blurTimer);
+                    blurTimer = setTimeout(() => {
+                        const now = Date.now();
+                        if (!document.hasFocus() && this.view !== "collapsed" && !this.busy && !this.dragging &&
+                            now >= selectGuardUntil && now >= verdictGraceUntil && document.activeElement?.tagName !== "SELECT") {
+                            this.collapse();
+                        }
+                    }, 150);
+                },
+                panelActivity() {
+                    this.touchActivity();
+                    clearTimeout(autoCollapseTimer);
+                    if (stopped || this.view !== "chat" || this.busy) return;
+                    autoCollapseTimer = setTimeout(() => {
+                        if (this.view === "chat" && !this.busy) this.collapse();
+                    }, 18000);
+                },
+
+                formatScore(score) { return Number.isFinite(score) ? score.toFixed(1) : "—"; },
+                reportError(label, error) { this.actionError = `${label} · ${error.message}`; },
+                applyTheme() {
+                    const theme = this.config.theme ?? "light";
+                    document.documentElement.dataset.theme = theme === "system" ? (systemTheme.matches ? "dark" : "light") : theme;
+                },
+                applyConfig(settings, firstLoad = false) {
+                    if (stopped) return;
+                    const previous = this.config;
+                    if (settings.companion_mode && settings.companion_mode !== "pet") this.leaveEdgeCling();
+                    if (settings.pet_edge_cling_enabled === false && this.edgeState !== "none") this.leaveEdgeCling();
+                    this.config = { ...previous, ...settings };
+                    this.applyTheme();
+                    if (this.config.pet_character !== previous.pet_character) {
+                        lastIdlePick = null;
+                        interactIndex = 0;
+                        this.interactPose = null;
+                        this.interactSpeech = "";
+                        this.clearChatter();
+                    }
+                    if (firstLoad || (this.config.default_agent !== previous.default_agent && this.config.default_agent)) {
+                        this.selectAgent(this.config.default_agent ?? "codex", true);
+                    } else if (this.config.codex_model !== previous.codex_model && this.agent === "codex") {
+                        this.loadModels();
+                    }
+                    if (this.mode === "off") {
+                        this.companionVisible = false;
+                        this.collapse();
+                    }
+                    if (firstLoad || this.mode !== previous.companion_mode || this.config.pet_size !== previous.pet_size) {
+                        this.syncWindowSize();
+                        this.touchActivity();
+                    }
+                    if (this.config.pet_edge_cling_enabled !== previous.pet_edge_cling_enabled
+                        || this.config.pet_edge_cling_delay_sec !== previous.pet_edge_cling_delay_sec) {
+                        this.scheduleIdleEdge();
+                        this.scheduleIdleAction();
+                    }
+                },
+                async saveConfig(patch) {
+                    this.actionError = "";
+                    try {
+                        this.applyConfig(await request("/api/config", "PUT", patch));
+                    } catch (error) {
+                        this.reportError("保存设置失败", error);
+                    }
+                },
+                async switchMode() {
+                    const companion_mode = this.mode === "pet" ? "floating" : "pet";
+                    if (companion_mode === "floating") await this.leaveEdgeCling();
+                    return this.saveConfig({ companion_mode });
+                },
+                choosePet(id) { return this.saveConfig({ pet_character: id, pet_follow_agent: false }); },
+
+                async refreshNativeTransparency() {
+                    try {
+                        const reduced = await nativeCall("get_reduce_transparency");
+                        if (!stopped && typeof reduced === "boolean") {
+                            document.documentElement.toggleAttribute("data-reduce-transparency", reduced);
+                        }
+                    } catch {}
+                },
+                async refreshDesktop() {
+                    const native = Boolean(window.pywebview?.api);
+                    document.body.classList.toggle("browser-preview", !native);
+                    this.desktopMode = native;
+                    this.queueHitRects();
+                    this.touchActivity();
+                    if (!native) return;
+                    this.refreshNativeTransparency();
+                    try {
+                        const status = await nativeCall("get_desktop_status");
+                        if (stopped) return;
+                        this.companionVisible = Boolean(status?.companion_visible);
+                        if (this.companionVisible) {
+                            const bounds = await this.getCompanionBounds();
+                            if (bounds?.ok && this.view === "collapsed" && this.edgeState === "none" && !pointer) {
+                                this.bubbleSide = nearestSide(bounds);
+                            }
+                        }
+                        this.syncWindowSize();
+                        this.touchActivity();
+                    } catch (error) {
+                        this.reportError("无法读取桌面窗口状态", error);
+                    }
+                },
+                syncWindowSize() {
+                    const [width, height] = previewDimensions(this.mode, this.petScale);
+                    if (!this.desktopMode && previewPosition) {
+                        const old = this.previewBounds();
+                        previewSize = [width, height];
+                        const next = this.previewBounds();
+                        const x = this.bubbleSide === "left" ? old.x : old.x + old.width - next.width;
+                        const clinging = this.edgeState === "clinging";
+                        this.setPreviewPosition(clinging ? wallX(this.edgeSide, next) : x,
+                            old.y + old.height - next.height, clinging);
+                    } else {
+                        previewSize = [width, height];
+                    }
+                    document.body.style.setProperty("--preview-width", `${width}px`);
+                    document.body.style.setProperty("--preview-height", `${height}px`);
+                    const epoch = ++resizeEpoch;
+                    if (!this.companionVisible || this.mode === "off") return;
+                    const transition = edgeMotion;
+                    resizeQueue = resizeQueue.then(async () => {
+                        await transition.catch(() => {});
+                        if (!stopped && epoch === resizeEpoch && this.companionVisible) {
+                            return nativeCall("set_companion_expanded", this.view, null, null, this.bubbleSide);
+                        }
+                    }).catch((error) => this.reportError("无法调整伴侣窗口", error));
+                },
+                speak() {
+                    this.speaking = true;
+                    clearTimeout(speakTimer);
+                    speakTimer = setTimeout(() => { this.speaking = false; }, 1800);
+                },
+                setView(view) {
+                    if (stopped) return;
+                    const opening = view !== "collapsed" && this.view !== view;
+                    this.view = view;
+                    this.confirmQuit = false;
+                    clearTimeout(quitTimer);
+                    if (opening) {
+                        this.speechSeed++;
+                        this.interactSpeech = "";
+                        this.clearChatter();
+                    }
+                    if (view !== "collapsed") this.speak();
+                    else {
+                        this.interactSpeech = "";
+                    }
+                    this.panelActivity();
+                    this.syncWindowSize();
+                },
+                collapse(restoreFocus = false) {
+                    if (this.view === "collapsed") return;
+                    this.actionError = "";
+                    this.setView("collapsed");
+                    if (restoreFocus) {
+                        this.$root?.querySelector(this.mode === "pet" ? ".pet-stage" : ".floating-grip")?.focus();
+                    }
+                },
+                toggleBubble() {
+                    if (this.edgeState !== "none" || this.waking) return this.leaveEdgeCling({ openBubble: true });
+                    if (this.view !== "collapsed") this.collapse();
+                    else this.setView(this.lastVerdict && !this.busy ? "result" : "chat");
+                },
+                async openMainWindow() {
+                    lastClickAt = -Infinity;
+                    await this.leaveEdgeCling();
+                    if (!this.desktopMode) {
+                        location.assign("/");
+                        return;
+                    }
+                    try {
+                        this.companionVisible = false;
+                        this.collapse();
+                        await nativeCall("open_main_window");
+                    } catch (error) {
+                        await this.refreshDesktop();
+                        this.setView("chat");
+                        this.reportError("无法恢复主面板", error);
+                    }
+                },
+                async quitApp() {
+                    if (!this.confirmQuit) {
+                        this.confirmQuit = true;
+                        quitTimer = setTimeout(() => { this.confirmQuit = false; }, 4000);
+                        return;
+                    }
+                    clearTimeout(quitTimer);
+                    quitting = true;
+                    pendingHitRects = null;
+                    try {
+                        try {
+                            await request("/api/desktop/quit", "POST");
+                        } catch (httpError) {
+                            if (window.pywebview?.api?.quit_app) await nativeCall("quit_app");
+                            else throw httpError;
+                        }
+                        this.destroy();
+                    } catch (error) {
+                        quitting = false;
+                        this.confirmQuit = false;
+                        this.reportError("无法退出", error);
+                    }
+                },
+
+                previewBounds() {
+                    const [screen_width, screen_height] = previewScreen;
+                    const width = Math.min(previewSize[0], screen_width);
+                    const height = Math.min(previewSize[1], screen_height);
+                    const { x, y } = previewPosition ?? { x: (screen_width - width) / 2, y: (screen_height - height) / 2 };
+                    return { ok: true, x, y, width, height, screen_width, screen_height };
+                },
+                setPreviewPosition(x, y, allowFlushEdge) {
+                    const { width, height, screen_width, screen_height } = this.previewBounds();
+                    const margin = allowFlushEdge ? 0 : 8;
+                    const nx = Math.round(Math.max(margin, Math.min(x, screen_width - width - margin)));
+                    const ny = Math.round(Math.max(8, Math.min(y, screen_height - height - 8)));
+                    previewPosition = { x: nx, y: ny };
+                    document.body.style.setProperty("--preview-x", `${nx}px`);
+                    document.body.style.setProperty("--preview-y", `${ny}px`);
+                    const edge = nx <= 2 ? "left" : nx >= screen_width - width - 2 ? "right" : null;
+                    return { ok: true, x: nx, y: ny, edge, screen_width, screen_height };
+                },
+                getCompanionBounds() {
+                    return this.desktopMode ? nativeCall("get_companion_bounds") : this.previewBounds();
+                },
+                async moveCompanion(x, y, allowFlushEdge) {
+                    return this.desktopMode ? nativeCall("move_companion_to", x, y, allowFlushEdge)
+                        : this.setPreviewPosition(x, y, allowFlushEdge);
+                },
+                touchActivity() {
+                    this.lastActiveAt = Date.now();
+                    this.scheduleIdleEdge();
+                },
+                scheduleIdleEdge() {
+                    clearTimeout(edgeTimer);
+                    if (stopped || reducedMotion.matches || !this.edgeClingEnabled || !this.canPlayIdle || pointer) return;
+                    const delay = this.edgeClingDelayMs + (this.lastVerdict ? 10000 : 0);
+                    edgeTimer = setTimeout(() => {
+                        if (!stopped && !reducedMotion.matches && this.edgeClingEnabled && this.canPlayIdle && !pointer) {
+                            this.startEdgeWalk();
+                        }
+                    }, Math.max(0, this.lastActiveAt + delay - Date.now()));
+                },
+                async startEdgeWalk(preferredSide = null) {
+                    if (stopped || !this.canPlayIdle || pointer) return;
+                    const epoch = ++walkEpoch;
+                    const valid = () => !stopped && epoch === walkEpoch;
+                    try {
+                        await resizeQueue;
+                        const bounds = await this.getCompanionBounds();
+                        if (!valid() || !this.canPlayIdle || pointer) return;
+                        if (!bounds?.ok) throw new Error("无法读取窗口位置");
+                        const side = preferredSide ?? nearestSide(bounds);
+                        const targetX = wallX(side, bounds);
+                        let x = bounds.x;
+                        let sentX = Math.round(x);
+                        let previousTime = performance.now();
+                        this.edgeState = "walking";
+                        this.edgeSide = this.walkFacing = this.bubbleSide = side;
+                        const step = async (time) => {
+                            if (!valid()) return;
+                            const remaining = Math.abs(targetX - x);
+                            if (remaining <= 1) {
+                                await this.enterEdgeCling(side, bounds.y);
+                                return;
+                            }
+                            const speed = WALK_SPEED_PX_PER_SEC * Math.max(.28, Math.min(1, remaining / 42));
+                            const elapsed = Math.max(0, Math.min(time - previousTime, 64));
+                            const distance = Math.min(remaining, speed * elapsed / 1000);
+                            previousTime = time;
+                            x += Math.sign(targetX - x) * distance;
+                            const nextX = Math.round(x);
+                            if (nextX !== sentX) {
+                                sentX = nextX;
+                                try {
+                                    edgeMotion = this.moveCompanion(nextX, bounds.y, true);
+                                    if (!(await edgeMotion)?.ok) throw new Error("无法移动桌宠");
+                                } catch (error) {
+                                    if (valid()) this.edgeMoveFailed(error);
+                                    return;
+                                }
+                            }
+                            if (valid()) walkFrame = requestAnimationFrame(step);
+                        };
+                        walkFrame = requestAnimationFrame(step);
+                    } catch (error) {
+                        if (valid()) this.edgeMoveFailed(error);
+                    }
+                },
+                async enterEdgeCling(side, y) {
+                    const epoch = ++walkEpoch;
+                    const valid = () => !stopped && epoch === walkEpoch;
+                    cancelAnimationFrame(walkFrame);
+                    clearTimeout(edgeTimer);
+                    this.edgeState = "walking";
+                    this.edgeSide = this.bubbleSide = side;
+                    try {
+                        const bounds = await this.getCompanionBounds();
+                        if (!valid()) return;
+                        if (!bounds?.ok) throw new Error("无法读取窗口位置");
+                        edgeMotion = this.moveCompanion(wallX(side, bounds), y, true);
+                        const result = await edgeMotion;
+                        if (!valid()) return;
+                        if (!result?.ok) throw new Error("无法贴到屏幕边缘");
+                        this.edgeState = "clinging";
+                        this.walkFacing = null;
+                        this.edgePeeking = peekHeld = false;
+                        this.schedulePeek();
+                    } catch (error) {
+                        if (valid()) this.edgeMoveFailed(error);
+                    }
+                },
+                edgeMoveFailed(error) {
+                    this.edgeState = "none";
+                    this.edgeSide = this.walkFacing = null;
+                    this.touchActivity();
+                    this.reportError("无法移动桌宠", error);
+                },
+                schedulePeek() {
+                    clearTimeout(peekTimer);
+                    clearTimeout(peekEndTimer);
+                    if (stopped || this.edgeState !== "clinging" || peekHeld) return;
+                    peekTimer = setTimeout(() => {
+                        if (this.edgeState !== "clinging" || peekHeld) return;
+                        this.edgePeeking = true;
+                        peekEndTimer = setTimeout(() => {
+                            this.edgePeeking = false;
+                            this.schedulePeek();
+                        }, 2600);
+                    }, randomDelay(9000, 15000));
+                },
+                async hopFromWall(side, { x, y, width, screen_width }) {
+                    const wall = wallX(side, { width, screen_width });
+                    const target = side === "left" ? wall + 28 : wall - 28;
+                    const start = performance.now();
+                    const duration = reducedMotion.matches ? 0 : 180;
+                    let lastX = x;
+                    let progress = 0;
+                    do {
+                        const time = duration === 0 ? start : await new Promise((resolve) => {
+                            resolveWakeFrame = resolve;
+                            wakeFrame = requestAnimationFrame(resolve);
+                        });
+                        resolveWakeFrame = null;
+                        if (stopped) return;
+                        progress = duration === 0 ? 1 : Math.max(0, Math.min(1, (time - start) / duration));
+                        const next = Math.round(x + (target - x) * (1 - (1 - progress) ** 3));
+                        if (next !== lastX) {
+                            lastX = next;
+                            const result = await this.moveCompanion(next, y, false);
+                            if (!result?.ok) throw new Error("无法离开屏幕边缘");
+                        }
+                    } while (progress < 1);
+                },
+                async leaveEdgeCling({ openBubble = false } = {}) {
+                    ++walkEpoch;
+                    cancelAnimationFrame(walkFrame);
+                    clearTimeout(peekTimer);
+                    clearTimeout(peekEndTimer);
+                    const side = this.edgeSide;
+                    const wasClinging = this.edgeState === "clinging";
+                    this.edgeState = "none";
+                    this.edgeSide = this.walkFacing = null;
+                    this.edgePeeking = peekHeld = false;
+                    if (side) {
+                        this.waking = wasClinging;
+                        const pending = edgeMotion;
+                        edgeMotion = (async () => {
+                            try {
+                                await pending.catch(() => {});
+                                if (stopped) return;
+                                const bounds = await this.getCompanionBounds();
+                                if (!bounds?.ok || stopped) return;
+                                const atWall = Math.abs(bounds.x - wallX(side, bounds)) <= 2;
+                                if (wasClinging || atWall) {
+                                    this.waking = true;
+                                    await this.hopFromWall(side, bounds);
+                                }
+                            } catch (error) {
+                                if (!stopped) this.reportError("无法移动桌宠", error);
+                            } finally {
+                                if (!stopped) {
+                                    this.waking = false;
+                                    this.touchActivity();
+                                }
+                            }
+                        })();
+                    }
+                    if (openBubble && !stopped && this.view === "collapsed") this.setView("chat");
+                    await edgeMotion.catch(() => {});
+                },
+
+                pointerDown(event) {
+                    if (event.button !== 0 || !event.isPrimary || pointer) return;
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    pointer = {
+                        id: event.pointerId, x: event.screenX, y: event.screenY, dx: 0, dy: 0,
+                        lastX: event.screenX, lastY: event.screenY, lastTime: event.timeStamp,
+                        ready: null, motion: null, framePending: false, version: 0,
+                    };
+                    if (this.edgeState === "walking") this.leaveEdgeCling();
+                    this.clearPat();
+                    this.touchActivity();
+                },
+                pointerMove(event) {
+                    const drag = pointer;
+                    if (!drag || drag.id !== event.pointerId) return;
+                    drag.dx = event.screenX - drag.x;
+                    drag.dy = event.screenY - drag.y;
+                    const dt = Math.max(8, event.timeStamp - drag.lastTime) / 1000;
+                    const vx = (event.screenX - drag.lastX) / dt;
+                    const vy = (event.screenY - drag.lastY) / dt;
+                    drag.lastX = event.screenX;
+                    drag.lastY = event.screenY;
+                    drag.lastTime = event.timeStamp;
+                    if (!drag.ready) {
+                        if (Math.hypot(drag.dx, drag.dy) < 5) return;
+                        lastClickAt = -Infinity;
+                        this.dragging = true;
+                        const wake = this.leaveEdgeCling();
+                        drag.ready = dragRelease.then(() => wake).then(() => this.desktopMode
+                            ? nativeCall("begin_drag") : this.previewBounds()).catch(() => {});
+                    }
+                    animator?.setDragVelocity(vx, vy);
+                    drag.version++;
+                    this.queueDrag(drag);
+                },
+                async moveDrag(drag, origin) {
+                    if (stopped || !origin?.ok) return;
+                    if (this.desktopMode) await nativeCall("drag_to_offset", drag.dx, drag.dy);
+                    else this.setPreviewPosition(origin.x + drag.dx, origin.y + drag.dy, false);
+                },
+                queueDrag(drag) {
+                    if (drag.framePending || drag.motion) return;
+                    drag.framePending = true;
+                    dragFrame = requestAnimationFrame(async () => {
+                        drag.framePending = false;
+                        const version = drag.version;
+                        drag.motion = drag.ready.then((origin) => {
+                            if (pointer === drag) return this.moveDrag(drag, origin);
+                        }).catch(() => {});
+                        await drag.motion;
+                        drag.motion = null;
+                        if (pointer === drag && version !== drag.version) this.queueDrag(drag);
+                    });
+                },
+                finishPointer(event, clicked) {
+                    const drag = pointer;
+                    if (!drag || drag.id !== event.pointerId) return;
+                    pointer = null;
+                    cancelAnimationFrame(dragFrame);
+                    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                        event.currentTarget.releasePointerCapture(event.pointerId);
+                    }
+                    if (!drag.ready) {
+                        if (clicked) {
+                            const now = Date.now();
+                            if (now - lastClickAt < 280) this.openMainWindow();
+                            else {
+                                lastClickAt = now;
+                                this.toggleBubble();
+                            }
+                        }
+                        this.touchActivity();
+                        return;
+                    }
+                    const snapEpoch = walkEpoch;
+                    dragRelease = drag.ready.then(async (origin) => {
+                        await drag.motion;
+                        try {
+                            await this.moveDrag(drag, origin);
+                        } finally {
+                            if (this.desktopMode) await nativeCall("end_drag");
+                        }
+                    }).catch(() => {}).then(async () => {
+                        if (stopped || pointer?.ready) return;
+                        this.dragging = false;
+                        this.touchActivity();
+                        if (!this.edgeClingEnabled || pointer || !this.canPlayIdle || snapEpoch !== walkEpoch) return;
+                        const bounds = await this.getCompanionBounds();
+                        if (stopped || !this.edgeClingEnabled || pointer || !bounds?.ok || !this.canPlayIdle || snapEpoch !== walkEpoch) return;
+                        if (bounds.x <= 20) await this.enterEdgeCling("left", bounds.y);
+                        else if (bounds.x >= wallX("right", bounds) - 20) await this.enterEdgeCling("right", bounds.y);
+                    }).catch((error) => { if (!stopped) this.edgeMoveFailed(error); });
+                },
+                pointerUp(event) { this.finishPointer(event, true); },
+                pointerCancel(event) { this.finishPointer(event, false); },
+
+                selectAgent(id, force = false) {
+                    if (!agents.some((option) => option.id === id) || (!force && id === this.agent)) return;
+                    this.agent = id;
+                    if (!this.busy) this.activeAgent = this.activeModel = null;
+                    this.modelChoice = "";
+                    this.manualModel = "";
+                    this.effort = "";
+                    this.models = [];
+                    this.currentModel = "";
+                    this.detectedVendor = null;
+                    this.loadModels();
+                },
+                async loadModels() {
+                    const epoch = ++modelEpoch;
+                    this.loadingModels = true;
+                    this.modelChanged();
+                    try {
+                        const catalog = await request(`/api/agents/${this.agent}/models`);
+                        if (epoch !== modelEpoch) return;
+                        this.models = catalog.models;
+                        this.currentModel = catalog.configured_model ?? catalog.current_model
+                            ?? (this.agent === "openai_api" ? catalog.models[0]?.slug : null) ?? "";
+                        this.modelChanged();
+                    } catch (error) {
+                        if (epoch === modelEpoch) this.reportError("加载模型失败", error);
+                    } finally {
+                        if (epoch === modelEpoch) this.loadingModels = false;
+                    }
+                },
+                modelQuery() { return new URLSearchParams({ agent_id: this.agent, model: this.effectiveModel }); },
+                async modelChanged() {
+                    if (this.effort && !this.effortOptions.includes(this.effort)) this.effort = "";
+                    const epoch = ++vendorEpoch;
+                    const query = this.modelQuery().toString();
+                    if (this.detectedVendor) this.detectedVendor = null;
+                    try {
+                        const data = await request(`/api/vendors?${query}`);
+                        if (epoch !== vendorEpoch || query !== this.modelQuery().toString()) return;
+                        this.vendors = data.vendors;
+                        this.detectedVendor = data.detected;
+                    } catch (error) {
+                        if (epoch === vendorEpoch) this.reportError("识别模型厂商失败", error);
+                    }
+                },
+
+                beginProgress(label, timestamp) {
+                    this.now = Date.now();
+                    this.runStartedAt = Date.parse(timestamp) || this.now;
+                    this.progressLabel = label;
+                    this.caseIndex = this.caseTotal = this.caseDone = 0;
+                },
+                async startRun() {
+                    if (this.busy || this.loadingModels) return;
+                    this.actionError = "";
+                    if (this.modelChoice === "@manual" && !this.effectiveModel) {
+                        this.actionError = "请输入评测模型。";
+                        return;
+                    }
+                    this.pending = "run";
+                    this.leaveEdgeCling();
+                    this.activeAgent = this.agent;
+                    this.activeModel = this.effectiveModel;
+                    this.beginProgress("正在准备评测…");
+                    const args = {
+                        agent_id: this.agent, codex_model: this.effectiveModel || null,
+                        reasoning_effort: this.supportsEffort ? this.effort || null : null,
+                    };
+                    try {
+                        const suites = await request(`/api/suites?${this.modelQuery()}`);
+                        const suite = suites.find((item) => item.is_builtin && item.vendor_id && item.tier === this.tier);
+                        if (!suite) throw new Error("当前厂商没有所选档位的题库。");
+                        const record = await request("/api/diagnostics/run", "POST", { ...args, suite_id: suite.id });
+                        if (record.run_id !== completedRunId) {
+                            this.trackRun(record.run_id, record.started_at, record);
+                        }
+                    } catch (error) {
+                        this.reportError("无法开始诊断", error);
+                    } finally {
+                        this.pending = "";
+                    }
+                },
+                async cancelRun() {
+                    if (!this.activeRunId || this.cancelling) return;
+                    this.cancelling = true;
+                    try {
+                        await request(`/api/diagnostics/${encodeURIComponent(this.activeRunId)}/cancel`, "POST");
+                    } catch (error) {
+                        if (this.activeRunId) this.reportError("中止诊断失败", error);
+                        this.cancelling = false;
+                    }
+                },
+                async probeNetwork() {
+                    if (this.busy) return;
+                    this.pending = "network";
+                    this.leaveEdgeCling();
+                    this.activeAgent = this.agent;
+                    this.activeModel = null;
+                    this.actionError = "";
+                    this.beginProgress("探测网络…");
+                    const agent = this.agent;
+                    try {
+                        const report = await request("/api/probe/network", "POST", { agent_id: agent });
+                        if (!this.activeRunId) this.showNetworkVerdict(report);
+                    } catch (error) {
+                        this.reportError("网络探测失败", error);
+                    } finally {
+                        this.pending = "";
+                    }
+                },
+
+                connectEvents() {
+                    if (stopped) return;
+                    const url = new URL("/ws/events", location.href);
+                    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+                    if (lastSequence) url.searchParams.set("last_seq", lastSequence);
+                    socket = new WebSocket(url);
+                    socket.addEventListener("message", (message) => {
+                        let frame;
+                        try { frame = JSON.parse(message.data); } catch { return; }
+                        if (frame.event === "heartbeat" || frame.seq <= lastSequence) return;
+                        lastSequence = frame.seq;
+                        this.handleEvent(frame);
+                    });
+                    socket.addEventListener("close", () => {
+                        if (!stopped) reconnectTimer = setTimeout(() => this.connectEvents(), 1350);
+                    });
+                    socket.addEventListener("error", () => socket.close());
+                },
+                handleEvent({ event, run_id: runId, timestamp, payload }) {
+                    if (stopped) return;
+                    if (event === "config.updated") {
+                        this.applyConfig(payload);
+                        return;
+                    }
+                    if (event === "run.started") {
+                        handledRunEvent = true;
+                        this.trackRun(runId, timestamp);
+                    } else if (event === "run.completed") {
+                        handledRunEvent = true;
+                        this.completeRun(runId, payload);
+                    } else if (event === "network.completed" && !runId && !this.activeRunId) {
+                        this.showNetworkVerdict(payload);
+                    } else if (event === "network.progress" && (runId === this.activeRunId || (!runId && this.pending === "network"))) {
+                        this.progressLabel = stages[payload.stage] || "探测网络…";
+                    } else if (event === "network.completed" && runId && runId === this.activeRunId) {
+                        this.progressLabel = "网络探测完成，正在准备题目…";
+                    } else if (runId && runId === this.activeRunId) {
+                        if (event === "benchmark.case_started") {
+                            this.caseIndex = payload.index;
+                            this.caseTotal = payload.total;
+                            this.caseDone = Math.max(0, payload.index - 1);
+                            this.progressLabel = `第 ${payload.index}/${payload.total} 题 · ${payload.title}`;
+                        } else if (event === "benchmark.case_completed") {
+                            this.caseDone = this.caseIndex;
+                            this.progressLabel = `已完成 ${this.caseDone}/${this.caseTotal} 题`;
+                        }
+                    }
+                },
+                trackRun(id, timestamp, record) {
+                    if (!id || id === completedRunId) return;
+                    if (this.activeRunId !== id) {
+                        this.leaveEdgeCling();
+                        this.activeRunId = id;
+                        this.activeAgent = this.activeModel = null;
+                        this.cancelling = false;
+                        this.beginProgress("探测网络…", timestamp);
+                        if (this.view === "result") this.setView("chat");
+                    }
+                    const update = (state) => {
+                        if (this.activeRunId !== id || id === completedRunId) return;
+                        this.activeAgent = state.agent_id;
+                        this.activeModel = state.codex_model;
+                    };
+                    if (record) update(record);
+                    else request(`/api/diagnostics/${encodeURIComponent(id)}`).then(update).catch(() => {});
+                },
+                async completeRun(id, eventRecord) {
+                    completedRunId = id;
+                    this.leaveEdgeCling();
+                    const record = await request(`/api/diagnostics/${encodeURIComponent(id)}`)
+                        .then((saved) => saved.status === "running" ? eventRecord : saved)
+                        .catch(() => eventRecord);
+                    if (id !== completedRunId || (this.activeRunId && this.activeRunId !== id)) return;
+                    this.activeRunId = null;
+                    this.cancelling = false;
+                    this.showVerdict(record, record.agent_id, record.codex_model);
+                },
+                showNetworkVerdict(report) {
+                    const key = `${report.target_agent}:${report.probed_at}`;
+                    if (report.probed_at && key === displayedProbe) return;
+                    displayedProbe = key;
+                    this.showVerdict(report, report.target_agent, null);
+                },
+                showVerdict(record, agent, model) {
+                    const returning = this.waking || this.edgeState !== "none";
+                    const wake = this.leaveEdgeCling();
+                    this.actionError = "";
+                    this.activeAgent = agent || null;
+                    this.activeModel = model || null;
+                    this.lastTitle = record.sanity_result?.attribution_title || (record.probed_at ? "网络探测结果" : "");
+                    this.lastVerdict = art.classifyRunVerdict(record);
+                    const reaction = ++this.reaction;
+                    const open = () => {
+                        if (stopped || this.mode === "off" || this.reaction !== reaction || this.activeRunId) return;
+                        verdictGraceUntil = Date.now() + 4000;
+                        this.setView("result");
+                    };
+                    if (returning) wake.then(open);
+                    else open();
+                },
+            };
+        });
+    });
+})();

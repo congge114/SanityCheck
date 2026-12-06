@@ -47,4 +47,14 @@ def create_app(
             '<main><h1>SanityCheck</h1><p>本地诊断服务已就绪。</p><a href="/docs">API 文档</a></main></html>'
         )
 
+    @app.get("/companion", include_in_schema=False)
+    async def companion() -> Response:
+        page = static_dir / "companion.html"
+        if page.is_file():
+            return FileResponse(page)
+        return HTMLResponse(
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>SanityCheck Companion</title>'
+            '<main><h1>SanityCheck 桌面伴侣</h1><p>桌面伴侣页面暂不可用。</p><a href="/">主面板</a></main></html>'
+        )
+
     return app

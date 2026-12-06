@@ -10,12 +10,11 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.1.2`（commit `fbc487a`，T16 启动阶段瞬时网络 EOF 容错重试 + 执行报错题归因与基线保护）
-  - 本地工作区：T17 全主流 12 家厂商模型自动识别 × 4 档专属融合评测体系（**待 `git commit` / `git push`，拟发布 `v3.2.0`**）
+  - 最新 Tag：`v3.3.0`（T18 二次元桌宠模式 + 液态玻璃悬浮窗 + Apple HIG 双层重塑 + 6 分类设置中心）
 - **验证基线**：
-  - `pytest -q`：**601 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
-  - `scripts/build_app.py --check`：**6/6 PASS**（`node --check static/app.js` PASS）
-  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T17 全部改动）
+  - `pytest -q`：**639 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
+  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、降智斜眼斗鸡眼神、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -28,8 +27,9 @@
 
 | 目录 / 文件 | 职责 |
 | :--- | :--- |
-| `main.py` / `app.py` | 入口与 FastAPI 应用装配；支持 `--desktop`（默认 `pywebview`）、`--browser`、`--no-browser` |
-| `core/config.py` | `AppSettings` 配置持久化（含 `case_timeout_multiplier` 0.5–4.0 等） |
+| `main.py` / `app.py` | 入口与 FastAPI 应用装配；支持 `--desktop`（默认 `pywebview` 双窗主面板 + 桌面伴侣）、`--browser`、`--no-browser` 及 `/companion` 路由 |
+| `core/desktop_shell.py` | 跨平台 `pywebview` 双窗生命周期控制（关闭主窗口自动驻留桌宠/悬浮窗、固定透明无边框画布 + macOS 原生 30Hz `NSTimer` 点击穿透 `set_hit_rects`、拖拽防越界、macOS `Cmd+Q` 退出与系统减透明探测） |
+| `core/config.py` | `AppSettings` 配置持久化（含桌宠/悬浮窗伴侣模式、角色、尺寸、置顶、`case_timeout_multiplier` 0.5–4.0 等） |
 | `core/models.py` | Pydantic v2 核心数据模型（评测结果、4D 维度分、标准规则、梯度报告等） |
 | `core/platform.py` | 跨平台代理探测、数据目录、CLI 路径自动发现（macOS `/etc/paths*`、`.app` 映射、Windows 常见目录） |
 | `core/profiles.py` | 12 家主流厂商模型自动识别（`detect_model_vendor`）、模型画像 & 二维 `BUILTIN_MODEL_STANDARDS` 满血标准矩阵 |
@@ -55,14 +55,43 @@
 ### P1 · 可选：GitHub Actions 跨平台自动 CI 与 Release 打包
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
-### P2 · 待提交/推送改动
-- 本次 **T17** 全厂商模型自动识别 × 4 档专属融合评测体系（9 个修改文件 + 2 个新增文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议打 `v3.2.0` Tag 并发布 GitHub Release）。
+### P2 · 已发布 `v3.3.0`
+- **T18** 二次元桌宠与液态玻璃悬浮窗模式（零白闪固定画布点击穿透 + 60fps 24 切片弹簧动画引擎 + 三角色性格专属待机与降智斜眼表达 + 可配置走墙趴边 + Apple HIG 双层液态玻璃与 6 分类设置中心）已整理完毕并发布 `v3.3.0`。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地工作区 · T17，拟发布 `v3.2.0`）
+### `v3.3.0` — 2026-12-07（T18）
+**主题：二次元桌宠模式（Codex 酱 / Gemini 酱 / Claude 酱）+ 液态玻璃悬浮窗 + 6 分类「设置」中心**
+
+- **跨平台 `pywebview` 双窗桌面伴侣生命周期**（`core/config.py`、`core/desktop_shell.py`、`main.py`、`app.py`、`api/routes.py`）：
+  - `AppSettings` 新增 `companion_mode`（`pet` / `floating` / `off`，默认 `pet`）、`pet_character`（`codex` / `gemini` / `claude`）、`pet_follow_agent`、`pet_size`（`sm` / `md` / `lg`）、`companion_on_top`、`pet_edge_cling_enabled`（默认 `True`，关闭后桌宠留驻桌面并更频繁展示专属待机动作与主动互动）与 `pet_edge_cling_delay_sec`（`10–600s`，默认 `35s`，设置页提供 `15s / 35s / 1m / 2m / 5m` 快捷档）；保留 `/api/health` 精确契约不变，新增 `/companion` 离线入口、`/api/desktop/{status,companion,main,quit}` 桥接接口与 `config.updated` WebSocket 实时同步事件（零凭据泄露，纯 UI/伴侣设置更新不误清健康/模型缓存）。
+  - `DesktopShellController` 在 `--desktop` 模式预建固定尺寸宽裕透明无边框置顶伴侣画布（桌宠 `452×446` / 悬浮窗 `364×428`，`hidden=True, frameless=True, transparent=True, easy_drag=False`）：关闭主窗口时自动隐藏主面板并驻留桌宠/悬浮窗；**展开/收起气泡全程零 `NSWindow.resize()` 调用**，并在 macOS 首次显示前应用 `NSWindowStyleMaskBorderless`、`NSWindowAnimationBehaviorNone`、`NSColor.clearColor`、`WKWebView drawsBackground=False` 与 **30Hz 原生 `NSTimer` + `set_hit_rects` 点击穿透**（拖拽期间检测 `NSEvent.pressedMouseButtons()` 防止断触），彻底根治点击桌宠时的白底闪烁与卡顿；同时修复 macOS `pywebview` 桌宠退出死锁（伴侣改走 `POST /api/desktop/quit` 规避 `js_bridge_call` 非守护线程、`quit_app()` 立即隐藏并延迟 150ms 销毁窗口 + 投递 `NSEventTypeApplicationDefined` 唤醒 `NSApp`，并在 `main.py` 退出兜底清理残留桥接线程），保留 Windows EdgeChromium DPI 缩放换算、macOS `Cmd+Q` 正常退出与系统「降低透明度」状态探测（`get_reduce_transparency`）。
+- **Codex 酱 / Gemini 酱 / Claude 酱 60fps Live2D 风格弹性网格连续动画引擎与自动走墙趴边**（`static/pets/`、`static/pet-art.js`、`static/pet-art.css`、`static/pet-animator.js`）：
+  - 参考并基于 `lokicorvus/crosspet`（CC BY-NC-SA 4.0 授权，详见 `static/pets/LICENSE.md`）整合 **53 张** 384×384 透明底 Retina WebP 拟人化立绘（含核心态、自然眨眼、伸懒腰/打哈欠/哼歌/摸头/思考、左/右贴壁零缝隙趴边与探头偷看），全像素通过 Windows `TransparencyKey (#FF0000)` 零冲突校验。
+  - 全新 `static/pet-animator.js`（`PetCanvasAnimator`）在 HiDPI `<canvas>` 上以 60fps 运行 **24 切片水平弹性网格形变 + 解析阻尼弹簧骨架物理**：实时驱动连贯呼吸波、发丝/裙摆微摆、鼠标微视差跟随、3 帧平滑自然眨眼、拖拽水平速度惯性钟摆倾斜；任意形态切换采用 **预备下蹲 → 峰值预乘混合（`lighter` 零半透变薄）→ 弹性回弹** 连贯过渡并可无缝打断；内置抛物线双跳+落地尘土（**合格**）、金色握拳徽章+星芒环绕（**满血**）、**降智斜眼失焦眼神**（左眼左上、右眼右下带独立醉酒微漂移，完整保留 Gemini 粉金异色瞳）+ 重力加速度滴落口水珠+脚底双圈扩散涟漪+漂浮灵魂（**降智**）以及 `prefers-reduced-motion` 静止降级。
+  - **三角色深度人设台词库 + 9 套专属待机动画与主人互动**（`static/pet-art.js`、`static/pet-animator.js`、`static/companion.js`）：
+    - **Codex 酱（GPT 娘 · 全能靠谱/班味六边形前辈）**：总分总列提纲（`① ② ③`）、摸鱼甩注释（`// 其余自行补充`）、高情商捧哏（`✨🚀`）与画 `\$200` 大饼彩蛋互动；台词涵盖「好的，我们可以从以下几个方面来看」「这是一个非常深刻且有洞察力的问题」「作为一个人工智能语言模型……」。
+    - **Gemini 酱（多模态少女 · 灵动花哨魔术师）**：反重力漂浮 + 四芒星环绕、Nano Banana 香蕉魔术画笔（附彩虹星轨）、一眼看图扫描框特效与递 Nano 香蕉彩蛋互动；保留粉金异色瞳与「我看了一眼图」招牌梗。
+    - **Claude 酱（圣女大小姐 · 温和谨慎原则派）**：手绘像素小吉祥物 **Clawd** 陪伴蹦跳发呆、礼貌鞠躬反思（`You're absolutely right!`）、翻书守戒律（`先说不行…好吧帮你写完`）与摸摸 Clawd 彩蛋互动。
+    - 全状态（问候/评测中/满血/合格/降智/报错/日常碎碎念/摸头/专属互动）升级为多条随机轮换台词池，搭配桌宠头顶轻透迷你碎碎念气泡（`.pet-chatter`）、摸头反应、右键桌宠/气泡底栏彩蛋按钮即时触发专属互动。
+  - **可配置自动走墙趴边模式（Edge-Cling）**：可在「设置 → 桌宠与悬浮窗」自由开关「闲置自动走墙趴边」并选择走墙倒计时（15 秒 / 35 秒 / 1 分钟 / 2 分钟 / 5 分钟）；开启时闲置自动小跑贴壁零缝隙趴边与探头偷看，拖至屏幕边缘 20px 内自动吸墙；关闭时自动离开墙边留在桌面，以更高频率轮播专属待机动画并主动弹迷你气泡与主人互动。
+- **Apple Design HIG 液态玻璃重塑 + 零延迟交互 + 自动收回**（`static/companion.html`、`static/companion.css`、`static/companion.js`）：
+  - 移除原 `240ms` 单击延迟，单击 0ms 瞬开嘴边气泡（280ms 内快速二次点击直达主面板），并配合嘴角锚点 170ms 弹簧弹出动效。
+  - 按 Apple HIG（Liquid Glass / Popovers / Typography / Accessibility）重塑通透液态玻璃对话框与悬浮窗（浅 `rgba(255,255,255,0.42~0.56)` / 深 `rgba(18,20,28,0.42)~rgba(34,38,50,0.54)` + `blur(28px) saturate(1.55)` + `0.5px` 精细描边与顶部折射高光，杜绝玻璃套玻璃嵌套）、统一 macOS 字号层级（14/13/12px + `tabular-nums`）、单强调色主按钮（WCAG AA 白字蓝底）、28–34px 舒适点击热区，以及 `prefers-reduced-transparency` / `prefers-contrast: more` / `prefers-reduced-motion` 无障碍回退。
+  - 支持点击透明空白区（自动穿透失焦）、窗口失焦（智能避开原生 `<select>` 下拉菜单与结果播报宽限期）及闲置无操作自动收回对话框；同时保留精简液态玻璃悬浮窗模式一键切换。
+- **主界面 Apple Design HIG 双层视觉体系重塑 + 集中化 6 分类「设置」中心**（`static/index.html`、`static/app.js`、`static/styles.css`、`scripts/build_app.py`）：
+  - 兼顾 Apple HIG 层次清晰与辨识度：侧边栏、吸顶工具栏、弹窗、抽屉与通知条采用 `blur(28px) saturate(1.55)` 液态玻璃功能层；内容区卡片彻底移除霓虹折射描边与玻璃套玻璃嵌套，改用纯净柔透分组表面（`0.62` 透光 + 轻磨砂）让标志性 Codex 花瓣背景水印清晰透出，同时维持全字阶高可读对比度（开启系统「降低透明度」自动回退为完全不透明实色）。
+  - 全应用（主界面、设置中心、桌面伴侣及 Chart.js 四维雷达/趋势/对比图）统一为 Apple System Blue 主强调色（WCAG AA 白字蓝底 ≥ 4.75:1）与中性石墨灰字阶（全层级对比度 ≥ 4.5:1），补齐 `28–34px` macOS 舒适点击热区、Segmented Control 托盘质感、全局 `tabular-nums` 等宽数字、模态框防滚动穿透（`overscroll-behavior: contain`），以及全界面 `prefers-reduced-transparency` / `prefers-contrast: more` / `forced-colors` / `prefers-reduced-motion` 无障碍回退。
+  - 将原扁平「偏好设置」重构为浅/深双主题一致的 6 分类「**设置**」中心（通用与外观 / 桌宠与悬浮窗 / 评测软件与 API / 网络与嗅探 / 模型裁判 / 缓存与维护），侧边栏展示 `⌘,` / `Ctrl+,` 快捷键提示，支持动态页签标题（`设置 · <当前分类>`）、`localStorage` 记住上次浏览分类、无障碍键盘导航与跨页签校验跳转。
+  - 「桌宠与悬浮窗」内嵌 3 模式卡片、3 角色性格头像卡、走墙趴边开关与延迟分段器，以及 **60fps `<canvas>` 实时 5 表情动作预览台**（待机 / 专属待机轮播 / 满血握拳 / 合格跳笑 / 降智斜眼流口水，降级兼容 SVG 预览）。
+  - 侧边栏底部精简冗余主题行，新增一键「切到桌宠 / 切到悬浮窗」入口；主界面通过 `config.updated` 与 `run.completed` 与伴侣窗双向同步；`scripts/build_app.py --check` 同步校验 `static/index.html`、`static/companion.html` 与 `static/pet-animator.js` 等全部本地离线脚本顺序及 vendor SHA-384。
+- **测试与验证**：新增 `tests/test_companion.py`（33 项单测，覆盖固定画布零 `resize`、macOS 原生 `NSTimer` 点击穿透与无边框配置、Node.js 24 切片网格/弹簧/降智斜眼与口水重力/9 套专属待机特效物理引擎、53 张 WebP 立绘全像素与贴壁零缝隙、走墙趴边开关与延迟校验、多台词轮换互动，以及 `Cmd+,` 与设置预览同步）并更新 `tests/test_desktop_launcher.py`；宿主机全量 **639 passed, 3 skipped, 0 failed**，`node --check` 全部 4 份前端 JS 通过，`scripts/build_app.py --check` **11/11 PASS**。
+
+---
+
+### `v3.2.0` — 2026-12-06（commit `bde8bcd` · T17）
 **主题：全主流 12 家厂商模型自动识别 × 4 档专属融合评测体系（中转站满血度通用检测）**
 
 - **全主流 12 家厂商模型自动识别与满血标准矩阵**（`core/models.py`、`core/profiles.py`）：

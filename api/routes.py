@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import platform
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,11 @@ from probe.suite_loader import SuiteLoader, SuiteValidationError
 
 router = APIRouter(prefix="/api")
 _MAX_UPLOAD = 2 * 1024 * 1024
+_NON_CACHE_BUSTING_CONFIG_KEYS = {
+    "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
+    "companion_on_top", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
+}
+logger = logging.getLogger(__name__)
 
 
 class NetworkRequest(BaseModel):
@@ -98,6 +104,7 @@ class AppServices:
         self._suite_lock = asyncio.Lock()
         self._closing = False
         self._health_lock = asyncio.Lock()
+        self.config_update_lock = asyncio.Lock()
         self._health_cli: tuple[str | None, CodexCLIInfo] | None = None
         self._health_route: tuple[str | None, float, str] | None = None
         self._agents_lock = asyncio.Lock()
@@ -545,13 +552,17 @@ async def codex_auth_status(response: Response) -> CodexAuthCacheStatus:
 
 @router.post("/codex/auth/reset")
 async def reset_auth_cache(request: Request, response: Response) -> CodexAuthResetResult:
+    _same_origin_guard(request, "认证缓存清理仅支持同源请求")
+    response.headers["Cache-Control"] = "no-store"
+    return await _services(request).reset_codex_auth()
+
+
+def _same_origin_guard(request: Request, detail: str = "Desktop controls require a same-origin request") -> None:
     origin = request.headers.get("origin")
     if request.headers.get("sec-fetch-site") == "cross-site" or (
         origin is not None and origin != str(request.base_url).rstrip("/")
     ):
-        raise HTTPException(403, "认证缓存清理仅支持同源请求")
-    response.headers["Cache-Control"] = "no-store"
-    return await _services(request).reset_codex_auth()
+        raise HTTPException(403, detail)
 
 
 @router.get("/config")
@@ -563,14 +574,53 @@ async def get_config(request: Request, response: Response) -> dict[str, Any]:
 @router.put("/config")
 async def update_config(request: Request, response: Response, patch: dict[str, Any]) -> dict[str, Any]:
     services = _services(request)
-    try:
-        settings = await asyncio.to_thread(services.config.update, patch)
-    except ValidationError as exc:
-        raise HTTPException(422, exc.errors(include_url=False, include_input=False, include_context=False)) from None
-    if set(patch) - {"theme", "notifications_enabled"}:
-        await services.invalidate_health_cache()
+    async with services.config_update_lock:
+        try:
+            settings = await asyncio.to_thread(services.config.update, patch)
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors(include_url=False, include_input=False, include_context=False)) from None
+        if set(patch) - _NON_CACHE_BUSTING_CONFIG_KEYS:
+            await services.invalidate_health_cache()
+        public = ConfigManager.public_dump(settings)
+        await services.event_bus.publish("config.updated", public)
+        if shell := getattr(request.app.state, "desktop_shell", None):
+            try:
+                await asyncio.to_thread(shell.on_config_updated, settings)
+            except Exception:
+                logger.warning("Could not apply desktop companion settings")
     response.headers["Cache-Control"] = "no-store"
-    return ConfigManager.public_dump(settings)
+    return public
+
+
+@router.get("/desktop/status")
+async def desktop_status(request: Request) -> dict[str, Any]:
+    shell = getattr(request.app.state, "desktop_shell", None)
+    if shell is not None:
+        return shell.status()
+    return {"desktop_mode": False, "main_visible": True, "companion_visible": False, "expanded_mode": "collapsed"}
+
+
+def _desktop_shell(request: Request) -> Any:
+    _same_origin_guard(request)
+    shell = getattr(request.app.state, "desktop_shell", None)
+    if shell is None:
+        raise HTTPException(501, "Desktop companion requires desktop mode")
+    return shell
+
+
+@router.post("/desktop/companion")
+async def show_desktop_companion(request: Request) -> dict[str, Any]:
+    return await asyncio.to_thread(_desktop_shell(request).show_companion, True)
+
+
+@router.post("/desktop/main")
+async def open_desktop_main(request: Request) -> dict[str, Any]:
+    return await asyncio.to_thread(_desktop_shell(request).open_main_window, True)
+
+
+@router.post("/desktop/quit")
+async def quit_desktop(request: Request) -> dict[str, Any]:
+    return await asyncio.to_thread(_desktop_shell(request).quit_app)
 
 
 @router.post("/probe/network")

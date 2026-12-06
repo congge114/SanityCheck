@@ -17,9 +17,12 @@
             document.documentElement.dataset.theme = resolved;
         } catch {}
     </script>
+    <link rel="stylesheet" href="/static/pet-art.css">
     <link rel="stylesheet" href="/static/styles.css">
     <script defer src="/static/vendor/chart.umd.min.js"
             integrity="sha384-b0GXujLkk9eYYSmcSfoyZbfyElGAQnDyY0skCHSG6w3JgTMFnz11ggrTAr7seu9f"></script>
+    <script defer src="/static/pet-art.js"></script>
+    <script defer src="/static/pet-animator.js"></script>
     <script defer src="/static/app.js"></script>
     <script defer src="/static/vendor/alpine.min.js"
             integrity="sha384-9Ax3MmS9AClxJyd5/zafcXXjxmwFhZCdsT6HJoJjarvCaAkJlk5QDzjLJm+Wdx5F"></script>
@@ -49,6 +52,10 @@
         <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7a9 9 0 1 0 1 9M20 3v5h-5"/></symbol>
         <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3z"/></symbol>
         <symbol id="i-radio" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4"/></symbol>
+        <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M10 3c.7 4.1 2.9 6.3 7 7-4.1.7-6.3 2.9-7 7-.7-4.1-2.9-6.3-7-7 4.1-.7 6.3-2.9 7-7zM19 13v6m-3-3h6m-5-13v4m-2-2h4"/></symbol>
+        <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+        <symbol id="i-scale" viewBox="0 0 24 24"><path d="M12 3v17m-4 0h8M4 7h16M6 7l-3 7h6L6 7zm12 0-3 7h6l-3-7zM3 14a3 3 0 0 0 6 0m6 0a3 3 0 0 0 6 0"/></symbol>
+        <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
     </svg>
 
     <!-- Giant Blossom Watermark Backdrop (refracted through Liquid Glass) -->
@@ -66,7 +73,7 @@
         </svg>
     </div>
 
-    <div class="app-shell" x-data="sanityDashboard()" x-cloak>
+    <div class="app-shell" x-data="sanityDashboard()" x-cloak @keydown.window="settingsShortcut($event)">
         <!-- Linear Left Workspace Sidebar -->
         <aside class="sidebar" aria-label="工作区侧边栏">
             <div class="workspace-head">
@@ -223,7 +230,7 @@
                         <p class="bad" x-show="!gradientValid" role="status">高低强度须不同</p>
                     </div>
                     <button class="btn btn-xs btn-ghost judge-settings-link" type="button"
-                            x-show="judgeOn && !config.judge_model" @click="openSettings()">前往设置配置裁判模型</button>
+                            x-show="judgeOn && !config.judge_model" @click="openSettings('judge')">前往设置配置裁判模型</button>
                     <div class="standard-preview" x-show="standardPreview || standardPending || standardUnavailable"
                          role="status" aria-label="当前标准预览">
                         <template x-if="standardPreview">
@@ -289,20 +296,6 @@
 
             <!-- Bottom Utility Actions -->
             <div class="sidebar-footer">
-                <div class="theme-row">
-                    <span class="side-action-left">
-                        <svg class="icon"><use :href="resolvedTheme === 'dark' ? '#i-moon' : '#i-sun'"/></svg>
-                        <span>外观</span>
-                    </span>
-                    <div class="theme-segmented" role="radiogroup" aria-label="页面主题">
-                        <button type="button" role="radio" :aria-checked="theme === 'light'"
-                                :class="theme === 'light' && 'current'" @click="setTheme('light')">浅</button>
-                        <button type="button" role="radio" :aria-checked="theme === 'dark'"
-                                :class="theme === 'dark' && 'current'" @click="setTheme('dark')">深</button>
-                        <button type="button" role="radio" :aria-checked="theme === 'system'"
-                                :class="theme === 'system' && 'current'" @click="setTheme('system')">自动</button>
-                    </div>
-                </div>
                 <button class="side-action" type="button" role="switch"
                         :aria-checked="sniffer.running" :disabled="switchingSniffer" @click="toggleSniffer()">
                     <span class="side-action-left">
@@ -318,11 +311,19 @@
                     </span>
                     <span class="muted mono" style="font-size:11px" x-text="suites.length"></span>
                 </button>
-                <button class="side-action" type="button" @click="openSettings()">
+                <button class="side-action" type="button" x-show="config.companion_mode !== 'off'" @click="summonCompanion()">
+                    <span class="side-action-left">
+                        <svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg>
+                        <span x-text="companionButtonLabel"></span>
+                    </span>
+                    <span class="chip companion-badge" x-show="companionBadgeText" x-text="companionBadgeText"></span>
+                </button>
+                <button class="side-action" type="button" @click="openSettings('general')">
                     <span class="side-action-left">
                         <svg class="icon"><use href="#i-settings"/></svg>
-                        <span>偏好设置</span>
+                        <span>设置</span>
                     </span>
+                    <kbd class="kbd-hint mono" aria-hidden="true" x-text="health?.os === 'windows' ? 'Ctrl+,' : '⌘,'"></kbd>
                 </button>
             </div>
         </aside>
@@ -792,9 +793,9 @@
                         </header>
 
                         <div class="tab-bar" role="tablist" aria-label="趋势视图">
-                            <button type="button" :class="tab === 'history' && 'current'" :aria-pressed="tab === 'history'" @click="changeTab('history')">历史趋势</button>
-                            <button type="button" :class="tab === 'sniffer' && 'current'" :aria-pressed="tab === 'sniffer'" @click="changeTab('sniffer')">嗅探延迟</button>
-                            <button type="button" :class="tab === 'compare' && 'current'" :aria-pressed="tab === 'compare'" @click="changeTab('compare')">横向对比</button>
+                            <button type="button" role="tab" :class="tab === 'history' && 'current'" :aria-selected="tab === 'history'" :aria-pressed="tab === 'history'" @click="changeTab('history')">历史趋势</button>
+                            <button type="button" role="tab" :class="tab === 'sniffer' && 'current'" :aria-selected="tab === 'sniffer'" :aria-pressed="tab === 'sniffer'" @click="changeTab('sniffer')">嗅探延迟</button>
+                            <button type="button" role="tab" :class="tab === 'compare' && 'current'" :aria-selected="tab === 'compare'" :aria-pressed="tab === 'compare'" @click="changeTab('compare')">横向对比</button>
                         </div>
 
                         <div class="chart-wrap">
@@ -923,116 +924,276 @@
         </div>
 
         <!-- Settings Modal -->
-        <dialog class="modal" x-ref="settingsDialog" aria-labelledby="settings-heading">
+        <dialog class="modal settings-modal" x-ref="settingsDialog" aria-labelledby="settings-heading" @close="settingsOpen = false"
+                @cancel="if (saving) $event.preventDefault()">
             <header class="dialog-head">
-                <h2 id="settings-heading">偏好设置</h2>
-                <button class="icon-btn" type="button" aria-label="关闭设置" @click="$refs.settingsDialog.close()">
-                    <svg class="icon"><use href="#i-close"/></svg>
+                <div>
+                    <h2 id="settings-heading" x-text="settingsHeading">设置</h2>
+                </div>
+                <button class="icon-btn" type="button" aria-label="关闭设置" :disabled="saving" @click="$refs.settingsDialog.close()">
+                    <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
                 </button>
             </header>
-            <form @submit.prevent="saveSettings()" class="settings-form">
-                <label>默认评测软件
-                    <select class="control select-control" x-model="settingsDraft.default_agent">
-                        <template x-for="option in agentOptions" :key="option.id">
-                            <option :value="option.id" x-text="option.name"></option>
+            <form @submit.prevent="saveSettings()" novalidate class="settings-shell">
+                <div class="settings-layout">
+                    <nav class="settings-nav" role="tablist" aria-label="设置分类" @keydown="moveSettingsTab($event)">
+                        <template x-for="tab in settingsTabs" :key="tab.id">
+                            <button type="button" role="tab" :id="'settings-tab-' + tab.id"
+                                    :aria-controls="'settings-pane-' + tab.id" :aria-selected="settingsTab === tab.id"
+                                    :tabindex="settingsTab === tab.id ? 0 : -1" :class="settingsTab === tab.id && 'current'"
+                                    @click="setSettingsTab(tab.id)">
+                                <svg class="icon" aria-hidden="true"><use :href="tab.icon"/></svg>
+                                <span x-text="tab.label"></span>
+                            </button>
                         </template>
-                    </select>
-                </label>
-                <label>代理覆盖地址<input class="control" x-model="settingsDraft.proxy_override" placeholder="留空则自动检测" spellcheck="false" autocomplete="off"></label>
-                <label>Codex CLI 路径<input class="control" x-model="settingsDraft.codex_binary" placeholder="留空自动探测；可执行文件、目录或 ChatGPT.app" spellcheck="false"></label>
-                <label>Codex 模型<input class="control" x-model="settingsDraft.codex_model" list="codex-model-options" placeholder="留空则自动跟随本地模型" spellcheck="false" autocomplete="off"></label>
-                <datalist id="codex-model-options">
-                    <template x-for="model in (agentCatalogs.codex ?? [])" :key="model.slug">
-                        <option :value="model.slug"></option>
-                    </template>
-                </datalist>
-                <label>Claude CLI 路径<input class="control" x-model="settingsDraft.claude_binary" placeholder="留空自动探测；可执行文件、目录或 macOS .app" spellcheck="false"></label>
-                <label>Gemini / Antigravity CLI 路径<input class="control" x-model="settingsDraft.gemini_binary" placeholder="留空自动探测；支持目录、Antigravity.app 或 ~/.local/bin/agy" spellcheck="false"></label>
-                <label>OpenAI 兼容 API Base URL<input class="control" type="url" required x-model="settingsDraft.openai_api_base_url" spellcheck="false"></label>
-                <label>API Key 环境变量名<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.openai_api_key_env" spellcheck="false"></label>
-                <label>OpenAI 兼容 API Key<input class="control" type="password" x-model="settingsDraft.openai_api_key"
-                           :disabled="clearApiKey" placeholder="留空保持不变" autocomplete="new-password"></label>
-                <label class="check-inline" x-show="config.openai_api_key_set">
-                    <input type="checkbox" x-model="clearApiKey">清除已保存的 API Key
-                </label>
-                <section class="judge-settings auth-cache-card" aria-label="模型裁判配置">
-                    <strong>模型裁判配置</strong>
-                    <label class="check-inline"><input type="checkbox" x-model="settingsDraft.judge_enabled">默认开启混合模型裁判</label>
-                    <label>裁判提供商
-                        <select class="control select-control" :value="settingsDraft.judge_provider" @change="setJudgeProvider($event.target.value)">
-                            <option value="openai_api">OpenAI 兼容 API</option>
-                            <option value="anthropic_api">Anthropic API</option>
-                            <option value="gemini_api">Gemini API</option>
-                        </select>
-                    </label>
-                    <label>裁判 Base URL<input class="control" type="url" required x-model="settingsDraft.judge_base_url"></label>
-                    <label>裁判模型<input class="control" x-model="settingsDraft.judge_model" placeholder="输入独立的裁判模型 ID"></label>
-                    <label>裁判 API Key 环境变量<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.judge_api_key_env"></label>
-                    <label>裁判 API Key<input class="control" type="password" x-model="settingsDraft.judge_api_key" :disabled="clearJudgeKey" placeholder="留空保持不变" autocomplete="new-password"></label>
-                    <label class="check-inline" x-show="config.judge_api_key_set"><input type="checkbox" x-model="clearJudgeKey">清除本地保存的裁判 Key</label>
-                    <small>开启后，题目指定的沙盒代码及配置允许的模型回复会发送给裁判提供商。</small>
-                    <div class="auth-cache-actions">
-                        <button class="btn btn-xs btn-ghost" type="button" @click="testJudge()" :disabled="testingJudge || saving"
-                                x-text="testingJudge ? '测试中…' : '测试裁判连通性'"></button>
-                        <small>使用已保存的配置</small>
+                    </nav>
+                    <div class="settings-body" x-effect="if (settingsTab) $el.scrollTop = 0">
+                        <section class="settings-pane" role="tabpanel" id="settings-pane-general"
+                                 aria-labelledby="settings-tab-general" x-show="settingsTab === 'general'">
+                            <label>默认评测软件
+                                <select class="control select-control" x-model="settingsDraft.default_agent">
+                                    <template x-for="option in agentOptions" :key="option.id">
+                                        <option :value="option.id" x-text="option.name"></option>
+                                    </template>
+                                </select>
+                            </label>
+                            <fieldset class="settings-group">
+                                <legend>外观主题</legend>
+                                <div class="settings-segmented theme-picker">
+                                    <label class="settings-option" :class="settingsDraft.theme === 'light' && 'current'">
+                                        <input class="sr-only" type="radio" name="settings-theme" value="light" x-model="settingsDraft.theme">
+                                        <svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg>
+                                        <span>浅色<small>Liquid Glass 白</small></span>
+                                    </label>
+                                    <label class="settings-option" :class="settingsDraft.theme === 'dark' && 'current'">
+                                        <input class="sr-only" type="radio" name="settings-theme" value="dark" x-model="settingsDraft.theme">
+                                        <svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg>
+                                        <span>深色<small>Obsidian Glass 黑</small></span>
+                                    </label>
+                                    <label class="settings-option" :class="settingsDraft.theme === 'system' && 'current'">
+                                        <input class="sr-only" type="radio" name="settings-theme" value="system" x-model="settingsDraft.theme">
+                                        <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>
+                                        <span>跟随系统</span>
+                                    </label>
+                                </div>
+                            </fieldset>
+                            <label>单题超时倍率
+                                <input class="control" type="number" min="0.5" max="4" step="any" list="case-timeout-presets"
+                                       required x-model.number="settingsDraft.case_timeout_multiplier">
+                                <datalist id="case-timeout-presets">
+                                    <option value="1.0" label="标准"></option>
+                                    <option value="1.5" label="较慢代理或推理模型"></option>
+                                    <option value="2.0" label="高强度或长上下文"></option>
+                                    <option value="3.0" label="极限宽容"></option>
+                                </datalist>
+                                <small>单轮响应硬上限为 600 秒（多轮总预算上限 900 秒），提高倍率不会突破硬上限。</small>
+                            </label>
+                            <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>
+                        </section>
+
+                        <section class="settings-pane" role="tabpanel" id="settings-pane-companion"
+                                 aria-labelledby="settings-tab-companion" x-show="settingsTab === 'companion'">
+                            <header class="settings-pane-head">
+                                <p>关闭主窗口时自动驻留桌面伴侣，单击弹窗即可选模型与档位体检。</p>
+                            </header>
+                            <fieldset class="settings-group">
+                                <legend>驻留模式</legend>
+                                <div class="companion-mode-grid">
+                                    <template x-for="mode in companionModes" :key="mode.id">
+                                        <label class="settings-option companion-mode-card"
+                                               :class="settingsDraft.companion_mode === mode.id && 'current'">
+                                            <input class="sr-only" type="radio" name="companion-mode" :value="mode.id"
+                                                   x-model="settingsDraft.companion_mode">
+                                            <span class="companion-mode-title">
+                                                <span class="settings-radio-dot" aria-hidden="true"></span>
+                                                <strong x-text="mode.title"></strong>
+                                            </span>
+                                            <small x-text="mode.desc"></small>
+                                        </label>
+                                    </template>
+                                </div>
+                            </fieldset>
+
+                            <div class="settings-group" x-show="settingsDraft.companion_mode === 'pet'">
+                                <h4 id="pet-picker-label">桌宠角色选择</h4>
+                                <div class="pet-picker-grid" role="group" aria-labelledby="pet-picker-label">
+                                    <template x-for="pet in petCharactersList" :key="pet.id">
+                                        <button type="button" class="settings-option pet-picker-card"
+                                                :aria-pressed="settingsDraft.pet_character === pet.id"
+                                                :class="settingsDraft.pet_character === pet.id && 'current'"
+                                                @click="selectSettingsPet(pet.id)">
+                                            <span class="pet-card-avatar" aria-hidden="true" x-html="petCardAvatarHtml(pet.id)"></span>
+                                            <strong x-text="pet.name"></strong>
+                                            <span class="chip pet-personality" x-text="pet.personality"></span>
+                                            <small x-text="pet.lines.greeting"></small>
+                                        </button>
+                                    </template>
+                                </div>
+                                <label class="check-inline"><input type="checkbox" x-model="settingsDraft.pet_follow_agent">跟随当前评测软件自动切换桌宠</label>
+                                <small>Codex / Gemini / Claude 自动对应专属桌宠，OpenAI API 沿用上方所选角色。</small>
+                            </div>
+
+                            <div class="settings-group" x-show="settingsDraft.companion_mode === 'pet'">
+                                <h4 id="pet-preview-label">实时动作预览台</h4>
+                                <div class="pet-preview-stage"
+                                     x-effect="syncSettingsPetPreview(settingsTab, settingsDraft.companion_mode, settingsDraft.pet_character, petPreviewMood, petPreviewTick, settingsOpen)">
+                                    <div class="settings-pet-preview" aria-hidden="true">
+                                        <canvas class="settings-pet-canvas" x-ref="settingsPetCanvas" x-show="settingsPetCanvasReady"></canvas>
+                                        <template x-if="!settingsPetCanvasReady">
+                                            <div x-html="settingsPetPreviewHtml"></div>
+                                        </template>
+                                    </div>
+                                    <div class="pet-preview-reactions">
+                                        <p class="pet-preview-speech" aria-live="polite" x-text="settingsPetPreviewLine"></p>
+                                        <div class="pet-preview-moods" role="group" aria-labelledby="pet-preview-label">
+                                            <template x-for="mood in petPreviewMoods" :key="mood.id">
+                                                <button type="button" class="settings-option" :class="petPreviewMood === mood.id && 'current'"
+                                                        :aria-pressed="petPreviewMood === mood.id" @click="setPetPreviewMood(mood.id)"
+                                                        x-text="mood.label"></button>
+                                            </template>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="settings-group companion-window-options" x-show="settingsDraft.companion_mode !== 'off'">
+                                <h4>窗口选项</h4>
+                                <fieldset class="settings-group" x-show="settingsDraft.companion_mode === 'pet'">
+                                    <legend>桌宠尺寸</legend>
+                                    <div class="settings-segmented pet-size-options">
+                                        <template x-for="size in petSizeOptions" :key="size.id">
+                                            <label class="settings-option" :class="settingsDraft.pet_size === size.id && 'current'">
+                                                <input class="sr-only" type="radio" name="pet-size" :value="size.id" x-model="settingsDraft.pet_size">
+                                                <span x-text="size.label"></span>
+                                            </label>
+                                        </template>
+                                    </div>
+                                </fieldset>
+                                <div class="settings-group" x-show="settingsDraft.companion_mode === 'pet'">
+                                    <label class="check-inline">
+                                        <input type="checkbox" x-model="settingsDraft.pet_edge_cling_enabled">
+                                        闲置自动走墙趴边
+                                    </label>
+                                    <small x-text="settingsDraft.pet_edge_cling_enabled
+                                        ? '超过设定时长未互动后，桌宠会自己走到最近一侧屏幕边缘扒墙露出半身。'
+                                        : '关闭后桌宠留在桌面原地，轮播专属待机动画并主动与你轻互动（右键桌宠也可随时逗她）。'"></small>
+                                    <fieldset class="settings-group" x-show="settingsDraft.pet_edge_cling_enabled">
+                                        <legend>闲置多久后走墙</legend>
+                                        <div class="settings-segmented pet-edge-delay-options">
+                                            <template x-for="option in petEdgeDelayOptions" :key="option.value">
+                                                <label class="settings-option" :class="Number(settingsDraft.pet_edge_cling_delay_sec) === option.value && 'current'">
+                                                    <input class="sr-only" type="radio" name="pet-edge-delay" :value="option.value" x-model.number="settingsDraft.pet_edge_cling_delay_sec">
+                                                    <span x-text="option.label"></span>
+                                                </label>
+                                            </template>
+                                        </div>
+                                    </fieldset>
+                                </div>
+                                <div class="companion-window-actions">
+                                    <label class="check-inline"><input type="checkbox" x-model="settingsDraft.companion_on_top">窗口总在最前（置顶显示）</label>
+                                    <button type="button" class="btn btn-xs btn-ghost" @click="saveSettings({ summon: true })" :disabled="saving"
+                                            x-text="settingsDraft.companion_mode === 'floating' ? '保存并切到悬浮窗' : '保存并切到桌宠'"></button>
+                                </div>
+                            </div>
+                            <small class="muted">桌宠角色形象衍生自 CrossPet（CC BY-NC-SA 4.0，非商业用途，详见 static/pets/LICENSE.md）。</small>
+                        </section>
+
+                        <section class="settings-pane" role="tabpanel" id="settings-pane-agents"
+                                 aria-labelledby="settings-tab-agents" x-show="settingsTab === 'agents'">
+                            <div class="settings-grid-2">
+                                <label>Codex CLI 路径<input class="control" x-model="settingsDraft.codex_binary" placeholder="留空自动探测；可执行文件、目录或 ChatGPT.app" spellcheck="false"></label>
+                                <label>Codex 模型<input class="control" x-model="settingsDraft.codex_model" list="codex-model-options" placeholder="留空则自动跟随本地模型" spellcheck="false" autocomplete="off"></label>
+                            </div>
+                            <datalist id="codex-model-options">
+                                <template x-for="model in (agentCatalogs.codex ?? [])" :key="model.slug">
+                                    <option :value="model.slug"></option>
+                                </template>
+                            </datalist>
+                            <label>Claude CLI 路径<input class="control" x-model="settingsDraft.claude_binary" placeholder="留空自动探测；可执行文件、目录或 macOS .app" spellcheck="false"></label>
+                            <label>Gemini / Antigravity CLI 路径<input class="control" x-model="settingsDraft.gemini_binary" placeholder="留空自动探测；支持目录、Antigravity.app 或 ~/.local/bin/agy" spellcheck="false"></label>
+                            <div class="settings-grid-2">
+                                <label>OpenAI 兼容 API Base URL<input class="control" type="url" required x-model="settingsDraft.openai_api_base_url" spellcheck="false"></label>
+                                <label>API Key 环境变量名<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.openai_api_key_env" spellcheck="false"></label>
+                                <label>OpenAI 兼容 API Key<input class="control" type="password" x-model="settingsDraft.openai_api_key"
+                                           :disabled="clearApiKey" placeholder="留空保持不变" autocomplete="new-password"></label>
+                                <label class="check-inline" x-show="config.openai_api_key_set">
+                                    <input type="checkbox" x-model="clearApiKey">清除已保存的 API Key
+                                </label>
+                            </div>
+                        </section>
+
+                        <section class="settings-pane" role="tabpanel" id="settings-pane-network"
+                                 aria-labelledby="settings-tab-network" x-show="settingsTab === 'network'">
+                            <label>代理覆盖地址<input class="control" x-model="settingsDraft.proxy_override" placeholder="留空则自动检测" spellcheck="false" autocomplete="off"></label>
+                            <label>嗅探代理上游地址<input class="control" type="url" required x-model="settingsDraft.sniffer_upstream_url" spellcheck="false"></label>
+                            <label>嗅探代理监听端口<input class="control" type="number" min="1" max="65535" required x-model.number="settingsDraft.sniffer_port"></label>
+                        </section>
+
+                        <section class="settings-pane" role="tabpanel" id="settings-pane-judge"
+                                 aria-labelledby="settings-tab-judge" x-show="settingsTab === 'judge'">
+                            <label class="check-inline"><input type="checkbox" x-model="settingsDraft.judge_enabled">默认开启混合模型裁判</label>
+                            <label>裁判提供商
+                                <select class="control select-control" :value="settingsDraft.judge_provider" @change="setJudgeProvider($event.target.value)">
+                                    <option value="openai_api">OpenAI 兼容 API</option>
+                                    <option value="anthropic_api">Anthropic API</option>
+                                    <option value="gemini_api">Gemini API</option>
+                                </select>
+                            </label>
+                            <label>裁判 Base URL<input class="control" type="url" required x-model="settingsDraft.judge_base_url"></label>
+                            <label>裁判模型<input class="control" x-model="settingsDraft.judge_model" placeholder="输入独立的裁判模型 ID"></label>
+                            <label>裁判 API Key 环境变量<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.judge_api_key_env"></label>
+                            <label>裁判 API Key<input class="control" type="password" x-model="settingsDraft.judge_api_key" :disabled="clearJudgeKey" placeholder="留空保持不变" autocomplete="new-password"></label>
+                            <label class="check-inline" x-show="config.judge_api_key_set"><input type="checkbox" x-model="clearJudgeKey">清除本地保存的裁判 Key</label>
+                            <small>开启后，题目指定的沙盒代码及配置允许的模型回复会发送给裁判提供商。</small>
+                            <div class="auth-cache-actions">
+                                <button class="btn btn-xs btn-ghost" type="button" @click="testJudge()" :disabled="testingJudge || saving"
+                                        x-text="testingJudge ? '测试中…' : '测试裁判连通性'"></button>
+                                <small>使用已保存的配置</small>
+                            </div>
+                            <span role="status" x-show="judgeTest" :class="judgeTest?.ok ? 'good' : 'bad'"
+                                  x-text="judgeTest?.ok ? '连接正常，Rubric JSON 验证通过' : judgeTest?.error"></span>
+                        </section>
+
+                        <section class="settings-pane" role="tabpanel" id="settings-pane-maintenance"
+                                 aria-labelledby="settings-tab-maintenance" x-show="settingsTab === 'maintenance'">
+                            <section class="auth-cache-card" aria-label="Codex 认证缓存体检">
+                                <div class="auth-cache-head">
+                                    <strong><svg class="icon" aria-hidden="true"><use href="#i-database"/></svg> Codex 本地认证缓存体检</strong>
+                                    <span class="chip" :class="authCache?.has_auth_cache ? 'warn' : 'dim'" role="status" x-text="authStatusLabel"></span>
+                                </div>
+                                <p class="auth-cache-files mono" x-show="authCache?.has_auth_cache"
+                                   x-text="authCache?.auth_files.map(file => file.name).join(' · ')"></p>
+                                <div class="auth-cache-actions" x-show="authConfirm !== 'settings'">
+                                    <button class="btn btn-xs btn-ghost" type="button" @click="refreshAuthStatus()" :disabled="authLoading || authResetting">重新体检</button>
+                                    <button class="btn btn-xs btn-ghost" type="button" @click="authConfirm = 'settings'"
+                                            :disabled="!authCache?.has_auth_cache || authLoading || authResetting || !!activeId">备份并清理认证缓存</button>
+                                </div>
+                                <div class="auth-cache-confirm" x-show="authConfirm === 'settings'">
+                                    <p>清理后需要重新登录 Codex。备份中包含认证凭据，请妥善保管。</p>
+                                    <div class="auth-cache-actions">
+                                        <button class="btn btn-xs btn-ghost" type="button" @click="authConfirm = null">取消</button>
+                                        <button class="btn btn-xs btn-danger" type="button" @click="resetAuthCache('settings')" :disabled="authResetting || !!activeId">确认备份并清理</button>
+                                    </div>
+                                </div>
+                                <p class="bad" role="alert" x-show="authError" x-text="authError"></p>
+                                <div class="auth-cache-result" role="status" x-show="authReset">
+                                    <p x-text="authReset?.backup_dir ? '备份目录 ' + authReset.backup_dir : '当前没有需要备份的缓存文件'"></p>
+                                    <div class="auth-cache-actions">
+                                        <code class="mono" x-text="authReset?.relogin_command"></code>
+                                        <button class="btn btn-xs btn-ghost" type="button" @click="copyReloginCommand()">复制重新登录命令</button>
+                                    </div>
+                                </div>
+                            </section>
+                        </section>
                     </div>
-                    <span role="status" x-show="judgeTest" :class="judgeTest?.ok ? 'good' : 'bad'"
-                          x-text="judgeTest?.ok ? '连接正常，Rubric JSON 验证通过' : judgeTest?.error"></span>
-                </section>
-                <label>嗅探代理上游地址<input class="control" type="url" required x-model="settingsDraft.sniffer_upstream_url" spellcheck="false"></label>
-                <label>单题超时倍率
-                    <input class="control" type="number" min="0.5" max="4" step="any" list="case-timeout-presets"
-                           required x-model.number="settingsDraft.case_timeout_multiplier">
-                    <datalist id="case-timeout-presets">
-                        <option value="1.0" label="标准"></option>
-                        <option value="1.5" label="较慢代理或推理模型"></option>
-                        <option value="2.0" label="高强度或长上下文"></option>
-                        <option value="3.0" label="极限宽容"></option>
-                    </datalist>
-                    <small>单轮响应硬上限为 600 秒（多轮总预算上限 900 秒），提高倍率不会突破硬上限。</small>
-                </label>
-                <label>嗅探代理监听端口<input class="control" type="number" min="1" max="65535" required x-model.number="settingsDraft.sniffer_port"></label>
-                <label>外观主题
-                    <select class="control select-control" x-model="settingsDraft.theme">
-                        <option value="light">浅色（Liquid Glass 白）</option>
-                        <option value="dark">深色（Obsidian Glass 黑）</option>
-                        <option value="system">跟随系统</option>
-                    </select>
-                </label>
-                <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>
-                <section class="auth-cache-card" aria-label="偏好设置认证缓存体检">
-                    <div class="auth-cache-head">
-                        <strong>本地认证缓存体检</strong>
-                        <span class="chip" :class="authCache?.has_auth_cache ? 'warn' : 'dim'" role="status" x-text="authStatusLabel"></span>
-                    </div>
-                    <p class="auth-cache-files mono" x-show="authCache?.has_auth_cache"
-                       x-text="authCache?.auth_files.map(file => file.name).join(' · ')"></p>
-                    <div class="auth-cache-actions" x-show="authConfirm !== 'settings'">
-                        <button class="btn btn-xs btn-ghost" type="button" @click="refreshAuthStatus()" :disabled="authLoading || authResetting">重新体检</button>
-                        <button class="btn btn-xs btn-ghost" type="button" @click="authConfirm = 'settings'"
-                                :disabled="!authCache?.has_auth_cache || authLoading || authResetting || !!activeId">备份并清理认证缓存</button>
-                    </div>
-                    <div class="auth-cache-confirm" x-show="authConfirm === 'settings'">
-                        <p>清理后需要重新登录 Codex。备份中包含认证凭据，请妥善保管。</p>
-                        <div class="auth-cache-actions">
-                            <button class="btn btn-xs btn-ghost" type="button" @click="authConfirm = null">取消</button>
-                            <button class="btn btn-xs btn-danger" type="button" @click="resetAuthCache('settings')" :disabled="authResetting || !!activeId">确认备份并清理</button>
-                        </div>
-                    </div>
-                    <p class="bad" role="alert" x-show="authError" x-text="authError"></p>
-                    <div class="auth-cache-result" role="status" x-show="authReset">
-                        <p x-text="authReset?.backup_dir ? '备份目录 ' + authReset.backup_dir : '当前没有需要备份的缓存文件'"></p>
-                        <div class="auth-cache-actions">
-                            <code class="mono" x-text="authReset?.relogin_command"></code>
-                            <button class="btn btn-xs btn-ghost" type="button" @click="copyReloginCommand()">复制重新登录命令</button>
-                        </div>
-                    </div>
-                </section>
-                <p class="bad" role="alert" x-show="settingsError" x-text="settingsError"></p>
-                <div class="dialog-actions">
-                    <button class="btn btn-ghost" type="button" @click="$refs.settingsDialog.close()">取消</button>
-                    <button class="btn btn-primary" type="submit" :disabled="saving" x-text="saving ? '保存中…' : '保存设置'"></button>
                 </div>
+                <footer class="settings-footer">
+                    <p class="bad" role="alert" x-show="settingsError" x-text="settingsError"></p>
+                    <div class="settings-footer-actions">
+                        <button class="btn btn-ghost" type="button" :disabled="saving" @click="$refs.settingsDialog.close()">取消</button>
+                        <button class="btn btn-primary" type="submit" :disabled="saving" x-text="saving ? '保存中…' : '保存设置'"></button>
+                    </div>
+                </footer>
             </form>
         </dialog>
 

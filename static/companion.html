@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SanityCheck 桌面伴侣</title>
+    <link rel="stylesheet" href="/static/pet-art.css">
+    <link rel="stylesheet" href="/static/companion.css">
+    <script defer src="/static/pet-art.js"></script>
+    <script defer src="/static/pet-animator.js"></script>
+    <script defer src="/static/companion.js"></script>
+    <script defer src="/static/vendor/alpine.min.js" integrity="sha384-9Ax3MmS9AClxJyd5/zafcXXjxmwFhZCdsT6HJoJjarvCaAkJlk5QDzjLJm+Wdx5F"></script>
+</head>
+<body>
+<main class="companion" x-data="sanityCompanion" x-cloak
+      :data-mode="mode" :data-view="view" :data-mood="mood" :style="'--pet-scale:' + petScale"
+      :data-side="bubbleSide" :data-edge="edgeState" :data-edge-side="edgeSide || 'none'"
+      @keydown.escape.window="collapse(true)"
+      @pointerdown.window="backdropPointerDown($event)">
+    <div class="pet-chatter" x-show="mode === 'pet' && view === 'collapsed' && chatterLine && edgeState !== 'clinging'"
+         aria-live="polite" x-text="chatterLine"></div>
+
+    <button type="button" class="pet-stage" x-show="mode === 'pet'" aria-label="桌宠快捷面板"
+            :style="{ '--pet-width': Math.round(176 * petScale) + 'px', '--pet-height': Math.round(198 * petScale) + 'px' }"
+            :aria-expanded="view !== 'collapsed'" aria-controls="companion-panel"
+            @pointerdown="pointerDown($event)" @pointermove="pointerMove($event)"
+            @pointerup="pointerUp($event)" @pointercancel="pointerCancel($event)"
+            @lostpointercapture="pointerCancel($event)"
+            @contextmenu.prevent="triggerSignatureInteract()"
+            @click="if ($event.detail === 0) toggleBubble()">
+        <span class="pet-figure" @pointerenter="petPointerEnter($event)" @pointermove="petHoverMove($event)"
+              @pointerleave="petPointerLeave()">
+            <canvas class="pet-canvas" x-ref="petCanvas" aria-hidden="true"></canvas>
+        </span>
+        <span class="pet-status"><span class="status-dot" :data-state="statusState"></span>
+            <span x-text="statusText"></span>
+        </span>
+    </button>
+
+    <template x-if="mode === 'floating'">
+        <div class="floating-pill">
+            <button type="button" class="floating-grip" aria-label="移动或展开悬浮窗" :aria-expanded="view !== 'collapsed'" aria-controls="companion-panel"
+                    @pointerdown="pointerDown($event)" @pointermove="pointerMove($event)"
+                    @pointerup="pointerUp($event)" @pointercancel="pointerCancel($event)"
+                    @lostpointercapture="pointerCancel($event)"
+                    @click="if ($event.detail === 0) toggleBubble()">
+                <span class="grip" aria-hidden="true"></span>
+                <span class="pill-text">
+                    <strong><span class="status-dot" :data-state="statusState"></span><span x-text="statusText"></span></strong>
+                    <span class="pill-model" x-text="agentModelLabel" :title="agentModelLabel"></span>
+                </span>
+            </button>
+            <button type="button" class="compact" @click="toggleBubble()" x-text="view === 'collapsed' ? '展开' : '收起'"></button>
+            <button type="button" class="compact" @click="openMainWindow()">主面板</button>
+        </div>
+    </template>
+
+    <section class="panel" id="companion-panel" x-show="view !== 'collapsed' && mode !== 'off'"
+             :class="mode === 'pet' ? 'pet-bubble' : 'floating-card'"
+             :aria-label="mode === 'pet' ? '桌宠对话' : '悬浮窗控制'" aria-keyshortcuts="Escape"
+             @animationend="queueHitRects()"
+             @pointerdown="panelActivity()" @input="panelActivity()"
+             @change="panelActivity()" @keydown="panelActivity()">
+        <svg class="speech-tail" x-show="mode === 'pet'" viewBox="0 0 23 22" aria-hidden="true">
+            <path d="M0 1h18q-2 11 4 20Q9 17 2 3Z"></path>
+        </svg>
+        <div class="panel-content">
+            <header class="panel-header">
+                <div class="identity">
+                    <strong x-text="mode === 'pet' ? character.name : 'SanityCheck'"></strong>
+                    <span class="vendor-pill" x-show="vendorLabel" x-text="vendorLabel" :title="vendorLabel"></span>
+                </div>
+                <div class="window-actions">
+                    <button type="button" class="compact" @click="openMainWindow()">主面板</button>
+                    <button type="button" class="compact" @click="switchMode()"
+                            x-text="mode === 'pet' ? '悬浮窗' : '桌宠'"></button>
+                </div>
+            </header>
+
+            <p class="speech" x-show="mode === 'pet'" x-text="speechLine" aria-live="polite"></p>
+
+            <section class="verdict" x-show="view === 'result' && lastVerdict" :data-result="lastVerdict?.mood">
+                <div class="verdict-metrics">
+                    <strong class="score" x-text="formatScore(lastVerdict?.score)"></strong>
+                    <span class="grade" x-show="lastVerdict?.grade" x-text="lastVerdict?.grade"></span>
+                    <span class="verdict-chip" x-text="lastVerdict?.label"></span>
+                    <span class="ip-score" x-show="lastVerdict?.ipScore != null" x-text="'IP ' + formatScore(lastVerdict?.ipScore)"></span>
+                </div>
+                <strong class="attribution" x-show="lastTitle" x-text="lastTitle"></strong>
+                <p class="verdict-detail" x-text="lastVerdict?.detail"></p>
+                <div class="result-actions">
+                    <button type="button" class="primary" @click="setView('chat')">再测一次</button>
+                    <button type="button" @click="openMainWindow()">看详情</button>
+                </div>
+            </section>
+
+            <form class="launch-form" x-show="view === 'chat'" @submit.prevent="startRun()">
+                <fieldset class="agent-field" :disabled="busy" aria-label="评测软件">
+                    <div class="segmented-row agent-options">
+                        <template x-for="option in agents" :key="option.id">
+                            <button type="button" @click="selectAgent(option.id)" :aria-pressed="agent === option.id"
+                                    x-text="option.label"></button>
+                        </template>
+                    </div>
+                </fieldset>
+
+                <div class="model-field">
+                    <div class="model-row">
+                        <select id="companion-model" aria-label="评测模型" x-model="modelChoice" @change="modelChanged()" :disabled="busy || loadingModels">
+                            <option value="" x-text="currentModel ? '当前 · ' + currentModel : '默认模型'"></option>
+                            <template x-for="model in models" :key="model.slug">
+                                <option :value="model.slug" x-text="model.display_name || model.slug"></option>
+                            </template>
+                            <option value="@manual">手动输入模型</option>
+                        </select>
+                        <select id="companion-effort" aria-label="推理强度" title="推理强度"
+                                x-show="supportsEffort" x-model="effort" :disabled="busy">
+                            <option value="">默认强度</option>
+                            <template x-for="level in effortOptions" :key="level"><option :value="level" x-text="level"></option></template>
+                        </select>
+                    </div>
+                    <input class="manual-model" x-show="modelChoice === '@manual'" x-model="manualModel" @input.debounce.200ms="modelChanged()"
+                           type="text" aria-label="自定义模型" placeholder="输入模型名称" list="companion-model-examples" :disabled="busy">
+                    <datalist id="companion-model-examples">
+                        <template x-for="model in modelExamples" :key="model"><option :value="model"></option></template>
+                    </datalist>
+                </div>
+
+                <fieldset :disabled="busy" aria-label="难度档位">
+                    <div class="segmented-row tier-options">
+                        <template x-for="option in tiers" :key="option.id">
+                            <button type="button" @click="tier = option.id" :aria-pressed="tier === option.id">
+                                <span x-text="option.label"></span><small x-text="option.count + '题'"></small>
+                            </button>
+                        </template>
+                    </div>
+                </fieldset>
+
+                <div class="launch-actions">
+                    <button type="submit" class="primary" x-show="!activeRunId" :disabled="busy || loadingModels">开始体检</button>
+                    <button type="button" class="danger" x-show="activeRunId" :disabled="cancelling"
+                            @click="cancelRun()" x-text="cancelling ? '正在中止…' : '中止诊断'"></button>
+                    <button type="button" @click="probeNetwork()" :disabled="busy">测网络</button>
+                </div>
+            </form>
+
+            <div class="progress" x-show="busy" aria-live="polite">
+                <div class="progress-caption"><span x-text="progressLabel"></span><span x-text="elapsed + ' 秒'"></span></div>
+                <progress :value="caseTotal ? caseDone : null" :max="caseTotal || 1" aria-label="诊断进度"></progress>
+            </div>
+            <p class="action-error" x-show="actionError" x-text="actionError" role="alert"></p>
+
+            <footer class="panel-footer">
+                <div class="character-options" x-show="mode === 'pet'" aria-label="切换桌宠">
+                    <template x-for="(pet, id) in characters" :key="id">
+                        <button type="button" class="character-dot" :style="'--character-accent:' + pet.accent"
+                                :aria-label="pet.name" :title="pet.name" :aria-pressed="characterId === id"
+                                @click="choosePet(id)"></button>
+                    </template>
+                </div>
+                <button type="button" class="compact interact-btn" x-show="mode === 'pet' && !busy && character.interactAction"
+                        @click="triggerSignatureInteract()"
+                        x-text="(character.interactAction?.icon ?? '✨') + ' ' + (character.interactAction?.label ?? '互动')"></button>
+                <button type="button" class="quit compact" x-show="desktopMode" @click="quitApp()"
+                        x-text="confirmQuit ? '确认退出？' : '退出'"></button>
+            </footer>
+        </div>
+    </section>
+
+    <div class="disabled-mode" x-show="mode === 'off'">
+        <span>桌面伴侣已关闭</span>
+        <button type="button" class="compact" @click="openMainWindow()">主面板</button>
+    </div>
+</main>
+</body>
+</html>

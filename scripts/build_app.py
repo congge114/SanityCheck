@@ -21,7 +21,13 @@ VENDOR = {
         "sha384-9Ax3MmS9AClxJyd5/zafcXXjxmwFhZCdsT6HJoJjarvCaAkJlk5QDzjLJm+Wdx5F",
     ),
 }
-_SCRIPT_ORDER = ["/static/vendor/chart.umd.min.js", "/static/app.js", "/static/vendor/alpine.min.js"]
+_SCRIPT_ORDER = [
+    "/static/vendor/chart.umd.min.js", "/static/pet-art.js", "/static/pet-animator.js",
+    "/static/app.js", "/static/vendor/alpine.min.js",
+]
+_COMPANION_SCRIPT_ORDER = [
+    "/static/pet-art.js", "/static/pet-animator.js", "/static/companion.js", "/static/vendor/alpine.min.js",
+]
 
 
 def _matches_integrity(content: bytes, expected: str) -> bool:
@@ -32,10 +38,17 @@ class _ScriptSources(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.sources: list[str] = []
+        self.integrity: dict[str, str | None] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "script" and (source := dict(attrs).get("src")):
-            self.sources.append(source.strip())
+        if tag == "script":
+            attributes: dict[str, str | None] = {}
+            for name, value in attrs:
+                attributes.setdefault(name, value)
+            if source := attributes.get("src"):
+                source = source.strip()
+                self.sources.append(source)
+                self.integrity[source] = attributes.get("integrity")
 
 
 def _offline_scripts(html: str) -> bool:
@@ -49,7 +62,28 @@ def _offline_scripts(html: str) -> bool:
         parsed = urlsplit(normalized)
         if parsed.scheme or parsed.netloc or normalized.startswith("//"):
             return False
-    return [source for source in parser.sources if source in _SCRIPT_ORDER] == _SCRIPT_ORDER
+    return (
+        [source for source in parser.sources if source in _SCRIPT_ORDER] == _SCRIPT_ORDER
+        and all(parser.integrity.get(f"/static/vendor/{name}") == sri for name, (_, sri) in VENDOR.items())
+    )
+
+
+def _offline_companion_scripts(html: str) -> bool:
+    parser = _ScriptSources()
+    parser.feed(html)
+    parser.close()
+    if "cdn.jsdelivr.net" in html.casefold():
+        return False
+    for source in parser.sources:
+        normalized = source.replace("\\", "/").replace("\t", "").replace("\r", "").replace("\n", "")
+        parsed = urlsplit(normalized)
+        if parsed.scheme or parsed.netloc or normalized.startswith("//"):
+            return False
+    local_scripts = [source for source in parser.sources if source in _COMPANION_SCRIPT_ORDER]
+    return (
+        local_scripts == _COMPANION_SCRIPT_ORDER
+        and parser.integrity.get("/static/vendor/alpine.min.js") == VENDOR["alpine.min.js"][1]
+    )
 
 
 def check(root: Path = ROOT) -> bool:
@@ -71,11 +105,16 @@ def check(root: Path = ROOT) -> bool:
             valid = False
         report(valid, relative.as_posix(), "missing, empty, or SHA-384 mismatch (run --fetch-vendor)")
 
+    for source in dict.fromkeys(_SCRIPT_ORDER + _COMPANION_SCRIPT_ORDER):
+        if not source.startswith("/static/vendor/"):
+            relative = source.lstrip("/")
+            report((root / relative).is_file(), relative, "missing local script")
+
     try:
         offline = _offline_scripts((root / "static" / "index.html").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         offline = False
-    report(offline, "static/index.html", "expected local Chart.js, app.js, and Alpine.js in order with no CDN scripts")
+    report(offline, "static/index.html", "expected local Chart.js, pet-art.js, pet-animator.js, app.js, and Alpine.js in order with pinned vendor hashes")
 
     spec_path = root / "sanitycheck.spec"
     try:
@@ -88,6 +127,15 @@ def check(root: Path = ROOT) -> bool:
 
     for package, module in (("pywebview", "webview"), ("PyInstaller", "PyInstaller")):
         report(importlib.util.find_spec(module) is not None, package, "install requirements-dev.txt with this interpreter")
+
+    try:
+        companion_offline = _offline_companion_scripts((root / "static" / "companion.html").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        companion_offline = False
+    report(
+        companion_offline, "static/companion.html",
+        "expected local pet-art.js, pet-animator.js, companion.js, and pinned Alpine.js in order with no external scripts",
+    )
     return passed
 
 

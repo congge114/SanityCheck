@@ -102,6 +102,47 @@ const DEFAULT_SETTINGS = {
     openai_api_base_url: "https://api.openai.com/v1", openai_api_key_env: "OPENAI_API_KEY", openai_api_key_set: false,
     judge_enabled: false, judge_provider: "openai_api", judge_base_url: JUDGE_URLS.openai_api,
     judge_model: null, judge_api_key_env: "SANITYCHECK_JUDGE_API_KEY", judge_api_key_set: false,
+    companion_mode: "pet", pet_character: "codex", pet_follow_agent: false, pet_size: "md", companion_on_top: true,
+    pet_edge_cling_enabled: true, pet_edge_cling_delay_sec: 35,
+};
+const SETTINGS_TAB_STORAGE_KEY = "sanitycheck-settings-tab";
+const SETTINGS_TABS = [
+    { id: "general", label: "通用与外观", icon: "#i-settings" },
+    { id: "companion", label: "桌宠与悬浮窗", icon: "#i-sparkles" },
+    { id: "agents", label: "评测软件与 API", icon: "#i-cpu" },
+    { id: "network", label: "网络与嗅探", icon: "#i-network" },
+    { id: "judge", label: "模型裁判", icon: "#i-scale" },
+    { id: "maintenance", label: "缓存与维护", icon: "#i-shield" },
+];
+const COMPANION_MODES = [
+    { id: "pet", title: "二次元桌宠", desc: "关闭主页面自动留下桌宠，点击嘴边弹窗体检并播放结果动画" },
+    { id: "floating", title: "精简悬浮窗", desc: "关闭桌宠形象，改为液态玻璃悬浮胶囊/卡片窗，功能一致" },
+    { id: "off", title: "关闭伴侣", desc: "关闭主页面时直接退出 SanityCheck，不驻留后台" },
+];
+const PET_PREVIEW_MOODS = [
+    { id: "idle", label: "待机" }, { id: "signature", label: "专属待机" },
+    { id: "full", label: "满血握拳" }, { id: "pass", label: "合格跳笑" },
+    { id: "degraded", label: "降智流口水" },
+];
+const PET_SIZE_OPTIONS = [{ id: "sm", label: "小巧" }, { id: "md", label: "标准" }, { id: "lg", label: "偏大" }];
+const PET_EDGE_DELAY_OPTIONS = [
+    { value: 15, label: "15 秒" }, { value: 35, label: "35 秒" },
+    { value: 60, label: "1 分钟" }, { value: 120, label: "2 分钟" }, { value: 300, label: "5 分钟" },
+];
+const PET_PREVIEW_SCORES = { full: 96.8, pass: 82.4, degraded: 46.5 };
+const UI_ONLY_CONFIG_KEYS = new Set([
+    "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
+    "companion_on_top", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
+]);
+const SETTINGS_FIELD_TABS = {
+    default_agent: "general", theme: "general", case_timeout_multiplier: "general", notifications_enabled: "general",
+    companion_mode: "companion", pet_character: "companion", pet_follow_agent: "companion", pet_size: "companion",
+    companion_on_top: "companion", pet_edge_cling_enabled: "companion", pet_edge_cling_delay_sec: "companion",
+    codex_binary: "agents", codex_model: "agents", claude_binary: "agents", gemini_binary: "agents",
+    openai_api_base_url: "agents", openai_api_key_env: "agents", openai_api_key: "agents",
+    proxy_override: "network", sniffer_upstream_url: "network", sniffer_port: "network",
+    judge_enabled: "judge", judge_provider: "judge", judge_base_url: "judge", judge_model: "judge",
+    judge_api_key_env: "judge", judge_api_key: "judge",
 };
 const HISTORY_SIZE = 30;
 const BACKOFF = [1000, 2000, 4000, 10000];
@@ -161,6 +202,16 @@ function jsonRequest(method, body) {
     return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 
+function validSettingsUrl(value) {
+    if (!/^https?:\/\/[^/]/i.test(value) || /[\s\\]/.test(value)) return false;
+    try {
+        const url = new URL(value);
+        return Boolean(url.hostname) && !(url.username || url.password || url.search || url.hash);
+    } catch {
+        return false;
+    }
+}
+
 function endpoint(collection, id) {
     return `${collection}/${encodeURIComponent(id)}`;
 }
@@ -194,6 +245,7 @@ window.sanityDashboard = function () {
     let suiteRequestVendorId = null;
     let vendorContextReady = false;
     let selectionEpoch = 0;
+    let globalCompletionEpoch = 0;
     let chart = null;
     let animation = null;
     let radar = null;
@@ -205,10 +257,17 @@ window.sanityDashboard = function () {
     let themeTouched = false;
     const colorSchemeQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
     let onColorSchemeChange = null;
+    let onDesktopReady = null;
+    let settingsOriginal = null;
+    let settingsAnimator = null;
+    let renderedPreviewTick = -1;
     let disposed = false;
 
     return {
         health: null, config: { ...DEFAULT_SETTINGS }, settingsDraft: {}, settingsError: "", saving: false,
+        settingsTabs: SETTINGS_TABS, companionModes: COMPANION_MODES,
+        petPreviewMoods: PET_PREVIEW_MOODS, petSizeOptions: PET_SIZE_OPTIONS, petEdgeDelayOptions: PET_EDGE_DELAY_OPTIONS,
+        settingsTab: "general", settingsOpen: false, settingsPetCanvasReady: false, petPreviewMood: "idle", petPreviewTick: 0, desktopMode: false,
         theme: readStoredTheme(), systemDark: Boolean(colorSchemeQuery?.matches),
         agent: "codex", historyAgent: "", agents: [], agentCatalogs: {}, clearApiKey: false,
         profiles: [], modelProfile: "auto", judgeOverride: null, clearJudgeKey: false, judgeTest: null, testingJudge: false,
@@ -235,6 +294,17 @@ window.sanityDashboard = function () {
 
         init() {
             this.applyTheme(this.theme);
+            this.desktopMode = Boolean(window.pywebview?.api);
+            onDesktopReady = () => {
+                this.desktopMode = true;
+                this.refreshNativeTransparency();
+            };
+            window.addEventListener("pywebviewready", onDesktopReady);
+            window.addEventListener("focus", this.refreshNativeTransparency);
+            this.refreshNativeTransparency();
+            api("/api/desktop/status").then(status => {
+                if (!disposed && status?.desktop_mode) this.desktopMode = true;
+            }).catch(() => {});
             if (colorSchemeQuery) {
                 onColorSchemeChange = event => {
                     this.systemDark = Boolean(event.matches);
@@ -280,6 +350,8 @@ window.sanityDashboard = function () {
 
         destroy() {
             disposed = true;
+            if (onDesktopReady) window.removeEventListener("pywebviewready", onDesktopReady);
+            window.removeEventListener("focus", this.refreshNativeTransparency);
             if (colorSchemeQuery && onColorSchemeChange) {
                 if (colorSchemeQuery.removeEventListener) colorSchemeQuery.removeEventListener("change", onColorSchemeChange);
                 else if (colorSchemeQuery.removeListener) colorSchemeQuery.removeListener(onColorSchemeChange);
@@ -293,6 +365,7 @@ window.sanityDashboard = function () {
             standardRequest?.abort();
             chart?.destroy();
             radar?.destroy();
+            settingsAnimator?.destroy();
         },
 
         get resolvedTheme() {
@@ -704,8 +777,115 @@ window.sanityDashboard = function () {
         vendorOverrideChanged() {
             if (vendorContextReady) this.refreshVendorSuites(true);
         },
-        async openSettings() {
-            this.settingsDraft = { ...DEFAULT_SETTINGS, ...this.config };
+        get petCharactersList() {
+            return Object.entries(window.SanityPetArt?.PET_CHARACTERS ?? {}).map(([id, pet]) => ({ ...pet, id }));
+        },
+        get companionButtonLabel() {
+            return this.config.companion_mode === "floating" ? "切到悬浮窗" : "切到桌宠";
+        },
+        get companionBadgeText() {
+            if (this.config.companion_mode === "floating") return "悬浮窗";
+            const art = window.SanityPetArt;
+            return art?.PET_CHARACTERS[art.resolvePetCharacter(this.config, this.agent)]?.name ?? "";
+        },
+        petCardAvatarHtml(id) {
+            return window.SanityPetArt?.renderPetSvg(id, "idle", { idPrefix: "settings-card-" + id }) ?? "";
+        },
+        get settingsHeading() {
+            const pane = SETTINGS_TABS.find(item => item.id === this.settingsTab);
+            return pane ? `设置 · ${pane.label}` : "设置";
+        },
+        async refreshNativeTransparency() {
+            try {
+                const reduced = await window.pywebview?.api?.get_reduce_transparency?.();
+                if (!disposed && typeof reduced === "boolean") {
+                    document.documentElement.toggleAttribute("data-reduce-transparency", reduced);
+                }
+            } catch {}
+        },
+        resolvePreviewPose(characterId, pose, tick = 0) {
+            if (pose !== "signature") return pose;
+            const actions = window.SanityPetArt?.PET_CHARACTERS[characterId || "codex"]?.signatureActions;
+            return actions?.length ? actions[Math.abs(tick) % actions.length] : "idle";
+        },
+        syncSettingsPetPreview(tab, mode, characterId, pose, tick, open) {
+            const visible = open && tab === "companion" && mode === "pet";
+            settingsAnimator?.setActive(visible);
+            if (!visible) return;
+            const resolvedPose = this.resolvePreviewPose(characterId, pose, tick);
+            const canvas = this.$refs.settingsPetCanvas;
+            const Animator = window.SanityPetAnimator?.PetCanvasAnimator;
+            if (!settingsAnimator && Animator && canvas) {
+                const candidate = new Animator(canvas, { characterId, mood: resolvedPose });
+                if (candidate.ctx) {
+                    settingsAnimator = candidate;
+                    this.settingsPetCanvasReady = true;
+                } else candidate.destroy();
+            }
+            if (settingsAnimator) {
+                settingsAnimator.setState({ characterId, pose: resolvedPose, restart: renderedPreviewTick !== tick && renderedPreviewTick >= 0 });
+                renderedPreviewTick = tick;
+            }
+        },
+        setSettingsTab(tab) {
+            if (!SETTINGS_TABS.some(item => item.id === tab)) tab = "general";
+            this.settingsTab = tab;
+            try { window.localStorage.setItem(SETTINGS_TAB_STORAGE_KEY, tab); } catch {}
+        },
+        settingsShortcut(event) {
+            if (event.key !== "," || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+            event.preventDefault();
+            if (!event.repeat) this.openSettings();
+        },
+        get settingsPetPreviewHtml() {
+            const id = this.settingsDraft.pet_character || "codex";
+            const pose = this.resolvePreviewPose(id, this.petPreviewMood, this.petPreviewTick);
+            return window.SanityPetArt?.renderPetSvg(id, pose, {
+                idPrefix: "settings-preview-" + this.petPreviewTick,
+            }) ?? "";
+        },
+        get settingsPetPreviewLine() {
+            const id = this.settingsDraft.pet_character || "codex";
+            if (this.petPreviewMood === "signature") {
+                return window.SanityPetArt?.buildSpeechLine(id, "chatter", null, this.petPreviewTick) ?? "";
+            }
+            const mood = this.petPreviewMood === "idle" ? "greeting" : this.petPreviewMood;
+            return window.SanityPetArt?.buildSpeechLine(id, mood, {
+                score: PET_PREVIEW_SCORES[mood],
+            }) ?? "";
+        },
+        selectSettingsPet(id) {
+            this.settingsDraft.pet_character = id;
+            this.petPreviewTick++;
+        },
+        setPetPreviewMood(mood) {
+            this.petPreviewMood = mood;
+            this.petPreviewTick++;
+        },
+        moveSettingsTab(event) {
+            const index = SETTINGS_TABS.findIndex(tab => tab.id === this.settingsTab);
+            const last = SETTINGS_TABS.length - 1;
+            const positions = {
+                Home: 0, End: last,
+                ArrowLeft: index - 1, ArrowUp: index - 1, ArrowRight: index + 1, ArrowDown: index + 1,
+            };
+            if (!Object.hasOwn(positions, event.key)) return;
+            event.preventDefault();
+            const next = (positions[event.key] + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+            this.setSettingsTab(SETTINGS_TABS[next].id);
+            event.currentTarget.querySelectorAll('[role="tab"]')[next]?.focus();
+        },
+        async openSettings(tab) {
+            const dialog = this.$refs.settingsDialog;
+            if (tab === undefined && dialog.open) return;
+            if (tab === undefined) {
+                try { tab = window.localStorage.getItem(SETTINGS_TAB_STORAGE_KEY); } catch {}
+            }
+            this.setSettingsTab(tab ?? this.settingsTab);
+            if (dialog.open) return;
+            this.setPetPreviewMood("idle");
+            settingsOriginal = { ...DEFAULT_SETTINGS, ...this.config };
+            this.settingsDraft = { ...settingsOriginal };
             this.settingsDraft.openai_api_key = "";
             this.settingsDraft.judge_api_key = "";
             this.clearApiKey = false;
@@ -714,8 +894,30 @@ window.sanityDashboard = function () {
             this.settingsError = "";
             this.clipboardText = "";
             this.authConfirm = null;
-            this.$refs.settingsDialog.showModal();
+            dialog.showModal();
+            this.settingsOpen = true;
             this.refreshAuthStatus();
+        },
+        async summonCompanion() {
+            if (this.config.companion_mode === "off") {
+                this.openSettings("companion");
+                this.notify("请先选择桌宠或悬浮窗模式");
+                return;
+            }
+            try {
+                let result;
+                if (window.pywebview?.api?.show_companion) {
+                    result = await window.pywebview.api.show_companion();
+                } else if (this.desktopMode) {
+                    result = await api("/api/desktop/companion", { method: "POST" });
+                } else {
+                    window.open("/companion", "_blank", "noopener");
+                    this.notify("已在新标签页打开伴侣预览（桌面 App 关闭主窗口自动驻留）");
+                }
+                if (result?.ok === false) throw new Error(result.reason || "桌面伴侣暂不可用");
+            } catch (error) {
+                this.reportError(error, "无法切换桌面伴侣");
+            }
         },
         setJudgeProvider(provider) {
             if (Object.values(JUDGE_URLS).includes(this.settingsDraft.judge_base_url)) {
@@ -776,7 +978,8 @@ window.sanityDashboard = function () {
                 this.notify("请手动复制面板中的重新登录命令");
             }
         },
-        async saveSettings() {
+        async saveSettings(options = {}) {
+            if (this.saving) return;
             this.saving = true;
             this.settingsError = "";
             try {
@@ -784,35 +987,83 @@ window.sanityDashboard = function () {
                 for (const name of ["proxy_override", "codex_binary", "codex_model", "claude_binary", "gemini_binary"]) {
                     draft[name] = String(draft[name] ?? "").trim() || null;
                 }
-                draft.sniffer_upstream_url = String(draft.sniffer_upstream_url).trim();
+                draft.sniffer_upstream_url = String(draft.sniffer_upstream_url ?? "").trim();
                 draft.sniffer_port = Number(draft.sniffer_port);
                 draft.case_timeout_multiplier = Number(draft.case_timeout_multiplier);
                 draft.theme = normalizeTheme(draft.theme ?? this.theme);
-                draft.openai_api_base_url = String(draft.openai_api_base_url).trim();
-                draft.openai_api_key_env = String(draft.openai_api_key_env).trim();
+                draft.openai_api_base_url = String(draft.openai_api_base_url ?? "").trim();
+                draft.openai_api_key_env = String(draft.openai_api_key_env ?? "").trim();
                 draft.openai_api_key = this.clearApiKey ? "" : String(draft.openai_api_key ?? "").trim() || null;
-                draft.judge_base_url = String(draft.judge_base_url).trim();
-                draft.judge_api_key_env = String(draft.judge_api_key_env).trim();
+                draft.judge_base_url = String(draft.judge_base_url ?? "").trim();
+                draft.judge_api_key_env = String(draft.judge_api_key_env ?? "").trim();
                 draft.judge_model = String(draft.judge_model ?? "").trim() || null;
                 draft.judge_api_key = this.clearJudgeKey ? "" : String(draft.judge_api_key ?? "").trim() || null;
+                draft.pet_follow_agent = Boolean(draft.pet_follow_agent);
+                draft.companion_on_top = Boolean(draft.companion_on_top);
+                draft.pet_edge_cling_enabled = Boolean(draft.pet_edge_cling_enabled);
+                draft.pet_edge_cling_delay_sec = Number(draft.pet_edge_cling_delay_sec);
                 delete draft.openai_api_key_set;
                 delete draft.judge_api_key_set;
-                const previous = this.config.codex_model;
-                this.config = await api("/api/config", jsonRequest("PUT", draft));
+
+                const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+                const checks = [
+                    ["openai_api_base_url", validSettingsUrl(draft.openai_api_base_url),
+                        "请输入有效的 OpenAI 兼容 HTTP(S) Base URL，不能含凭据、查询参数或片段。"],
+                    ["openai_api_key_env", envName.test(draft.openai_api_key_env),
+                        "API Key 环境变量名须以字母或下划线开头，且仅含字母、数字或下划线。"],
+                    ["judge_base_url", validSettingsUrl(draft.judge_base_url),
+                        "请输入有效的裁判 HTTP(S) Base URL，不能含凭据、查询参数或片段。"],
+                    ["judge_api_key_env", envName.test(draft.judge_api_key_env),
+                        "裁判 API Key 环境变量名须以字母或下划线开头，且仅含字母、数字或下划线。"],
+                    ["sniffer_upstream_url", validSettingsUrl(draft.sniffer_upstream_url),
+                        "请输入有效的嗅探代理 HTTP(S) 上游地址，不能含凭据、查询参数或片段。"],
+                    ["sniffer_port", Number.isInteger(draft.sniffer_port) && draft.sniffer_port >= 1 && draft.sniffer_port <= 65535,
+                        "嗅探代理监听端口须为 1–65535 的整数。"],
+                    ["case_timeout_multiplier", draft.case_timeout_multiplier >= 0.5 && draft.case_timeout_multiplier <= 4,
+                        "单题超时倍率须在 0.5–4.0 之间。"],
+                    ["pet_edge_cling_delay_sec", Number.isInteger(draft.pet_edge_cling_delay_sec)
+                        && draft.pet_edge_cling_delay_sec >= 10 && draft.pet_edge_cling_delay_sec <= 600,
+                        "走墙趴边等待时长须为 10–600 秒的整数。"],
+                ];
+                const invalid = checks.find(([, valid]) => !valid);
+                if (invalid) {
+                    const [field, , message] = invalid;
+                    this.setSettingsTab(SETTINGS_FIELD_TABS[field]);
+                    this.settingsError = message;
+                    return;
+                }
+
+                const previous = this.config;
+                // Preserve companion updates received while the user was editing other settings.
+                const original = settingsOriginal ?? previous;
+                const patch = Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
+                    key === "openai_api_key" || key === "judge_api_key"
+                        ? value !== null
+                        : value !== original[key] && value !== previous[key]));
+                const refreshDiagnostics = Object.keys(patch).some(key => !UI_ONLY_CONFIG_KEYS.has(key));
+                this.config = await api("/api/config", jsonRequest("PUT", patch));
                 themeTouched = true;
+                const previousTheme = this.theme;
                 this.applyTheme(this.config.theme ?? "light");
-                this.queueChart();
-                this.queueRadar();
+                if (this.theme !== previousTheme) {
+                    this.queueChart();
+                    this.queueRadar();
+                }
                 this.settingsDraft.openai_api_key = "";
                 this.settingsDraft.judge_api_key = "";
-                if (this.agent === "codex" && this.config.codex_model !== previous) {
+                if (this.agent === "codex" && this.config.codex_model !== previous.codex_model) {
                     this.selectedModel = this.config.codex_model ?? "";
                     this.modelChanged();
                 }
                 this.$refs.settingsDialog.close();
                 this.notify("设置已保存");
-                await Promise.all([this.refreshHealth(), this.refreshModels(), this.refreshAgents()]);
+                if (options.summon && this.config.companion_mode !== "off") await this.summonCompanion();
+                if (refreshDiagnostics) await Promise.all([this.refreshHealth(), this.refreshModels(), this.refreshAgents()]);
             } catch (error) {
+                if (error.status === 422) {
+                    const field = error.fields?.[0]?.loc?.find(name => Object.hasOwn(SETTINGS_FIELD_TABS, name));
+                    if (field) this.setSettingsTab(SETTINGS_FIELD_TABS[field]);
+                }
                 this.settingsError = error.fields?.map(item => `${item.loc?.join(" / ") ?? ""} ${item.msg}`).join("；") || error.message;
             } finally {
                 this.saving = false;
@@ -1121,10 +1372,33 @@ window.sanityDashboard = function () {
             if (feed === "global" && runId) {
                 // The scoped stream has the longer replay buffer for the active run.
                 if (!this.activeId && event === "run.started") this.refreshHealth();
+                if (!this.activeId && event === "run.completed") {
+                    this.refreshHealth();
+                    const selection = selectionEpoch;
+                    const completion = ++globalCompletionEpoch;
+                    this.loadHistory().then(() => {
+                        if (!disposed && !this.activeId && selection === selectionEpoch && completion === globalCompletionEpoch) {
+                            return this.openHistory(runId);
+                        }
+                    }).catch(() => {});
+                }
                 return;
             }
             if (feed === "run" && runId !== this.activeId) return;
             switch (event) {
+                case "config.updated": {
+                    const previousTheme = this.theme;
+                    this.config = { ...this.config, ...payload };
+                    this.applyTheme(this.config.theme ?? "light");
+                    if (this.theme !== previousTheme) {
+                        this.queueChart();
+                        this.queueRadar();
+                    }
+                    if (!this.$refs.settingsDialog?.open) {
+                        for (const key of UI_ONLY_CONFIG_KEYS) this.settingsDraft[key] = this.config[key];
+                    }
+                    break;
+                }
                 case "log.line":
                     this.addLog(Object.hasOwn(SECTIONS, payload.module) ? payload.module : "system",
                         payload.module === "diagnostics" ? `诊断 · ${payload.message}` : payload.message, timestamp, payload.level);
@@ -1347,7 +1621,7 @@ window.sanityDashboard = function () {
             const dimensions = this.dimensions;
             if (!window.Chart || !canvas || !dimensions.length) return;
             const dark = this.resolvedTheme === "dark";
-            const accent = dark ? "#818cf8" : "#4f5bd5";
+            const accent = dark ? "#4CA3FF" : "#006CE6";
             const unmeasured = dimension => dimension.status === "na" || dimension.score == null;
             radar = new Chart(canvas, {
                 type: "radar",
@@ -1359,13 +1633,13 @@ window.sanityDashboard = function () {
                             label: "本次实测", data: dimensions.map(dimension =>
                                 unmeasured(dimension) ? dimension.pass_target : dimension.score),
                             borderColor: accent,
-                            backgroundColor: dark ? "rgba(129, 140, 248, 0.24)" : "rgba(79, 91, 213, 0.17)", fill: true,
-                            pointBackgroundColor: dimensions.map(dimension => unmeasured(dimension) ? (dark ? "#475569" : "#cbd5e1") : accent),
-                            pointBorderColor: dark ? "#0f172a" : "#ffffff", pointRadius: 3, borderWidth: 2,
+                            backgroundColor: dark ? "rgba(76, 163, 255, 0.22)" : "rgba(0, 108, 230, 0.14)", fill: true,
+                            pointBackgroundColor: dimensions.map(dimension => unmeasured(dimension) ? (dark ? "#54565F" : "#C7C7CC") : accent),
+                            pointBorderColor: dark ? "#1C1D22" : "#FFFFFF", pointRadius: 3, borderWidth: 2,
                         },
                         {
                             label: "当前模型×强度达标线", data: dimensions.map(dimension => dimension.pass_target),
-                            borderColor: dark ? "#94a3b8" : "#64748b", borderDash: [5, 4], pointRadius: 0, borderWidth: 1.5, fill: false,
+                            borderColor: dark ? "#A1A1A8" : "#5F5F64", borderDash: [5, 4], pointRadius: 0, borderWidth: 1.5, fill: false,
                         },
                     ],
                 },
@@ -1375,10 +1649,10 @@ window.sanityDashboard = function () {
                     scales: {
                         r: {
                             min: 0, max: 100, ticks: { display: false, stepSize: 25 },
-                            grid: { color: dark ? "rgba(129, 140, 248, 0.28)" : "rgba(79, 91, 213, 0.18)" },
-                            angleLines: { color: dark ? "rgba(148, 163, 184, 0.18)" : "rgba(15, 23, 42, 0.10)" },
+                            grid: { color: dark ? "rgba(255, 255, 255, 0.12)" : "rgba(0, 0, 0, 0.08)" },
+                            angleLines: { color: dark ? "rgba(255, 255, 255, 0.10)" : "rgba(0, 0, 0, 0.07)" },
                             pointLabels: { color: context => unmeasured(dimensions[context.index])
-                                ? (dark ? "#94a3b8" : "#64748b") : (dark ? "#e2e8f0" : "#334155"),
+                                ? (dark ? "#8E8E95" : "#6E6E73") : (dark ? "#E5E5EA" : "#1D1D1F"),
                                 font: { size: 11 } },
                         },
                     },
@@ -1410,13 +1684,13 @@ window.sanityDashboard = function () {
             chart?.destroy();
             chart = null;
             const dark = this.resolvedTheme === "dark";
-            const tickColor = dark ? "#94a3b8" : "#64748b";
-            const gridColor = dark ? "rgba(148, 163, 184, 0.14)" : "rgba(15, 23, 42, 0.08)";
+            const tickColor = dark ? "#A1A1A8" : "#5F5F64";
+            const gridColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.06)";
             if (this.tab === "compare") {
                 if (!this.comparison?.runs.length) return;
                 const colors = dark
-                    ? ["#818cf8", "#34d399", "#c084fc", "#fbbf24"]
-                    : ["#6366f1", "#059669", "#a855f7", "#d97706"];
+                    ? ["#4CA3FF", "#32D75B", "#BF5AF2", "#FFAB24"]
+                    : ["#006CE6", "#188047", "#8944AB", "#AD4F00"];
                 chart = new Chart(this.$refs.trendCanvas, {
                     type: "bar",
                     data: {
@@ -1424,12 +1698,12 @@ window.sanityDashboard = function () {
                         datasets: this.comparison.runs.map((run, index) => ({
                             label: `${index + 1}. ${run.codex_model ?? this.agentName(run.agent_id)}`,
                             data: this.comparisonMetrics.map(([key]) => run[key]),
-                            backgroundColor: colors[index % colors.length], borderRadius: 4,
+                            backgroundColor: colors[index % colors.length], borderRadius: 5,
                         })),
                     },
                     options: {
                         responsive: true, maintainAspectRatio: false, animation: false,
-                        plugins: { legend: { labels: { color: dark ? "#cbd5e1" : "#334155" } } },
+                        plugins: { legend: { labels: { color: dark ? "#C7C7CC" : "#48484C" } } },
                         scales: {
                             x: { ticks: { color: tickColor }, grid: { color: gridColor } },
                             y: { min: 0, max: 100, ticks: { color: tickColor }, grid: { color: gridColor } },
@@ -1446,9 +1720,9 @@ window.sanityDashboard = function () {
                 borderWidth: type === "bar" ? 1 : 2, pointRadius: 3, pointHoverRadius: 5,
                 tension: 0.24, borderRadius: 4, maxBarThickness: 16,
             });
-            const primarySeries = dark ? "#60a5fa" : "#3b82f6";
-            const puritySeries = dark ? "#34d399" : "#10b981";
-            const thinkingSeries = dark ? "#a78bfa" : "#8b5cf6";
+            const primarySeries = dark ? "#4CA3FF" : "#006CE6";
+            const puritySeries = dark ? "#32D75B" : "#188047";
+            const thinkingSeries = dark ? "#BF5AF2" : "#8944AB";
             chart = new Chart(this.$refs.trendCanvas, {
                 type: "line",
                 data: {

@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.0-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.3-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-396%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-639%20Passed-10B981"/>
 </p>
 
 ---
@@ -78,9 +78,11 @@
 - **本地认证缓存体检与原子备份重置**：仅读取认证文件元数据（绝不读取 Token 内容），连续同模型低分自动提示 `SESSION_POISONING_SUSPECTED`，支持 `O_NOFOLLOW | O_EXCL` + `0o600` + `fsync` 一键安全备份并清理。
 - **可选混合模型裁判 & 横向对比 & 本地嗅探代理**：支持配置独立裁判模型（OpenAI / Anthropic / Gemini）、勾选 2–4 次历史记录横向矩阵对比，以及可选的 `127.0.0.1` 无根证书本地 SSE 延迟嗅探代理（默认关闭）。
 
-### 7. 原生桌面客户端与 100% 离线前端
-- **Linear 侧边栏 × Apple 液态玻璃（Liquid Glass）** 界面 + 苹果简笔风专属应用图标（`.icns` / `.ico` / `favicon.png`）。
-- Chart.js 4.4.9 与 Alpine.js 3.14.9 本地内置于 `static/vendor/` 并锁定 SHA-384，**零外部 CDN、完全离线可用**；基于 `pywebview`（macOS WKWebView / Windows Edge WebView2）封装，无黑框、安装包仅 ~25 MB。
+### 7. 二次元桌面伴侣（Codex 酱 / Gemini 酱 / Claude 酱）与 Apple HIG 液态玻璃界面
+- **原生双窗桌面伴侣模式**：关闭主窗口后自动驻留桌面桌宠或精简液态玻璃悬浮窗，单击 0ms 瞬开嘴边气泡快捷开测（支持切换软件 / 模型 / 档位与直达主面板），采用零白闪固定透明无边框画布与 macOS 原生 30Hz 点击穿透。
+- **60fps 弹性网格动画 × 三角色性格专属互动**：内置 53 张透明底 Retina WebP 立绘（CC BY-NC-SA 4.0，详见 `static/pets/LICENSE.md`）与 24 切片弹性形变引擎；支持满血握拳星芒、合格抛物线双跳、降智斜眼（左眼左上/右眼右下）流口水、9 套专属待机动画（总分总提纲 / 摸鱼注释 / 反重力漂浮 / Nano 香蕉画笔 / 一眼看图 / 抱 Clawd 发呆等）、多台词轮换气泡、右键互动彩蛋及可开关/调时的「闲置自动走墙趴边」。
+- **Apple Design HIG 双层视觉与 6 分类设置中心**：统一 Apple System Blue 主强调色与 WCAG AA 对比度层级，保留柔透 Codex 花瓣背景水印与全应用无障碍降级；支持 `⌘,` / `Ctrl+,` 呼出 6 分类设置中心与 60fps 实时动作预览台。
+- Chart.js 4.4.9 与 Alpine.js 3.14.9 本地内置于 `static/vendor/` 并锁定 SHA-384，**零外部 CDN、完全离线可用**；基于 `pywebview`（macOS WKWebView / Windows Edge WebView2）封装，无黑框、安装包仅 ~27 MB。
 
 ---
 

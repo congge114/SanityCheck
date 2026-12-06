@@ -3,17 +3,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import errno
+import os
 import socket
 import sys
 import threading
 import warnings
 import webbrowser
-from time import monotonic
+from time import monotonic, sleep
 from types import ModuleType
+from typing import Any
 
 import uvicorn
 
 from app import create_app
+from core.config import ConfigManager
+from core.desktop_shell import DesktopShellController
 from core.platform import is_macos, is_windows
 
 _STARTUP_TIMEOUT = 10.0
@@ -49,10 +53,11 @@ def _server_url(host: str, port: int) -> str:
     return f"http://{authority}:{port}"
 
 
-def _create_server(host: str, port: int) -> uvicorn.Server:
+def _create_server(host: str, port: int, app: Any | None = None) -> uvicorn.Server:
     logging_options = {"log_config": None} if sys.stdout is None or sys.stderr is None else {}
     config = uvicorn.Config(
-        create_app(), host=host, port=port, loop="asyncio", timeout_graceful_shutdown=5, **logging_options,
+        app if app is not None else create_app(),
+        host=host, port=port, loop="asyncio", timeout_graceful_shutdown=5, **logging_options,
     )
     return uvicorn.Server(config)
 
@@ -94,6 +99,12 @@ def _load_webview() -> ModuleType:
 def _serve_desktop(listener: socket.socket, host: str, webview: ModuleType) -> None:
     port = listener.getsockname()[1]
     server = _create_server(host, port)
+    fastapi_app = getattr(getattr(server, "config", None), "app", None)
+    app_state = getattr(fastapi_app, "state", None)
+    config_manager = getattr(getattr(app_state, "services", None), "config", None)
+    controller = DesktopShellController(webview, config_manager if config_manager is not None else ConfigManager())
+    if app_state is not None:
+        app_state.desktop_shell = controller
     server.install_signal_handlers = lambda: None
     stopped = threading.Event()
     failure: Exception | SystemExit | None = None
@@ -121,7 +132,7 @@ def _serve_desktop(listener: socket.socket, host: str, webview: ModuleType) -> N
             raise RuntimeError("SanityCheck server stopped before the window opened") from failure
 
         webview.settings["ALLOW_DOWNLOADS"] = True  # Keep suite template downloads available in the window.
-        webview.create_window("SanityCheck", _server_url(host, port), width=1380, height=880, min_size=(1024, 680))
+        controller.create_windows(_server_url(host, port))
         gui = "edgechromium" if is_windows() else "cocoa" if is_macos() else None
         webview.start(gui=gui)
     finally:
@@ -170,5 +181,28 @@ def main(argv: list[str] | None = None) -> None:
             asyncio.run(_serve(listener, args.host, args.mode == "browser"))
 
 
+def _has_stuck_pywebview_bridge_threads() -> bool:
+    return any(
+        thread.is_alive()
+        and not thread.daemon
+        and thread is not threading.main_thread()
+        and getattr(getattr(thread, "_target", None), "__qualname__", "") == "js_bridge_call.<locals>._call"
+        for thread in threading.enumerate()
+    )
+
+
 if __name__ == "__main__":
     main()
+    # pywebview's Cocoa evaluate_js can leave a non-daemon js_bridge_call thread parked on
+    # a semaphore after NSApp exits, which would otherwise block Python's threading._shutdown().
+    deadline = monotonic() + 0.5
+    while _has_stuck_pywebview_bridge_threads() and monotonic() < deadline:
+        sleep(0.05)
+    if _has_stuck_pywebview_bridge_threads():
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except Exception:
+                pass
+        os._exit(0)

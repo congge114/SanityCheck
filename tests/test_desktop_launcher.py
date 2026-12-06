@@ -5,11 +5,12 @@ import shutil
 import sys
 import threading
 from base64 import b64encode
+from contextlib import nullcontext
 from hashlib import sha384
 from pathlib import Path
 from socket import socket
-from types import ModuleType
-from unittest.mock import Mock
+from types import ModuleType, SimpleNamespace
+from unittest.mock import ANY, Mock, call
 
 import pytest
 
@@ -60,18 +61,23 @@ class _ServerStub:
         self.shutdown.set()
 
 
-@pytest.mark.parametrize(("windows", "gui"), [(False, "cocoa"), (True, "edgechromium")])
+@pytest.mark.parametrize(("windows", "gui"), [(False, "cocoa"), (True, "edgechromium"), (False, None)])
 def test_desktop_window_starts_on_main_thread_and_joins_server(
-    monkeypatch: pytest.MonkeyPatch, windows: bool, gui: str,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, windows: bool, gui: str | None,
 ) -> None:
     server = _ServerStub()
+    app = launcher.create_app(tmp_path)
+    server.config = SimpleNamespace(app=app)
     create_server = Mock(return_value=server)
     policy_threads: list[threading.Thread] = []
     policy = Mock(side_effect=lambda: policy_threads.append(threading.current_thread()))
     monkeypatch.setattr(launcher, "_create_server", create_server)
+    listener = Mock(spec=socket)
+    listener.getsockname.return_value = ("127.0.0.1", 18920)
+    monkeypatch.setattr(launcher, "_bind_listener", Mock(return_value=nullcontext(listener)))
     monkeypatch.setattr(launcher, "_set_windows_loop_policy", policy)
     monkeypatch.setattr(launcher, "is_windows", lambda: windows)
-    monkeypatch.setattr(launcher, "is_macos", lambda: not windows)
+    monkeypatch.setattr(launcher, "is_macos", lambda: gui == "cocoa")
 
     webview = ModuleType("webview")
     webview.settings = {}
@@ -88,9 +94,18 @@ def test_desktop_window_starts_on_main_thread_and_joins_server(
 
     host, port = create_server.call_args.args
     assert host == "127.0.0.1" and port > 0
-    webview.create_window.assert_called_once_with(
-        "SanityCheck", f"http://127.0.0.1:{port}", width=1380, height=880, min_size=(1024, 680),
-    )
+    base_url = f"http://127.0.0.1:{port}"
+    assert webview.create_window.call_args_list == [
+        call("SanityCheck", base_url, width=1380, height=880, min_size=(1024, 680), js_api=ANY),
+        call(
+            "SanityCheck Companion", f"{base_url}/companion", width=452, height=446, x=960, y=378,
+            min_size=(120, 64), resizable=False, hidden=True, frameless=True, easy_drag=False, shadow=False,
+            on_top=True, transparent=True, background_color="#000000", js_api=ANY,
+        ),
+    ]
+    controller = app.state.desktop_shell
+    assert controller.main_api is webview.create_window.call_args_list[0].kwargs["js_api"]
+    assert controller.companion_api is webview.create_window.call_args_list[1].kwargs["js_api"]
     webview.start.assert_called_once_with(gui=gui)
     policy.assert_called_once_with()
     assert policy_threads == [server.thread]
@@ -185,6 +200,7 @@ def test_build_check_returns_success_without_invoking_pyinstaller(
     output = capsys.readouterr().out
     assert "PASS static/vendor/chart.umd.min.js" in output and "PASS static/vendor/alpine.min.js" in output
     assert "PASS sanitycheck.spec" in output and "PASS pywebview" in output and "PASS PyInstaller" in output
+    assert "PASS static/companion.html" in output
     run.assert_not_called()
 
 
@@ -204,3 +220,27 @@ def test_build_check_rejects_bad_hash_external_script_and_missing_dependency(
     output = capsys.readouterr().out
     assert "FAIL static/vendor/alpine.min.js" in output and "FAIL static/index.html" in output
     assert "FAIL PyInstaller" in output and "PASS pywebview" in output
+
+
+@pytest.mark.parametrize("external_url", ["https://example.test/script.js", "http://example.test/script.js",
+                                          "//example.test/script.js", None])
+def test_build_check_rejects_external_or_unpinned_companion_script(
+    external_url: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    shutil.copytree(build_app.ROOT / "static", tmp_path / "static")
+    shutil.copyfile(build_app.ROOT / "sanitycheck.spec", tmp_path / "sanitycheck.spec")
+    companion = tmp_path / "static" / "companion.html"
+    html = companion.read_text(encoding="utf-8")
+    if external_url:
+        html = html.replace("</head>", f'<script src="{external_url}"></script></head>')
+    else:
+        integrity = build_app.VENDOR["alpine.min.js"][1]
+        html = html.replace(f' integrity="{integrity}"', "").replace(
+            'src="/static/companion.js"', f'src="/static/companion.js" integrity="{integrity}"',
+        )
+    companion.write_text(html, encoding="utf-8")
+    monkeypatch.setattr(build_app, "ROOT", tmp_path)
+    monkeypatch.setattr(build_app.importlib.util, "find_spec", Mock(return_value=object()))
+    assert build_app.main(["--check"]) == 1
+    failures = [line for line in capsys.readouterr().out.splitlines() if line.startswith("FAIL")]
+    assert len(failures) == 1 and failures[0].startswith("FAIL static/companion.html")

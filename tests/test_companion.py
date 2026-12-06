@@ -1,0 +1,1297 @@
+from __future__ import annotations
+
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import warnings
+from enum import Flag, auto
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message=r"Using `httpx` with `starlette.testclient` is deprecated;.*")
+    from fastapi.testclient import TestClient
+
+from app import create_app
+from core import desktop_shell
+from core.config import ConfigManager
+from core.desktop_shell import DesktopShellController, companion_dimensions, companion_pet_box
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULTS = {
+    "companion_mode": "pet",
+    "pet_character": "codex",
+    "pet_follow_agent": False,
+    "pet_size": "md",
+    "companion_on_top": True,
+    "pet_edge_cling_enabled": True,
+    "pet_edge_cling_delay_sec": 35,
+}
+WEB_STATUS = {
+    "desktop_mode": False, "main_visible": True, "companion_visible": False, "expanded_mode": "collapsed",
+}
+DESKTOP_STATUS = WEB_STATUS | {"desktop_mode": True}
+
+
+@pytest.fixture
+def client(tmp_path):
+    with TestClient(create_app(tmp_path)) as client:
+        yield client
+
+
+def test_companion_config_websocket_and_health_contract(client) -> None:
+    services = client.app.state.services
+    invalidate = AsyncMock()
+    services.invalidate_health_cache = invalidate
+    shell = Mock()
+    client.app.state.desktop_shell = shell
+    defaults = client.get("/api/config").json()
+    assert {key: defaults[key] for key in DEFAULTS} == DEFAULTS
+    health = client.get("/api/health").json()
+    assert health.keys() == {
+        "status", "version", "os", "arch", "codex_found", "codex_path", "codex_version", "routing_mode",
+        "current_model", "current_reasoning_effort", "model_provider", "active_run_id", "sniffer_running",
+    }
+
+    visual = {
+        "companion_mode": "floating", "pet_character": "gemini", "pet_follow_agent": True,
+        "pet_size": "lg", "companion_on_top": False, "pet_edge_cling_enabled": False,
+        "pet_edge_cling_delay_sec": 120, "theme": "dark", "notifications_enabled": False,
+    }
+    with client.websocket_connect("/ws/events") as ws:
+        response = client.put("/api/config", json=visual)
+        assert response.status_code == 200
+        assert visual.items() <= response.json().items()
+        invalidate.assert_not_awaited()
+        settings = shell.on_config_updated.call_args.args[0]
+        assert visual.items() <= settings.model_dump().items()
+        event = ws.receive_json()
+        assert event["event"] == "config.updated" and event["run_id"] is None
+        assert event["payload"] == response.json()
+
+        keys = {"openai_api_key": "test-only-key-1", "judge_api_key": "test-only-key-2"}
+        response = client.put("/api/config", json=keys)
+        assert response.status_code == 200
+        invalidate.assert_awaited_once()
+        event = ws.receive_json()
+        assert event["event"] == "config.updated"
+        assert event["payload"] == response.json()
+        assert keys.keys().isdisjoint(event["payload"])
+        assert not any(key in str(event) for key in keys.values())
+        assert event["payload"]["openai_api_key_set"] and event["payload"]["judge_api_key_set"]
+    assert client.get("/api/health").json() == health
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("companion_mode", "unsupported"), ("pet_character", "unknown"), ("pet_size", "xl"),
+    ("pet_follow_agent", "invalid"), ("companion_on_top", "invalid"),
+    ("pet_edge_cling_enabled", "invalid"), ("pet_edge_cling_delay_sec", 5), ("pet_edge_cling_delay_sec", 999),
+])
+def test_invalid_companion_config(client, key, value) -> None:
+    assert client.put("/api/config", json={key: value}).status_code == 422
+    assert client.get("/api/config").json()[key] == DEFAULTS[key]
+
+
+def test_config_save_survives_shell_failure(client) -> None:
+    shell = Mock()
+    shell.on_config_updated.side_effect = RuntimeError("GUI unavailable")
+    client.app.state.desktop_shell = shell
+    assert client.put("/api/config", json={"companion_mode": "off"}).json()["companion_mode"] == "off"
+    assert client.get("/api/config").json()["companion_mode"] == "off"
+
+
+def test_companion_page_is_offline_and_color_key_safe(client) -> None:
+    response = client.get("/companion")
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/html")
+    assert not re.search(r'(?:https?:)?//', response.text)
+    assert re.search(
+        r'src="/static/vendor/alpine\.min\.js"\s+integrity="sha384-9Ax3MmS9AClxJyd5/zafcXXjxmwFhZCdsT6HJoJjarvCaAkJlk5QDzjLJm\+Wdx5F"',
+        response.text,
+    )
+    for asset in ("pet-art.css", "companion.css", "pet-art.js", "pet-animator.js", "companion.js"):
+        assert f"/static/{asset}" in response.text
+        assert client.get(f"/static/{asset}").status_code == 200
+    for asset in ("pet-art.js", "pet-animator.js", "pet-art.css", "companion.css"):
+        content = (ROOT / "static" / asset).read_text(encoding="utf-8")
+        if asset == "pet-animator.js":
+            assert not re.search(r'(?:https?:)?//[^ /]', content)
+        assert not re.search(r'#(?:ff0000|f00)\b|rgba?\(\s*255[\s,]+0[\s,]+0\b', content, re.IGNORECASE)
+
+
+def test_dashboard_settings_ui() -> None:
+    html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+    assert html.index('href="/static/pet-art.css"') < html.index('href="/static/styles.css"')
+    assert (html.index('src="/static/pet-art.js"') < html.index('src="/static/pet-animator.js"')
+            < html.index('src="/static/app.js"'))
+    assert '<h2 id="settings-heading" x-text="settingsHeading">设置</h2>' in html
+    assert '@keydown.window="settingsShortcut($event)"' in html
+    assert 'class="settings-pet-canvas" x-ref="settingsPetCanvas"' in html
+    for filename in ("companion.css", "styles.css"):
+        css = (ROOT / "static" / filename).read_text(encoding="utf-8")
+        assert "prefers-reduced-transparency: reduce" in css and "prefers-contrast: more" in css
+    assert 'novalidate class="settings-shell"' in html
+    assert 'role="tablist"' in html and 'x-for="tab in settingsTabs"' in html
+    for tab in ("general", "companion", "agents", "network", "judge", "maintenance"):
+        assert f'x-show="settingsTab === \'{tab}\'"' in html
+        assert f'id: "{tab}"' in js
+    assert "theme-row" not in html
+    assert '@click="openSettings(\'judge\')"' in html and '@click="summonCompanion()"' in html
+    assert 'x-for="mode in companionModes"' in html and 'x-model="settingsDraft.companion_mode"' in html
+    for mode in ("pet", "floating", "off"):
+        assert f'id: "{mode}"' in js
+    assert 'x-for="pet in petCharactersList"' in html and 'x-html="petCardAvatarHtml(pet.id)"' in html
+    assert 'class="pet-preview-stage"' in html and 'x-html="settingsPetPreviewHtml"' in html
+    assert '@click="setPetPreviewMood(mood.id)"' in html
+    assert html.count("桌宠角色形象衍生自 CrossPet（CC BY-NC-SA 4.0，非商业用途，详见 static/pets/LICENSE.md）。") == 1
+    for mood in ("idle", "full", "pass", "degraded"):
+        assert f'id: "{mood}"' in js
+    assert 'case "config.updated":' in js and 'event === "run.completed"' in js
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_dashboard_settings_validation_and_companion_sync() -> None:
+    script = r"""
+const assert = require('node:assert/strict');
+global.document = { addEventListener() {}, documentElement: { dataset: {} } };
+const opened = [];
+const storage = new Map();
+global.window = {
+    localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    SanityPetArt: require('./static/pet-art.js'),
+    open: (...args) => opened.push(args),
+};
+require('./static/app.js');
+
+(async () => {
+    const dashboard = window.sanityDashboard();
+    const dialog = {
+        open: false,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+    };
+    dashboard.$refs = { settingsDialog: dialog };
+    dashboard.refreshAuthStatus = () => {};
+    let redraws = 0;
+    dashboard.queueChart = dashboard.queueRadar = () => redraws++;
+    let refreshes = 0;
+    dashboard.refreshHealth = dashboard.refreshModels = dashboard.refreshAgents = () => refreshes++;
+
+    let saved = { ...dashboard.config };
+    let failure = null;
+    const patches = [];
+    const desktopCalls = [];
+    global.fetch = async (url, options) => {
+        if (url === '/api/desktop/companion') {
+            desktopCalls.push(options.method);
+            return { ok: true, json: async () => ({ ok: true }) };
+        }
+        assert.equal(url, '/api/config');
+        assert.equal(options.method, 'PUT');
+        const patch = JSON.parse(options.body);
+        patches.push(patch);
+        if (failure) return { ok: false, status: 422, json: async () => ({ detail: [failure] }) };
+        saved = { ...saved, ...patch };
+        return { ok: true, json: async () => saved };
+    };
+    const sync = (changes) => {
+        saved = { ...saved, ...changes };
+        dashboard.handleEvent('global', { event: 'config.updated', payload: saved });
+    };
+    sync({ theme: 'dark', companion_mode: 'floating', pet_character: 'gemini' });
+    assert.equal(document.documentElement.dataset.theme, 'dark');
+    assert.equal(redraws, 2);
+    assert.equal(dashboard.companionButtonLabel, '切到悬浮窗');
+    assert.equal(dashboard.companionBadgeText, '悬浮窗');
+    assert.equal(dashboard.settingsDraft.pet_character, 'gemini');
+
+    await dashboard.openSettings('judge');
+    assert.equal(dashboard.settingsTab, 'judge');
+    assert.equal(dashboard.settingsHeading, '设置 · 模型裁判');
+    dialog.close();
+    let shortcuts = 0;
+    dashboard.settingsShortcut({ key: ',', metaKey: true, preventDefault: () => shortcuts++ });
+    assert.equal(shortcuts, 1);
+    assert.equal(dialog.open, true);
+    assert.equal(dashboard.settingsTab, 'judge');
+    dashboard.setSettingsTab('network');
+    assert.equal(dashboard.settingsHeading, '设置 · 网络与嗅探');
+    dialog.close();
+    dashboard.settingsShortcut({ key: ',', ctrlKey: true, preventDefault: () => shortcuts++ });
+    assert.equal(shortcuts, 2);
+    assert.equal(dashboard.settingsTab, 'network');
+    const invalidCases = [
+        ['openai_api_base_url', 'bad-url', 'agents'],
+        ['openai_api_key_env', '1OPENAI', 'agents'],
+        ['judge_base_url', 'https://example.test/?key=1', 'judge'],
+        ['judge_api_key_env', 'JUDGE-KEY', 'judge'],
+        ['sniffer_upstream_url', 'ftp://example.test', 'network'],
+        ['sniffer_port', 65536, 'network'],
+        ['case_timeout_multiplier', 0.4, 'general'],
+    ];
+    for (const [field, invalid, tab] of invalidCases) {
+        const original = dashboard.settingsDraft[field];
+        dashboard.settingsTab = 'companion';
+        dashboard.settingsDraft[field] = invalid;
+        await dashboard.saveSettings();
+        assert.equal(dashboard.settingsTab, tab);
+        assert.ok(dashboard.settingsError);
+        assert.ok(dialog.open);
+        dashboard.settingsDraft[field] = original;
+    }
+    assert.equal(patches.length, 0);
+    failure = { loc: ['body', 'pet_size'], msg: 'Invalid size' };
+    await dashboard.saveSettings();
+    assert.equal(dashboard.settingsTab, 'companion');
+    assert.match(dashboard.settingsError, /Invalid size/);
+    failure = null;
+
+    const characters = dashboard.petCharactersList.map(pet => pet.id);
+    assert.deepEqual(characters, ['codex', 'gemini', 'claude']);
+    dashboard.selectSettingsPet('claude');
+    assert.match(dashboard.petCardAvatarHtml('claude'), /settings-card-claude/);
+    for (const [mood, score] of [['idle', '你好'], ['full', '96.8'], ['pass', '82.4'], ['degraded', '46.5']]) {
+        dashboard.setPetPreviewMood(mood);
+        const svg = dashboard.settingsPetPreviewHtml;
+        assert.ok(svg.includes('data-pet="claude" data-mood="' + mood + '"'));
+        assert.ok(dashboard.settingsPetPreviewLine.includes(score));
+        dashboard.setPetPreviewMood(mood);
+        assert.notEqual(dashboard.settingsPetPreviewHtml, svg);
+    }
+    const animated = [];
+    window.SanityPetAnimator = { PetCanvasAnimator: class {
+        ctx = {};
+        setActive(value) { animated.push(value); }
+        setState(value) { animated.push(value); }
+    }};
+    dashboard.$refs.settingsPetCanvas = {};
+    dashboard.syncSettingsPetPreview('companion', 'pet', 'claude', 'pass', 1, true);
+    assert.equal(dashboard.settingsPetCanvasReady, true);
+    assert.deepEqual(animated.at(-1), {characterId: 'claude', pose: 'pass', restart: false});
+    dashboard.syncSettingsPetPreview('companion', 'pet', 'claude', 'pass', 2, true);
+    assert.equal(animated.at(-1).restart, true);
+    dashboard.syncSettingsPetPreview('general', 'pet', 'claude', 'pass', 2, true);
+    assert.equal(animated.at(-1), false);
+    sync({ companion_mode: 'pet', pet_size: 'lg' });
+    assert.equal(dashboard.settingsDraft.companion_mode, 'floating');
+    assert.equal(dashboard.settingsDraft.pet_character, 'claude');
+    assert.equal(dashboard.settingsDraft.pet_size, 'md');
+    assert.equal(dashboard.companionBadgeText, 'Gemini 酱');
+    await dashboard.saveSettings({ summon: true });
+    assert.deepEqual(patches.at(-1), { pet_character: 'claude' });
+    assert.equal(dashboard.config.pet_size, 'lg');
+    assert.equal(dashboard.companionBadgeText, 'Claude 酱');
+    assert.equal(refreshes, 0);
+    assert.equal(redraws, 2);
+    assert.equal(dialog.open, false);
+    assert.deepEqual(opened, [['/companion', '_blank', 'noopener']]);
+
+    dashboard.desktopMode = true;
+    await dashboard.summonCompanion();
+    assert.deepEqual(desktopCalls, ['POST']);
+    window.pywebview = { api: { show_companion: async () => desktopCalls.push('native') } };
+    await dashboard.summonCompanion();
+    assert.deepEqual(desktopCalls, ['POST', 'native']);
+
+    await dashboard.openSettings();
+    dashboard.settingsDraft.codex_binary = '/custom/bin/codex';
+    await dashboard.saveSettings();
+    assert.deepEqual(patches.at(-1), { codex_binary: '/custom/bin/codex' });
+    assert.equal(refreshes, 3);
+
+    const reports = [];
+    dashboard.loadHistory = async () => {};
+    dashboard.openHistory = async (id) => reports.push(id);
+    dashboard.handleEvent('global', { event: 'run.completed', run_id: 'earlier-run' });
+    dashboard.handleEvent('global', { event: 'run.completed', run_id: 'pet-run' });
+    await Promise.resolve();
+    dashboard.activeId = 'main-run';
+    dashboard.handleEvent('global', { event: 'run.completed', run_id: 'main-run' });
+    await Promise.resolve();
+    assert.deepEqual(reports, ['pet-run']);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run(["node", "-e", script], cwd=ROOT, check=True, timeout=15)
+
+
+def test_desktop_api_bridge_and_origin_guard(client) -> None:
+    assert client.get("/api/desktop/status").json() == WEB_STATUS
+    paths = {"companion": ("show_companion", (True,)), "main": ("open_main_window", (True,)), "quit": ("quit_app", ())}
+    for name in paths:
+        response = client.post(f"/api/desktop/{name}")
+        assert response.status_code == 501
+        assert response.json()["detail"] == "Desktop companion requires desktop mode"
+    shell = Mock()
+    shell.status.return_value = DESKTOP_STATUS
+    client.app.state.desktop_shell = shell
+    assert client.get("/api/desktop/status").json() == DESKTOP_STATUS
+    for name, (method, args) in paths.items():
+        control = getattr(shell, method)
+        control.return_value = {"ok": True}
+        url = f"/api/desktop/{name}"
+        assert client.post(url, headers={"origin": "https://elsewhere.test"}).status_code == 403
+        assert client.post(url, headers={"sec-fetch-site": "cross-site"}).status_code == 403
+        control.assert_not_called()
+        assert client.post(url, headers={"origin": "http://testserver"}).json() == {"ok": True}
+        control.assert_called_once_with(*args)
+
+
+class FixPoint(Flag):
+    EAST = auto()
+    SOUTH = auto()
+    WEST = auto()
+
+
+class FakeWindow:
+    def __init__(self, **options) -> None:
+        self.x = options.get("x", 0)
+        self.y = options.get("y", 0)
+        self.width = options["width"]
+        self.height = options["height"]
+        self.on_top = options.get("on_top", False)
+        self.hidden = options.get("hidden", False)
+        self.hide = Mock(side_effect=lambda: setattr(self, "hidden", True))
+        self.show = Mock(side_effect=lambda: setattr(self, "hidden", False))
+        self.destroy = Mock()
+        self.restore = Mock()
+        self.evaluate_js = Mock()
+        self.moves = []
+        self.resizes = []
+
+    def resize(self, w, h, *, fix_point=None) -> None:
+        self.resizes.append((w, h, fix_point))
+        if fix_point and fix_point & FixPoint.EAST:
+            self.x += self.width - w
+        if fix_point and fix_point & FixPoint.SOUTH:
+            self.y += self.height - h
+        self.width, self.height = w, h
+
+    def move(self, x, y) -> None:
+        self.moves.append((x, y))
+        self.x, self.y = x, y
+
+
+def make_shell(tmp_path, mode="pet"):
+    webview = SimpleNamespace(
+        screens=[SimpleNamespace(width=1000, height=800)],
+        window=SimpleNamespace(FixPoint=FixPoint),
+        create_window=Mock(side_effect=lambda title, url, **options: FakeWindow(**options)),
+    )
+    config = ConfigManager(tmp_path / "settings.json")
+    config.update({"companion_mode": mode})
+    shell = DesktopShellController(webview, config)
+    main, companion = shell.create_windows("http://127.0.0.1:1234")
+    return shell, config, main, companion
+
+
+@pytest.mark.parametrize("mode", ["pet", "floating"])
+def test_close_main_then_restore(tmp_path, mode) -> None:
+    shell, _, main, companion = make_shell(tmp_path, mode)
+    assert shell.status() == DESKTOP_STATUS and companion.hidden
+    assert shell.on_main_closing() is False
+    assert main.hidden and not companion.hidden
+    assert (companion.width, companion.height) == companion_dimensions(mode)
+    assert shell.status() == DESKTOP_STATUS | {"main_visible": False, "companion_visible": True}
+    companion.evaluate_js.assert_called_once()
+    shell.set_companion_expanded("chat")
+    assert shell.open_main_window() == {"ok": True, **DESKTOP_STATUS}
+    assert not main.hidden and companion.hidden
+    main.restore.assert_called_once()
+
+
+def test_close_off_or_when_main_hidden_quits(tmp_path) -> None:
+    shell, _, _, companion = make_shell(tmp_path, "off")
+    assert shell.show_companion() == {"ok": False, "reason": "companion_disabled", **DESKTOP_STATUS}
+    assert shell.on_main_closing() is True
+    companion.destroy.assert_called_once()
+
+    shell, _, main, companion = make_shell(tmp_path)
+    assert shell.on_main_closing() is False and main.hidden
+    assert shell.on_main_closing() is True
+    companion.destroy.assert_called_once()
+
+
+def test_cmd_q_and_non_macos_guard(tmp_path, monkeypatch) -> None:
+    appkit = SimpleNamespace(NSEventTypeKeyDown=10, NSApp=Mock())
+    appkit.NSApp.currentEvent.return_value = SimpleNamespace(
+        type=lambda: 10, modifierFlags=lambda: 1 << 20, charactersIgnoringModifiers=lambda: "Q",
+    )
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    monkeypatch.setattr(desktop_shell, "is_macos", lambda: False)
+    assert not desktop_shell._is_macos_cmd_q()
+    appkit.NSApp.currentEvent.assert_not_called()
+    monkeypatch.setattr(desktop_shell, "is_macos", lambda: True)
+    shell, _, _, companion = make_shell(tmp_path)
+    assert shell.on_main_closing() is True
+    companion.destroy.assert_called_once()
+    appkit.NSApp.currentEvent.side_effect = RuntimeError
+    assert not desktop_shell._is_macos_cmd_q()
+
+
+@pytest.mark.parametrize(("mode", "size", "canvas", "footprint"), [
+    ("pet", "sm", (434, 428), (150, 168)),
+    ("pet", "md", (452, 446), (176, 198)),
+    ("pet", "lg", (488, 472), (208, 234)),
+    ("floating", "lg", (364, 428), (208, 234)),
+    ("off", "unknown", (452, 446), (176, 198)),
+])
+def test_companion_geometry(mode, size, canvas, footprint) -> None:
+    for view in ("collapsed", "chat", "result"):
+        assert companion_dimensions(mode, size, view) == canvas
+    assert companion_pet_box(size) == footprint
+
+
+def test_resize_anchor_clamp_and_legacy_signature(tmp_path) -> None:
+    shell, _, _, companion = make_shell(tmp_path)
+    assert (companion.width, companion.height) == (452, 446)
+    original = {"ok": True, "width": 452, "height": 446, "x": 520, "y": 278}
+    for mode in ("chat", "result", "collapsed"):
+        assert shell.set_companion_expanded(mode) == original | {"mode": mode}
+    assert companion.resizes == []
+    assert companion.moves == []
+
+    companion.move(-10, -10)
+    assert shell.set_companion_expanded("result")["y"] == 0
+    assert companion.moves[-1] == (0, 0)
+    assert companion.resizes == []
+    companion.move(15, 15)
+
+    legacy_resize = Mock()
+    companion.resize = lambda w, h: legacy_resize(w, h)
+    result = shell.set_companion_expanded("invalid", width=5000, height=10)
+    assert result["mode"] == "collapsed" and (result["width"], result["height"]) == (520, 64)
+    legacy_resize.assert_called_once_with(520, 64)
+    assert companion.moves[-1] == (8, 397)
+
+
+def test_drag_clamp_and_live_config(tmp_path) -> None:
+    shell, config, main, companion = make_shell(tmp_path)
+    shell.show_companion()
+    assert shell.drag_to_offset(20, 20) == {"ok": False}
+    assert shell.begin_drag() == {"ok": True, "x": 520, "y": 278}
+    assert shell.drag_to_offset(-900, -900) == {"ok": True, "x": 8, "y": 8}
+    assert shell.drag_to_offset(900, 900) == {"ok": True, "x": 540, "y": 346}
+    assert shell.drag_to_offset(float("nan"), 10) == {"ok": False}
+    assert shell.end_drag()["ok"]
+    shell.set_companion_expanded("result")
+    settings = config.update({"companion_mode": "floating", "companion_on_top": False})
+    shell.on_config_updated(settings)
+    assert not companion.on_top
+    assert (companion.width, companion.height) == (364, 428)
+    shell.on_config_updated(config.update({"companion_mode": "off"}))
+    assert companion.hidden and not main.hidden
+    assert shell.companion_api.set_companion_expanded("chat")["reason"] == "companion_hidden"
+    assert shell.companion_api.begin_drag() == {"ok": False}
+
+
+def test_companion_flush_edge_movement_and_left_anchor(tmp_path) -> None:
+    shell, config, _, companion = make_shell(tmp_path)
+    shell.show_companion()
+    companion.move(320, 475)
+    api = shell.companion_api
+    screen = {"ok": True, "screen_width": 1000, "screen_height": 800}
+    assert api.get_companion_bounds() == screen | {"x": 320, "y": 475, "width": 452, "height": 446}
+    assert api.move_companion_to(0, 0) == screen | {"x": 0, "y": 8, "edge": "left"}
+    assert api.move_companion_to(1000, 800) == screen | {"x": 548, "y": 346, "edge": "right"}
+    assert api.move_companion_to(500, 100) == screen | {"x": 500, "y": 100, "edge": None}
+    assert api.move_companion_to(1000, 100, False) == screen | {"x": 540, "y": 100, "edge": None}
+    assert api.move_companion_to(-100, 500, False) == screen | {"x": 8, "y": 346, "edge": None}
+    assert api.move_companion_to(float("inf"), 0) == {"ok": False}
+    assert api.move_companion_to(0, float("nan")) == {"ok": False}
+
+    api.move_companion_to(28, 500)
+    assert api.set_companion_expanded("chat", anchor_side="left") == {
+        "ok": True, "mode": "chat", "width": 452, "height": 446, "x": 28, "y": 346,
+    }
+    assert companion.resizes == []
+    assert api.set_companion_expanded("collapsed", anchor_side="left")["x"] == 28
+    assert (companion.x, companion.y) == (28, 346)
+
+    api.move_companion_to(0, 500)
+    shell.on_config_updated(config.update({"pet_size": "lg"}))
+    assert api.get_companion_bounds() == screen | {"x": 0, "y": 320, "width": 488, "height": 472}
+    shell.quit_app()
+    assert api.move_companion_to(500, 100) == {"ok": False}
+
+
+def test_hit_rect_validation_and_cocoa_timer_lifecycle(tmp_path, monkeypatch) -> None:
+    shell, _, _, window = make_shell(tmp_path)
+    api = shell.companion_api
+    rects = [[10, 20, 40, 30], [-3, -4, 5, 6], [3, 0, 0, 2], [0, 0, 2, -1],
+             [0, float("nan"), 4, 1], [0, 0, float("inf"), 1], [True, 0, 3, 3],
+             ["0", 0, 3, 3], [0, 0, 3], None, [10**500, 0, 2, 2]]
+    assert api.set_hit_rects(rects) == {"ok": True, "count": 2}
+    assert shell._hit_rects == [(10., 20., 40., 30.), (-3., -4., 5., 6.)]
+
+    mouse = SimpleNamespace(x=15, y=300)
+    event = SimpleNamespace(mouseLocation=lambda: mouse, pressedMouseButtons=Mock(return_value=0))
+    point = SimpleNamespace(x=0, y=0)
+    size = SimpleNamespace(width=452, height=446)
+    native = Mock()
+    native.frame.return_value = SimpleNamespace(origin=point, size=size)
+    native.ignoresMouseEvents.return_value = False
+    native.setIgnoresMouseEvents_.side_effect = lambda value: setattr(native.ignoresMouseEvents, "return_value", value)
+    window.native, window.uid = native, "companion"
+    browser = SimpleNamespace(window=native, webview=Mock())
+    run_loop, timer = Mock(), Mock()
+    foundation = SimpleNamespace(
+        NSTimer=SimpleNamespace(timerWithTimeInterval_repeats_block_=Mock(return_value=timer)),
+        NSRunLoop=SimpleNamespace(mainRunLoop=lambda: run_loop),
+        NSRunLoopCommonModes="common",
+    )
+    appkit = SimpleNamespace(NSEvent=event, NSColor=SimpleNamespace(clearColor=lambda: "clear"))
+    appkit.NSWorkspace = SimpleNamespace(sharedWorkspace=lambda: SimpleNamespace(
+        accessibilityDisplayShouldReduceTransparency=lambda: True,
+    ))
+    monkeypatch.setattr(desktop_shell, "is_macos", lambda: False)
+    assert not api.get_reduce_transparency()
+    monkeypatch.setattr(desktop_shell, "is_macos", lambda: True)
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", SimpleNamespace(AppHelper=SimpleNamespace(callAfter=lambda action, *args: action(*args))))
+    monkeypatch.setitem(sys.modules, "webview.platforms.cocoa",
+                        SimpleNamespace(BrowserView=SimpleNamespace(instances={window.uid: browser})))
+    shell._webview.guilib = SimpleNamespace(renderer="wkwebview")
+    assert api.get_reduce_transparency()
+
+    shell.show_companion()
+    native.setStyleMask_.assert_called_once_with(0)
+    native.setAnimationBehavior_.assert_called_once_with(2)
+    native.setOpaque_.assert_called_once_with(False)
+    native.setHasShadow_.assert_called_once_with(False)
+    native.setBackgroundColor_.assert_called_once_with("clear")
+    assert [call.args for call in browser.webview.setValue_forKey_.call_args_list] == [
+        (False, "drawsBackground"), (True, "drawsTransparentBackground"),
+    ]
+    interval, repeating, callback = foundation.NSTimer.timerWithTimeInterval_repeats_block_.call_args.args
+    assert interval == pytest.approx(1 / 30) and repeating
+    run_loop.addTimer_forMode_.assert_called_once_with(timer, "common")
+    native.setIgnoresMouseEvents_.assert_called_once_with(True)
+
+    mouse.x, mouse.y = 5, 446 - 25  # Inside the 6px hover padding.
+    callback(timer)
+    native.setIgnoresMouseEvents_.assert_called_with(False)
+    changes = native.setIgnoresMouseEvents_.call_count
+    event.pressedMouseButtons.return_value = 1
+    mouse.x = 450
+    callback(timer)
+    assert native.setIgnoresMouseEvents_.call_count == changes
+    event.pressedMouseButtons.return_value = 0
+    assert api.set_hit_rects([[430, 15, 20, 25]]) == {"ok": True, "count": 1}
+    assert native.setIgnoresMouseEvents_.call_count == changes
+    assert api.set_hit_rects(None) == {"ok": True, "count": 0}
+    native.setIgnoresMouseEvents_.assert_called_with(True)
+    shell.open_main_window()
+    timer.invalidate.assert_called_once()
+    shell.show_companion()
+    shell.quit_app()
+    assert timer.invalidate.call_count == 2
+
+
+def test_qt_defers_topmost_change_until_show(tmp_path) -> None:
+    shell, config, _, companion = make_shell(tmp_path)
+    shell._webview.guilib = SimpleNamespace(renderer="qtwebengine")
+    settings = config.update({"companion_on_top": False})
+    shell.on_config_updated(settings)
+    assert companion.hidden and companion.on_top
+    assert shell.show_companion()["ok"]
+    assert not companion.hidden and not companion.on_top
+
+
+def test_companion_close_and_idempotent_quit(tmp_path) -> None:
+    shell, _, main, companion = make_shell(tmp_path)
+    assert shell.on_companion_closing() is True
+    main.destroy.assert_called_once()
+    assert shell.on_main_closing() is True
+    companion.destroy.assert_not_called()
+
+    shell, _, main, companion = make_shell(tmp_path)
+    assert shell.quit_app() == {"ok": True, "quitting": True}
+    shell.quit_app()
+    main.destroy.assert_called_once()
+    companion.destroy.assert_called_once()
+
+    # Under a live native guilib, quit_app hides immediately and defers destroy so any in-flight
+    # pywebview js_bridge_call evaluate_js finishes before WKWebView tears down.
+    shell, _, main, companion = make_shell(tmp_path)
+    shell._webview.guilib = SimpleNamespace(renderer="wkwebview")
+    shell.show_companion()
+    scheduled: list[tuple[float, object]] = []
+    original_timer = desktop_shell.threading.Timer
+
+    class FakeTimer:
+        def __init__(self, delay, fn) -> None:
+            self.delay = delay
+            self.fn = fn
+            self.daemon = False
+
+        def start(self) -> None:
+            scheduled.append((self.delay, self.fn))
+
+    desktop_shell.threading.Timer = FakeTimer
+    try:
+        assert shell.quit_app() == {"ok": True, "quitting": True}
+        assert companion.hidden and main.hidden
+        companion.destroy.assert_not_called()
+        main.destroy.assert_not_called()
+        assert len(scheduled) == 1 and scheduled[0][0] == pytest.approx(0.15)
+        scheduled[0][1]()
+        companion.destroy.assert_called_once()
+        main.destroy.assert_called_once()
+    finally:
+        desktop_shell.threading.Timer = original_timer
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_pet_svg_poses_references_and_verdicts() -> None:
+    script = r"""
+const assert = require('node:assert/strict');
+global.window = {};
+const pet = require('./static/pet-art.js');
+assert.equal(window.SanityPetArt, pet);
+const characters = {codex: [46, 43.5, true], gemini: [56.5, 44.5, false], claude: [45.5, 40.5, true]};
+const motions = {
+    idle: 'bob', chat: 'listen', running: 'rock', thinking: 'bob', dragging: 'float',
+    full: 'proud', pass: 'jump-twice', degraded: 'derp', error: 'shake',
+    stretch: 'squish', yawn: 'slow', hum: 'sway', pat: 'pat',
+    edge_left: 'edge', edge_left_peek: 'peek', edge_right: 'edge', edge_right_peek: 'peek',
+};
+assert.deepEqual(pet.PET_SPRITE_POSES, Object.keys(motions));
+assert.equal(pet.getPoseMotion('walk'), 'walk');
+assert.equal(pet.getPoseMotion('constructor'), 'bob');
+const seen = new Set();
+for (const [id, [mx, my, hasBlink]] of Object.entries(characters)) {
+    assert.deepEqual(pet.PET_CHARACTERS[id].mouth, {x: mx, y: my});
+    assert.equal(pet.PET_CHARACTERS[id].hasBlink, hasBlink);
+    const paths = Object.keys(motions).map((pose) => `/static/pets/${id}/${pose}.webp`);
+    if (hasBlink) paths.push(`/static/pets/${id}/blink.webp`);
+    assert.deepEqual(pet.getCharacterPreloadUrls(id), paths);
+    for (const [mood, motion] of Object.entries(motions)) {
+        const prefix = `test-${id}-${mood}`;
+        assert.equal(pet.getPoseMotion(mood), motion);
+        const html = pet.renderPetSvg(id, mood, { idPrefix: prefix });
+        const fx = pet.renderPetFxSvg(id, mood, { idPrefix: prefix });
+        assert.match(fx, /^<svg class="pet-fx-svg"[\s\S]*<\/svg>$/);
+        assert.doesNotMatch(fx, /<(?:img|div)\b/);
+        assert.ok(html.includes(fx));
+        if (mood.startsWith('edge_')) assert.doesNotMatch(fx, /<g\b|<path\b|<text\b/);
+        if (mood === 'hum') assert.match(fx, /♪/);
+        if (mood === 'pat') assert.match(fx, /pet-pat-fx/);
+        if (mood === 'yawn') assert.match(fx, /pet-yawn-fx/);
+        if (mood === 'thinking') assert.match(fx, /pet-thinking-fx/);
+        assert.ok(html.startsWith(
+            `<div class="pet-sprite" data-pet="${id}" data-mood="${mood}" data-motion="${motion}" data-render-id="${prefix}"`
+        ));
+        assert.match(html, /<svg class="pet-fx-svg" viewBox="0 0 100 100" aria-hidden="true">/);
+        assert.ok(html.includes(`<img class="pet-img pet-img-main" src="/static/pets/${id}/${mood}.webp"`));
+        const blinkPath = `<img class="pet-img pet-img-blink" src="/static/pets/${id}/blink.webp"`;
+        assert.equal(html.includes(blinkPath), mood === 'idle' && hasBlink);
+        assert.doesNotMatch(html, /(?:https?:)?\/\//);
+        const defs = [...html.matchAll(/<(?:linearGradient|radialGradient) id="([^"]+)"/g)].map(([, defId]) => defId);
+        assert.ok(defs.length > 0);
+        for (const defId of defs) {
+            assert.ok(defId.startsWith(prefix + '-'));
+            assert.ok(!seen.has(defId));
+            seen.add(defId);
+        }
+        for (const [, definition] of html.matchAll(/url\(#([^)]+)\)/g)) assert.ok(defs.includes(definition));
+        if (mood === 'full') assert.match(html, /pet-fist-group/);
+        if (mood === 'pass') {
+            for (const part of ['pet-pass-fx', 'pet-dust-left', 'pet-dust-right', 'pet-note-1', 'pet-note-2']) {
+                assert.ok(html.includes(part));
+            }
+        }
+        if (mood === 'degraded') {
+            assert.ok(html.includes('class="pet-derp-eyes"'));
+            assert.ok(html.includes(`class="pet-mouth-drool" cx="${mx}" cy="${my}"`));
+            assert.ok(html.includes(`transform="translate(${mx} ${my + 12})" style="--pet-drop-distance:${93 - (my + 12)}px"`));
+            assert.ok(html.includes(`transform="translate(${mx} 95)"`));
+            for (const part of ['pet-drool-strand', 'pet-drool-drop-1', 'pet-drool-drop-2', 'pet-drool-puddle', 'pet-soul',
+                'pet-dizzy-stars']) {
+                assert.ok(html.includes(part));
+            }
+        }
+    }
+}
+const alternate = pet.renderPetSvg('codex', 'idle', {idPrefix: 'alternate'});
+assert.match(alternate, /data-render-id="alternate"/);
+assert.match(alternate, /<linearGradient id="alternate-codex-fx"/);
+assert.equal(
+    pet.renderPetSvg('constructor', 'constructor', {idPrefix: 'fallback'}),
+    pet.renderPetSvg('codex', 'idle', {idPrefix: 'fallback'}),
+);
+assert.notEqual(pet.renderPetSvg('codex'), pet.renderPetSvg('codex'));
+assert.equal(pet.resolvePetCharacter({pet_follow_agent: true}, 'gemini_cli'), 'gemini');
+assert.equal(pet.resolvePetCharacter({pet_follow_agent: true}, 'claude_code'), 'claude');
+assert.equal(pet.resolvePetCharacter({pet_follow_agent: true, pet_character: 'claude'}, 'openai_api'), 'claude');
+assert.equal(pet.resolvePetCharacter({pet_character: 'constructor'}, 'unknown'), 'codex');
+
+const verdict = (sanity_score, weighted_score, attribution_code = 'HEALTHY', applied_standard) =>
+    pet.classifyRunVerdict({
+        status: 'completed',
+        sanity_result: {sanity_score, grade: 'A', attribution_code, applied_standard},
+        benchmark_report: { weighted_score },
+        network_report: { ip_composite_score: 91 },
+    });
+assert.equal(verdict(96.4, 92).mood, 'full');
+assert.equal(verdict(85, 88, 'HEALTHY', {correctness_full: 88}).mood, 'full');
+assert.equal(verdict(82, 75).mood, 'pass');
+assert.equal(verdict(74, 72, 'HEALTHY', {correctness_pass: 72}).mood, 'pass');
+assert.equal(verdict(48.2, 49).mood, 'degraded');
+assert.equal(verdict(97, 99, 'SESSION_POISONING_SUSPECTED').mood, 'degraded');
+assert.equal(verdict(96, 93, 'GATEWAY_THROTTLED_OR_BLOCKED').mood, 'error');
+assert.equal(pet.classifyRunVerdict({status: 'cancelled'}).mood, 'error');
+for (const [score, mood] of [[85, 'full'], [84.99, 'pass'], [65, 'pass'], [64.99, 'degraded']]) {
+    const record = pet.classifyRunVerdict({ip_composite_score: score});
+    assert.equal(record.mood, mood);
+    assert.equal(record.score, score);
+    assert.equal(record.ipScore, score);
+}
+assert.match(pet.buildSpeechLine('codex', 'full', verdict(96.4, 92)), /96\.4/);
+assert.doesNotMatch(pet.buildSpeechLine('claude', 'degraded', {score: null}), /\{score\}|NaN| 分/);
+assert.notEqual(pet.buildSpeechLine('codex', 'greeting', null, 0), pet.buildSpeechLine('codex', 'greeting', null, 1));
+assert.notEqual(pet.buildSpeechLine('gemini', 'chatter', null, 0), pet.buildSpeechLine('gemini', 'chatter', null, 1));
+assert.notEqual(pet.buildSpeechLine('claude', 'interact', null, 0), pet.buildSpeechLine('claude', 'interact', null, 1));
+assert.equal(pet.PET_CHARACTERS.gemini.derpEyes.left.iris, '#D24491');
+assert.equal(pet.PET_CHARACTERS.gemini.derpEyes.right.iris, '#E09628');
+assert.notEqual(pet.PET_CHARACTERS.gemini.derpEyes.left.iris, pet.PET_CHARACTERS.gemini.derpEyes.right.iris);
+"""
+    subprocess.run(["node", "-e", script], cwd=ROOT, check=True, timeout=15)
+
+
+def test_pet_webp_assets_are_served_and_transparency_key_safe(client, tmp_path) -> None:
+    root = ROOT / "static" / "pets"
+    ids = ("codex", "gemini", "claude")
+    poses = (
+        "idle", "chat", "running", "thinking", "dragging", "full", "pass", "degraded", "error",
+        "stretch", "yawn", "hum", "pat", "edge_left", "edge_left_peek", "edge_right", "edge_right_peek",
+    )
+    expected = {root / pet / f"{pose}.webp" for pet in ids for pose in poses}
+    expected.update(root / pet / "blink.webp" for pet in ("codex", "claude"))
+    assert len(expected) == 53
+    assert {path for pet in ids for path in (root / pet).glob("*.webp")} == expected
+
+    license_file = root / "LICENSE.md"
+    license_response = client.get("/static/pets/LICENSE.md")
+    assert license_file.is_file()
+    assert license_response.status_code == 200
+    assert license_response.content == license_file.read_bytes()
+
+    try:
+        from PIL import Image
+    except ModuleNotFoundError:
+        # macOS ImageIO can decode WebP when Pillow is unavailable (including Python 3.15).
+        Image = None
+        sips = shutil.which("sips")
+        assert sips, "Install Pillow with WebP support to check sprite pixels on this platform"
+
+    for path in sorted(expected):
+        response = client.get(f"/static/pets/{path.relative_to(root).as_posix()}")
+        assert response.status_code == 200, path
+        assert response.headers["content-type"] == "image/webp", path
+        assert response.content == path.read_bytes(), path
+        if Image is not None:
+            with Image.open(BytesIO(response.content)) as sprite:
+                assert sprite.format == "WEBP" and sprite.mode == "RGBA", path
+                assert sprite.size == (384, 384), path
+                pixels = sprite.tobytes()
+            key = (255, 0, 0)
+        else:
+            bmp = tmp_path / "sprite.bmp"
+            subprocess.run([sips, "-s", "format", "bmp", str(path), "--out", str(bmp)],
+                           check=True, capture_output=True, timeout=10)
+            data = bmp.read_bytes()
+            assert data[:2] == b"BM", path
+            offset, header_size, width, height, planes, depth, compression = struct.unpack_from("<IIiiHHI", data, 10)
+            masks = struct.unpack_from("<4I", data, 54)
+            assert (width, abs(height), planes, depth) == (384, 384, 1, 32), path
+            assert header_size >= 56 and compression == 3, path
+            assert masks == (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000), path
+            pixels = data[offset:offset + width * abs(height) * 4]
+            assert len(pixels) == width * abs(height) * 4, path
+            key = (0, 0, 255)  # BMP stores BGRA in this layout.
+        assert 0 in pixels[3::4] and 255 in pixels[3::4], path
+        assert not any(a and (c1, c2, c3) == key for c1, c2, c3, a in struct.iter_unpack("4B", pixels)), path
+        if path.stem.startswith("edge_"):
+            column = 0 if path.stem.startswith("edge_left") else 383
+            assert 255 in pixels[4 * column + 3::384 * 4], path
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_canvas_animator_physics_and_pose_continuity() -> None:
+    script = r"""
+const assert = require('node:assert/strict');
+const loaded = new Set();
+global.devicePixelRatio = 4;
+global.Image = class {
+    set src(url) { this.url = url; loaded.add(url); queueMicrotask(() => this.onload()); }
+    async decode() {}
+};
+let requests = 0;
+global.requestAnimationFrame = () => ++requests;
+global.cancelAnimationFrame = () => {};
+const api = require('./static/pet-animator.js');
+
+(async () => {
+    const { springStep, computeTransitionBlend, stepDroolPhysics, computeDoubleJumpArc, drawDeformedSprite } = api;
+    const initial = {value: 0, velocity: 0};
+    assert.deepEqual(springStep(initial, 1, 100, 20, 10), springStep(initial, 1, 100, 20, .05));
+    let spring = initial;
+    for (let i = 0; i < 60; i++) {
+        const next = springStep(spring, 1, 100, 20, 1 / 60);
+        assert.ok(next.value >= spring.value && next.value <= 1);
+        spring = next;
+    }
+    assert.ok(spring.value > .999);
+    assert.equal(computeTransitionBlend(.22 * .30), 0);
+    assert.ok(Math.abs(computeTransitionBlend(.22 * .525) - .5) < .001);
+    assert.equal(computeTransitionBlend(.22 * .75), 1);
+    assert.ok(computeTransitionBlend(.04, .22, true) > 0);
+    assert.ok(Math.abs(computeDoubleJumpArc(.525, 100) + 14) < 1e-9);
+    assert.ok(Math.abs(computeDoubleJumpArc(1.565, 100) + 18) < 1e-9);
+    for (const t of [0, .90, 1.00, 2.05, 2.60]) assert.equal(computeDoubleJumpArc(t), 0);
+
+    let water = {drops: [], ripples: [], spawnIn: .62};
+    const geometry = {x: 32, y: 46, floor: 94, gravity: 400};
+    for (let i = 0; i < 36; i++) water = stepDroolPhysics(water, 1 / 60, geometry);
+    assert.equal(water.drops.length, 0);
+    for (let i = 0; i < 2; i++) water = stepDroolPhysics(water, 1 / 60, geometry);
+    assert.equal(water.drops.length, 1);
+    assert.equal(water.drops[0].vy, 12);
+    water = stepDroolPhysics(water, 1 / 60, geometry);
+    assert.ok(water.drops[0].vy > 12);
+    for (let i = 0; i < 35; i++) water = stepDroolPhysics(water, 1 / 60, geometry);
+    assert.equal(water.ripples.length, 1);
+    assert.equal(water.ripples[0].x, 32);
+    assert.equal(water.ripples[0].y, 94);
+    for (let i = 0; i < 45; i++) water = stepDroolPhysics(water, 1 / 60, {...geometry, x: 40});
+    assert.ok(water.ripples.every(({x}) => x !== 32));
+
+    const calls = [];
+    const ctx = new Proxy({
+        drawImage(...args) { calls.push(args); },
+        createLinearGradient: () => ({addColorStop() {}}),
+        createRadialGradient: () => ({addColorStop() {}}),
+    }, { get: (target, name) => target[name] ?? (() => {}) });
+    const mesh = {
+        size: 100, scaleX: 1.08, scaleY: 1.1, time: 1, pointerX: .3, pointerY: .1, headLag: .05, wave: 1,
+        edgeSide: 'right', edgeWeight: 1, lean: .05, flying: false,
+    };
+    drawDeformedSprite(ctx, {}, mesh);
+    assert.equal(calls.length, 24);
+    for (const [, , , sourceWidth, sourceHeight, x, , width] of calls) {
+        assert.equal(sourceWidth, 384);
+        assert.ok(sourceHeight === 16 || sourceHeight === 16.6);
+        assert.ok(Math.abs(x + width - 100) < 1e-9);
+    }
+
+    const offscreen = () => ({getContext: () => ctx});
+    const canvas = {clientWidth: 176, clientHeight: 178, ownerDocument: {createElement: offscreen}, getContext: () => ctx};
+    const animator = new api.PetCanvasAnimator(canvas, {active: false, characterId: 'codex'});
+    await Promise.all(['codex', 'claude', 'gemini'].map(api.preloadCharacter));
+    assert.equal(loaded.size, 53);
+    animator.draw();
+    assert.equal(canvas.width, 440);
+    assert.equal(canvas.height, 445);
+    assert.match(animator.currentSprite().url, /idle\.webp$/);
+
+    const before = animator.rig.scaleY;
+    animator.setState({pose: 'full'});
+    assert.equal(animator.rig.scaleY, before);
+    animator.advance(.05);
+    assert.match(animator.currentSprite().url, /idle\.webp$/);
+    assert.ok(animator.rig.scaleY.value < 1);
+    animator.advance(.05);
+    assert.equal(animator.currentSprite(), animator.blendCanvas);
+    const interrupted = animator.rig.scaleY.value;
+    animator.setState({pose: 'pass'});
+    assert.equal(animator.rig.scaleY.value, interrupted);
+    assert.notEqual(animator.currentSprite(), animator.image);
+    for (let i = 0; i < 50; i++) animator.advance(1 / 60);
+    assert.match(animator.currentSprite().url, /pass\.webp$/);
+    assert.ok(animator.rig.offsetY.value < 0);
+    for (let i = 0; i < 25; i++) animator.advance(1 / 60);
+    assert.ok(animator.rig.offsetY.value < 0);
+
+    animator.setState({pose: 'walk', walkFacing: 'left'});
+    animator.advance(1 / 60);
+    assert.ok(animator.rig.flipX.value > 0 && animator.rig.flipX.value < 1);
+    for (let i = 0; i < 20; i++) animator.advance(1 / 60);
+    assert.ok(animator.rig.flipX.value < -.95);
+    animator.setState({pose: 'edge_left', edgeSide: 'left'});
+    animator.advance(.05);
+    const anchor = animator.edgeAnchor();
+    assert.ok(anchor < 0 && anchor > -1);
+    animator.setState({pose: 'edge_left_peek'});
+    assert.equal(animator.edgeAnchor(), anchor);
+    animator.setState({pose: 'dragging', edgeSide: null, dragVelX: 1400, dragVelY: -200});
+    for (let i = 0; i < 5; i++) animator.advance(1 / 60);
+    assert.ok(animator.rig.tilt.value < 0 && animator.rig.tilt.value > -.28);
+
+    animator.setState({pose: 'degraded'});
+    for (let i = 0; i < 65; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.ok(animator.drool.drops.length || animator.drool.ripples.length);
+    animator.setState({characterId: 'gemini', pose: 'gemini_levitate'});
+    for (let i = 0; i < 35; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.ok(animator.rig.offsetY.value < -0.05);
+    assert.ok(animator.rig.shadowScale.value < 0.9);
+    for (const [charId, pose] of [['codex', 'codex_outline'], ['codex', 'codex_slacking'], ['claude', 'claude_clawd'], ['gemini', 'gemini_banana']]) {
+        animator.setState({characterId: charId, pose});
+        animator.advance(1 / 60);
+        animator.draw();
+    }
+    animator.setReducedMotion(true);
+    animator.advance(.05);
+    animator.draw();
+    assert.deepEqual(animator.drool.drops, []);
+    animator.setActive(true);
+    for (let i = 0; i < 16; i++) animator.onFrame(1000 + i * 17);
+    assert.equal(animator.frame, null);
+    animator.destroy();
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run(["node", "-e", script], cwd=ROOT, check=True, timeout=15)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_companion_interaction_and_sprite_lifecycle() -> None:
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+let tick = 0, nextId = 0;
+const timers = new Map();
+const addTimer = (callback, delay, repeat = 0) => {
+    const id = ++nextId;
+    timers.set(id, {callback, at: tick + delay, repeat});
+    return id;
+};
+global.setTimeout = addTimer;
+global.setInterval = (fn, delay) => addTimer(fn, delay, delay);
+global.clearTimeout = global.clearInterval = (id) => timers.delete(id);
+global.requestAnimationFrame = (fn) => addTimer(() => fn(tick), 16);
+global.cancelAnimationFrame = global.clearTimeout;
+const origin = Date.now();
+Date.now = () => origin + tick;
+Math.random = () => .5;
+Object.defineProperty(global, 'performance', {value: {now: () => tick}});
+global.matchMedia = () => Object.assign(new EventTarget(), {matches: false});
+let focused = true, component, factory;
+let verified = false;
+process.once('beforeExit', () => {
+    if (!process.exitCode) assert.equal(verified, true, 'smoke test reached its final assertion');
+});
+const watchers = [];
+const settle = async () => {
+    for (;;) {
+        await new Promise(setImmediate);
+        let notified = false;
+        for (const watcher of watchers) {
+            const value = component[watcher.key];
+            if (value === watcher.value) continue;
+            const prior = watcher.value;
+            watcher.value = value;
+            watcher.fn(value, prior);
+            notified = true;
+        }
+        if (!notified) return;
+    }
+};
+const advance = async (ms) => {
+    const end = tick + ms;
+    for (;;) {
+        const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next || next[1].at > end) break;
+        const [id, timer] = next;
+        tick = timer.at;
+        if (timer.repeat) timer.at += timer.repeat;
+        else timers.delete(id);
+        timer.callback();
+        await settle();
+    }
+    tick = end;
+    await settle();
+};
+
+const bounds = {ok: true, x: 97, y: 250, width: 452, height: 446, screen_width: 1000, screen_height: 800};
+const moves = [];
+const expanded = [];
+const hitRects = [];
+let mainOpened = 0, dragOrigin;
+let animationState, animatorStopped, velocity;
+const rectangles = {
+    '.pet-stage': {x: 0, y: 248, width: 176, height: 198},
+    '.floating-pill': {x: 88, y: 364, width: 268, height: 56},
+    '.panel': {x: 106, y: 15, width: 338, height: 326},
+    '.disabled-mode': {x: 255, y: 380, width: 180, height: 42},
+};
+global.window = Object.assign(new EventTarget(), {pywebview: {api: {
+    get_desktop_status: async () => ({companion_visible: true}),
+    get_companion_bounds: async () => ({...bounds}),
+    move_companion_to: async (x, y, flush) => {
+        moves.push({x, y, flush});
+        bounds.x = x;
+        bounds.y = y;
+        return {ok: true, x, y};
+    },
+    set_companion_expanded: (...args) => { expanded.push(args); },
+    set_hit_rects: async (rects) => { hitRects.push(rects); },
+    open_main_window: async () => { mainOpened++; },
+    begin_drag: async () => (dragOrigin = {...bounds}),
+    drag_to_offset: async (dx, dy) => {
+        bounds.x = Math.max(8, Math.min(540, dragOrigin.x + dx));
+        bounds.y = dragOrigin.y + dy;
+        return {ok: true, x: bounds.x, y: bounds.y};
+    },
+    end_drag: async () => ({ok: true}),
+}}});
+global.document = Object.assign(new EventTarget(), {
+    hasFocus: () => focused,
+    activeElement: null,
+    documentElement: {dataset: {}},
+    body: {classList: {toggle() {}}, style: {setProperty() {}}},
+});
+window.SanityPetAnimator = { PetCanvasAnimator: class {
+    setActive() {}
+    setState(state) { animationState = state; }
+    setPointer() {}
+    setDragVelocity(x, y) { velocity = [x, y]; }
+    destroy() { animatorStopped = true; }
+}};
+global.Alpine = {data: (name, register) => {
+    assert.equal(name, 'sanityCompanion');
+    factory = register;
+}};
+require('./static/pet-art.js');
+require('./static/companion.js');
+document.dispatchEvent(new Event('alpine:init'));
+component = factory();
+component.$watch = (key, fn) => watchers.push({key, fn, value: component[key]});
+component.$nextTick = (fn) => queueMicrotask(fn);
+component.$refs = {petCanvas: {}};
+component.$root = {querySelector: (name) => ({
+    getBoundingClientRect: () => name === '.pet-stage' && component.bubbleSide === 'right'
+        ? {...rectangles[name], x: 276} : rectangles[name],
+})};
+component.loadInitialState = () => {};
+const panel = {closest: () => true};
+const backdrop = {closest: () => null};
+const loseFocus = () => {
+    focused = false;
+    window.dispatchEvent(new Event('blur'));
+};
+
+(async () => {
+    const html = fs.readFileSync('static/companion.html', 'utf8');
+    assert.match(html, /<canvas class="pet-canvas"/);
+    assert.doesNotMatch(html, /@dblclick|pet-a"|pet-b"/);
+    component.init();
+    await settle();
+    assert.equal(animationState.pose, 'idle');
+    assert.deepEqual(hitRects.at(-1), [[0, 248, 176, 198]]);
+
+    const target = {
+        setPointerCapture() {}, hasPointerCapture: () => true, releasePointerCapture() {},
+        getBoundingClientRect: () => ({left: 0, top: 0, width: 176, height: 198}),
+    };
+    const pointerEvent = {button: 0, isPrimary: true, pointerType: 'mouse', currentTarget: target,
+        pointerId: 1, screenX: 500, screenY: 450, clientX: 40, clientY: 30, timeStamp: tick};
+    const click = () => {
+        component.pointerDown(pointerEvent);
+        component.pointerUp(pointerEvent);
+    };
+    click();
+    assert.equal(component.view, 'chat');
+    await settle();
+    assert.equal(animationState.pose, 'chat');
+    assert.deepEqual(hitRects.at(-1), [[0, 248, 176, 198], [106, 15, 338, 326]]);
+    click();
+    await settle();
+    assert.equal(mainOpened, 1);
+    await component.refreshDesktop();
+
+    component.setView('chat');
+    component.backdropPointerDown({target: panel});
+    assert.equal(component.view, 'chat');
+    component.backdropPointerDown({target: backdrop});
+    assert.equal(component.view, 'collapsed');
+    await settle();
+    assert.equal(animationState.pose, 'idle');
+    assert.deepEqual(hitRects.at(-1), [[0, 248, 176, 198]]);
+
+    component.setView('chat');
+    document.activeElement = {tagName: 'SELECT'};
+    loseFocus();
+    await advance(150);
+    assert.equal(component.view, 'chat');
+    document.activeElement = null;
+    const down = new Event('mousedown');
+    Object.defineProperty(down, 'target', {value: panel});
+    document.dispatchEvent(down);
+    loseFocus();
+    await advance(150);
+    assert.equal(component.view, 'chat');
+    await advance(700);
+    component.pending = 'run';
+    await settle();
+    loseFocus();
+    await advance(150);
+    assert.equal(component.view, 'chat');
+    await advance(4650);
+    assert.equal(component.runPoseAlt, true);
+    await advance(32);
+    assert.equal(animationState.pose, 'thinking');
+    component.pending = '';
+    loseFocus();
+    focused = true;
+    await advance(150);
+    assert.equal(component.view, 'chat');
+    loseFocus();
+    await advance(150);
+    assert.equal(component.view, 'collapsed');
+
+    focused = true;
+    component.showVerdict({ip_composite_score: 92}, 'codex', null);
+    loseFocus();
+    await advance(150);
+    assert.equal(component.view, 'result');
+    await advance(4000);
+    loseFocus();
+    await advance(150);
+    assert.equal(component.view, 'collapsed');
+    await advance(35000);
+    assert.equal(component.edgeState, 'none');
+    await advance(9999);
+    assert.equal(component.edgeState, 'none');
+    await advance(1);
+    assert.equal(component.edgeState, 'walking');
+    await component.leaveEdgeCling();
+
+    focused = true;
+    component.setView('chat');
+    await advance(17000);
+    component.panelActivity();
+    await advance(17999);
+    assert.equal(component.view, 'chat');
+    await advance(1);
+    assert.equal(component.view, 'collapsed');
+    component.lastVerdict = null;
+    await settle();
+    await advance(4046);
+    component.petPointerEnter(pointerEvent);
+    await advance(420);
+    assert.equal(component.patting, true);
+    await advance(16);
+    assert.equal(animationState.pose, 'pat');
+    await advance(1600);
+    assert.equal(component.patting, false);
+    component.petPointerLeave();
+    await advance(13500 - 4046 - 420 - 16 - 1600);
+    assert.equal(component.idleAction, 'yawn');
+    await advance(3700);
+    assert.equal(component.idleAction, null);
+
+    const untilEdge = component.lastActiveAt - Date.now() + 35000;
+    await advance(untilEdge);
+    assert.equal(component.edgeState, 'walking');
+    assert.equal(component.walkFacing, 'left');
+    await advance(1100);
+    assert.equal(component.edgeState, 'clinging');
+    assert.equal(animationState.pose, 'edge_left');
+    assert.equal(bounds.x, 0);
+    assert.ok(moves.length > 10);
+    assert.ok(moves.every(({flush}) => flush));
+    component.petPointerEnter(pointerEvent);
+    await settle();
+    await advance(160);
+    assert.equal(animationState.pose, 'edge_left_peek');
+    component.petPointerLeave();
+    await settle();
+    await advance(12000);
+    assert.equal(component.edgePeeking, true);
+    await advance(2600);
+    assert.equal(component.edgePeeking, false);
+    const opened = component.toggleBubble();
+    assert.equal(component.view, 'chat');
+    await settle();
+    await advance(240);
+    await opened;
+    assert.equal(component.edgeState, 'none');
+    assert.equal(bounds.x, 28);
+    assert.equal(component.view, 'chat');
+    assert.deepEqual(expanded.at(-1), ['chat', null, null, 'left']);
+
+    component.collapse();
+    bounds.x = 500;
+    component.pointerDown({...pointerEvent, timeStamp: tick});
+    component.pointerMove({...pointerEvent, screenX: 550, timeStamp: tick + 40});
+    assert.deepEqual(velocity, [1250, 0]);
+    component.pointerUp(pointerEvent);
+    await settle();
+    await advance(160);
+    assert.equal(component.edgeSide, 'right');
+    assert.equal(component.edgeState, 'clinging');
+    assert.equal(bounds.x, 548);
+
+    component.trackRun('r1', undefined, {agent_id: 'codex', codex_model: 'test'});
+    await settle();
+    await advance(240);
+    assert.equal(component.edgeState, 'none');
+    assert.equal(bounds.x, 520);
+    assert.equal(animationState.pose, 'running');
+
+    component.activeRunId = null;
+    await settle();
+    await component.enterEdgeCling('right', bounds.y);
+    await advance(160);
+    component.showVerdict({ip_composite_score: 93}, 'codex', null);
+    assert.equal(component.view, 'collapsed');
+    await settle();
+    await advance(240);
+    assert.equal(bounds.x, 520);
+    assert.equal(component.view, 'result');
+    assert.equal(animationState.pose, 'full');
+    assert.deepEqual(expanded.at(-1), ['result', null, null, 'right']);
+
+    component.applyConfig({pet_character: 'gemini'});
+    await settle();
+    await advance(160);
+    assert.equal(animationState.characterId, 'gemini');
+    component.collapse();
+    component.lastVerdict = null;
+    component.applyConfig({pet_edge_cling_enabled: false, pet_edge_cling_delay_sec: 15});
+    await settle();
+    await advance(25000);
+    assert.equal(component.edgeState, 'none');
+    component.triggerSignatureInteract();
+    await settle();
+    assert.ok(component.interactPose && component.chatterLine);
+    await advance(4300);
+    assert.equal(component.interactPose, null);
+    assert.equal(component.chatterLine, '');
+    component.setView('result');
+    await settle();
+    component.applyConfig({companion_mode: 'floating'});
+    await settle();
+    assert.deepEqual(hitRects.at(-1), [[88, 364, 268, 56], [106, 15, 338, 326]]);
+    component.applyConfig({companion_mode: 'off'});
+    await settle();
+    assert.deepEqual(hitRects.at(-1), [[255, 380, 180, 42]]);
+
+    component.destroy();
+    await settle();
+    assert.equal(timers.size, 0);
+    assert.equal(animatorStopped, true);
+    verified = true;
+})().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+});
+"""
+    subprocess.run(["node", "-e", script], cwd=ROOT, check=True, timeout=15)

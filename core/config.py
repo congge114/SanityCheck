@@ -19,6 +19,13 @@ class AppSettings(BaseModel):
     codex_model: str | None = None
     notifications_enabled: bool = True
     theme: Literal["light", "dark", "system"] = "light"
+    companion_mode: Literal["pet", "floating", "off"] = "pet"
+    pet_character: Literal["codex", "gemini", "claude"] = "codex"
+    pet_follow_agent: bool = False
+    pet_size: Literal["sm", "md", "lg"] = "md"
+    companion_on_top: bool = True
+    pet_edge_cling_enabled: bool = True
+    pet_edge_cling_delay_sec: int = Field(default=35, ge=10, le=600)
     case_timeout_multiplier: float = Field(default=1.0, ge=0.5, le=4.0)
     sniffer_upstream_url: str = "https://api.openai.com/v1"
     sniffer_port: int = Field(default=18921, ge=1, le=65535)

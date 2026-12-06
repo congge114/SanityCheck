@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.0-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.3-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-396%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-639%20Passed-10B981"/>
 </p>
 
 ---
@@ -77,9 +77,11 @@ Evaluated locally by five deterministic validators by default; when the optional
 - **Metadata-Only Auth Cache Inspection & Atomic Reset**: Detects `SESSION_POISONING_SUSPECTED` on repeated same-model low scores and offers one-click `O_NOFOLLOW | O_EXCL` + `0o600` + `fsync` backup and reset without ever reading token contents.
 - **Optional Hybrid LLM Judge, Cross-Run Comparison & Local Sniffer**: Compare 2–4 historical runs side by side or optionally enable the loopback-only (`127.0.0.1`) zero-MITM-cert SSE latency sniffer (off by default).
 
-### 7. Native Desktop App & 100% Offline Frontend
-- **Linear sidebar × Apple Liquid Glass** workspace with bespoke Apple minimalist pulse-check icons (`.icns` / `.ico` / `favicon.png`).
-- Chart.js 4.4.9 and Alpine.js 3.14.9 are vendored locally under `static/vendor/` with pinned SHA-384 hashes—**zero external CDN dependency**. Wrapped with `pywebview` (macOS WKWebView / Windows Edge WebView2), no console window, ~25 MB packaged bundle.
+### 7. Desktop Companion (Codex-chan / Gemini-chan / Claude-chan) & Apple HIG Liquid Glass UI
+- **Native Dual-Window Companion**: Closing the main window leaves an interactive anime desktop pet or translucent Liquid Glass floating pill on screen for instant one-click checks—built on a zero-flash fixed transparent frameless canvas with native 30Hz macOS click-through.
+- **60fps Elastic-Mesh Animator & Persona Idle Interactions**: Powered by 53 Retina WebP sprites (CC BY-NC-SA 4.0, see `static/pets/LICENSE.md`) and a 24-slice elastic deformation rig, featuring full-power fist sparkles, double-jump celebration, cross-eyed drooling degradation, 9 character-specific idle animations (including anti-gravity levitation, Nano Banana brush, and pixel Clawd companion), multi-line chatter pools, right-click Easter eggs, and configurable Edge-Cling wall-peeking timer.
+- **Apple HIG Visual Hierarchy & 6-Tab Settings Center**: Unified Apple System Blue accent and WCAG AA contrast across dashboard, charts, and companion, with `⌘,` / `Ctrl+,` Settings Center, live 60fps companion preview stage, and full reduced-transparency / high-contrast / reduced-motion fallbacks.
+- Chart.js 4.4.9 and Alpine.js 3.14.9 are vendored locally under `static/vendor/` with pinned SHA-384 hashes—**zero external CDN dependency**. Wrapped with `pywebview` (macOS WKWebView / Windows Edge WebView2), no console window, ~27 MB packaged bundle.
 
 ---
 
