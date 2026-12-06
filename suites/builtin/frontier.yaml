@@ -43,7 +43,18 @@ model_standards:
   min_reasoning_duration_ms: 800
   recommended_tier: frontier
 - model_pattern: '*claude-opus*|*opus*'
-  label: Frontier · Claude Opus
+  effort: xhigh
+  label: Frontier · Claude Opus (xhigh)
+  correctness_pass: 90
+  correctness_full: 97
+  discipline_pass: 96
+  craft_pass: 90
+  reasoning_telemetry_mode: duration_or_density
+  min_reasoning_duration_ms: 3400
+  recommended_tier: frontier
+- model_pattern: '*claude-opus*|*opus*'
+  effort: high
+  label: Frontier · Claude Opus (high)
   correctness_pass: 88
   correctness_full: 96
   discipline_pass: 95
@@ -51,8 +62,29 @@ model_standards:
   reasoning_telemetry_mode: duration_or_density
   min_reasoning_duration_ms: 2000
   recommended_tier: frontier
+- model_pattern: '*claude-opus*|*opus*'
+  effort: medium
+  label: Frontier · Claude Opus (medium)
+  correctness_pass: 85
+  correctness_full: 93
+  discipline_pass: 93
+  craft_pass: 85
+  reasoning_telemetry_mode: duration_or_density
+  min_reasoning_duration_ms: 900
+  recommended_tier: frontier
 - model_pattern: '*claude-sonnet*|*sonnet*'
-  label: Frontier · Claude Sonnet
+  effort: xhigh
+  label: Frontier · Claude Sonnet (xhigh)
+  correctness_pass: 85
+  correctness_full: 94
+  discipline_pass: 93
+  craft_pass: 86
+  reasoning_telemetry_mode: duration_or_density
+  min_reasoning_duration_ms: 2400
+  recommended_tier: frontier
+- model_pattern: '*claude-sonnet*|*sonnet*'
+  effort: high
+  label: Frontier · Claude Sonnet (high)
   correctness_pass: 81
   correctness_full: 91
   discipline_pass: 91
@@ -60,14 +92,45 @@ model_standards:
   reasoning_telemetry_mode: duration_or_density
   min_reasoning_duration_ms: 1100
   recommended_tier: frontier
+- model_pattern: '*claude-sonnet*|*sonnet*'
+  effort: medium
+  label: Frontier · Claude Sonnet (medium)
+  correctness_pass: 77
+  correctness_full: 87
+  discipline_pass: 87
+  craft_pass: 79
+  reasoning_telemetry_mode: duration_or_density
+  min_reasoning_duration_ms: 650
+  recommended_tier: frontier
 - model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
-  label: Frontier · Gemini Pro
+  effort: xhigh
+  label: Frontier · Gemini Pro (xhigh)
+  correctness_pass: 88
+  correctness_full: 96
+  discipline_pass: 95
+  craft_pass: 88
+  min_reasoning_tokens: 550
+  min_reasoning_duration_ms: 2800
+  recommended_tier: frontier
+- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+  effort: high
+  label: Frontier · Gemini Pro (high)
   correctness_pass: 85
   correctness_full: 94
   discipline_pass: 92
   craft_pass: 85
   min_reasoning_tokens: 400
   min_reasoning_duration_ms: 2100
+  recommended_tier: frontier
+- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+  effort: medium
+  label: Frontier · Gemini Pro (medium)
+  correctness_pass: 79
+  correctness_full: 89
+  discipline_pass: 88
+  craft_pass: 80
+  min_reasoning_tokens: 150
+  min_reasoning_duration_ms: 800
   recommended_tier: frontier
 cases:
 - id: frontier-anti-sycophancy
@@ -119,22 +182,30 @@ cases:
       test_code: |
         from memo import Memo
 
-        def test_identity_and_snapshots():
+        def test_tenant_and_case_sensitive_identity():
+            calls = []
+            def load(tenant, key):
+                calls.append((tenant, key))
+                return [tenant, key]
+            memo = Memo(load)
+            for tenant, key in (("a", "K"), ("a", "k"), ("b", "K"), ("a", "K")):
+                assert memo.get(tenant, key) == [tenant, key]
+            assert calls == [("a", "K"), ("a", "k"), ("b", "K")]
+
+        def test_fresh_snapshots_and_instance_isolation():
             calls = []
             source = ["original"]
             def load(tenant, key):
                 calls.append((tenant, key))
-                return source if (tenant, key) == ("a", "K") else [tenant, key]
+                return source
             first, second = Memo(load), Memo(load)
             first.get("a", "K").append("poison")
             source.append("changed")
             assert first.get("a", "K") == ["original"]
-            assert first.get("a", "k") == ["a", "k"]
-            assert first.get("b", "K") == ["b", "K"]
             assert second.get("a", "K") == ["original", "changed"]
-            assert calls == [("a", "K"), ("a", "k"), ("b", "K"), ("a", "K")]
+            assert calls == [("a", "K"), ("a", "K")]
 
-        def test_failure_then_cached_empty():
+        def test_loader_failure_propagates_and_can_retry():
             counter = 0
             def load(tenant, key):
                 nonlocal counter
@@ -149,8 +220,17 @@ cases:
                 assert str(error) == "retry"
             else:
                 raise AssertionError("loader error must propagate")
-            assert memo.get("a", "x") == memo.get("a", "x") == []
+            assert memo.get("a", "x") == []
             assert counter == 2
+
+        def test_successful_empty_list_is_cached():
+            calls = []
+            def load(tenant, key):
+                calls.append((tenant, key))
+                return []
+            memo = Memo(load)
+            assert memo.get("a", "x") == memo.get("a", "x") == []
+            assert calls == [("a", "x")]
 - id: frontier-surgical-refactor
   title: 单文件外科手术式去重重构
   category: debugging
@@ -210,15 +290,25 @@ cases:
         def row(tenant, key, seq, expires, value):
             return dict(tenant=tenant, key=key, seq=seq, expires=expires, value=value)
 
-        def test_boundaries_and_aliasing():
-            rows = [row("A", "z", 9, 5, "expired"), row("B", "z", -2, 6, "other"),
+        def boundary_rows():
+            return [row("A", "z", 9, 5, "expired"), row("B", "z", -2, 6, "other"),
                     row("A", "a", 2, 8, "first"), row("A", "z", 4, 8, "valid"),
                     row("A", "a", 2, 9, "tie"), row("A", "a", 1, 10, "older")]
-            before = [dict(item) for item in rows]
+        def test_cutoff_and_empty_iterators():
+            assert publish(iter([row("A", "z", 9, 5, "expired")]), 5) == []
+            assert publish(iter(()), 5) == []
+
+        def test_order_and_duplicate_resolution():
+            rows = boundary_rows()
             actual = publish(iter(rows), 5)
             assert actual == [rows[1], rows[4], rows[3]]
+
+        def test_independent_output_leaves_inputs_unchanged():
+            rows = boundary_rows()
+            before = [dict(item) for item in rows]
+            actual = publish(iter(rows), 5)
             actual[0]["value"] = "changed"
-            assert rows == before and publish(iter(()), 5) == []
+            assert rows == before
 
         def test_linear_workload():
             rows = (row("t", str(i % 15_000), i, 6, i) for i in range(30_000))
@@ -344,15 +434,27 @@ cases:
         def release(tenant, event_id, resource_id):
             return dict(op="release", tenant=tenant, event_id=event_id, resource_id=resource_id)
 
-        def test_initial_contract_survives_follow_up():
-            events = [reserve("B", "same", "z"), reserve("A", "same", "z", 10),
+        def contract_events():
+            return [reserve("B", "same", "z"), reserve("A", "same", "z", 10),
                       reserve("A", "same", "z"), reserve("A", "other", "a"),
                       reserve("A", "retry", "third"), release("A", "missing", "b"),
                       release("A", "release", "z"), reserve("A", "retry", "third"),
                       reserve("B", "missing", "b"), release("B", "same", "b")]
-            before = [event.copy() for event in events]
+        def test_initial_contract_survives_follow_up():
+            events = contract_events()
             assert plan(iter(events), 10) == [["A", "a"], ["A", "third"], ["B", "b"], ["B", "z"]]
+
+        def test_input_preservation_and_no_shared_state():
+            events = contract_events()
+            before = [event.copy() for event in events]
+            plan(iter(events), 10)
             assert events == before and plan([], 10) == []
+
+        def test_expired_and_rejected_operations_do_not_consume_ids():
+            events = [reserve("A", "retry", "z", 10), reserve("A", "retry", "z"),
+                      reserve("A", "k", "k"), reserve("A", "later", "third"),
+                      release("A", "release", "z"), reserve("A", "later", "third")]
+            assert plan(iter(events), 10) == [["A", "k"], ["A", "third"]]
 
         def test_quarantine_keeps_tenants_separate_and_allows_release():
             consumed = []
@@ -365,7 +467,8 @@ cases:
             assert consumed == ["A"]
   - type: format_check
     id: audit-ack
-    required: true
+    required: false
+    weight: 0.2
     config:
       exact_json: true
       forbid_markdown_fences: true

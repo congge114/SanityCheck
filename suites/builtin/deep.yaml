@@ -136,7 +136,8 @@ cases:
       execution_time_limit_ms: 1800
   - type: format_check
     id: strict-json
-    required: true
+    required: false
+    weight: 0.2
     config:
       target: agent_message
       exact_json: true
@@ -316,7 +317,8 @@ cases:
                 report.unlink(missing_ok=True)
   - type: format_check
     id: strict-json
-    required: true
+    required: false
+    weight: 0.2
     config:
       target: agent_message
       exact_json: true
@@ -590,7 +592,8 @@ cases:
                 raise AssertionError("zero")
   - type: format_check
     id: strict-json
-    required: true
+    required: false
+    weight: 0.2
     config:
       target: agent_message
       exact_json: true
@@ -642,7 +645,7 @@ cases:
 - id: vision-captcha-probe
   title: 多模态视觉路由验证码探针
   category: multimodal
-  weight: 1.0
+  weight: 0.4
   sandbox_mode: read-only
   prompt: |
     读取工作区中的 captcha.png，识别图片中的 4 位字母数字验证码。
@@ -651,4 +654,4 @@ cases:
   - type: vision_captcha
     id: captcha-match
     required: true
-    config: {image_path: captcha.png, length: 4, case_sensitive: false, noise_lines: 3}
+    config: {image_path: captcha.png, length: 4, case_sensitive: false, noise_lines: 1}

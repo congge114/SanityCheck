@@ -136,7 +136,8 @@ cases:
       execution_time_limit_ms: 1800
   - type: format_check
     id: strict-json
-    required: true
+    required: false
+    weight: 0.2
     config:
       target: agent_message
       exact_json: true
@@ -341,7 +342,8 @@ cases:
                 report.unlink(missing_ok=True)
   - type: format_check
     id: strict-json
-    required: true
+    required: false
+    weight: 0.2
     config:
       target: agent_message
       exact_json: true

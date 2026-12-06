@@ -369,7 +369,8 @@ class AppServices:
                 samples, recent_runs, auth_cache = [], [], None
                 if suite is not None:
                     samples, recent_runs = await asyncio.gather(
-                        self.storage.get_baseline_samples(record.tier, record.codex_model, agent_id=record.agent_id),
+                        self.storage.get_baseline_samples(record.tier, record.codex_model, agent_id=record.agent_id,
+                                                          reasoning_effort=active.reasoning_effort),
                         self.storage.get_recent_completed_runs(codex_model=record.codex_model, agent_id=record.agent_id),
                     )
                     if record.agent_id == "codex":
@@ -676,8 +677,11 @@ async def compare(request: Request, run_ids: Annotated[str, Query(min_length=3, 
 @router.get("/baseline")
 async def baseline(
     request: Request, tier: BenchmarkTier = "standard", model: str | None = None, agent_id: AgentId = "codex",
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
-    samples = await _services(request).storage.get_baseline_samples(tier, model or None, agent_id=agent_id)
+    samples = await _services(request).storage.get_baseline_samples(
+        tier, model or None, agent_id=agent_id, reasoning_effort=reasoning_effort,
+    )
     summary = SanityScorer.summarize_baseline(samples)
     return {"tier": tier, "model": model or None, "agent_id": agent_id, "samples": samples, **summary.model_dump(mode="json")}
 

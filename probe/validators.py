@@ -13,6 +13,7 @@ import unicodedata
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,7 +27,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from core.models import (
-    LlmJudgeValidatorSpec, weighted_validator_score,
+    LlmJudgeValidatorSpec, apply_required_cap, weighted_validator_score,
     AstValidatorSpec, FormatValidatorSpec, SandboxStateValidatorSpec,
     UnitTestValidatorSpec, ValidatorResult, ValidatorSpec, VisionCaptchaValidatorSpec,
 )
@@ -282,16 +283,61 @@ print("SANITYCHECK_TEST_REPORT:" + json.dumps({
 """
 
 
+@lru_cache(maxsize=128)
+def _probe_python_version(candidate: Path) -> tuple[int, int] | None:
+    try:
+        result = subprocess.run(
+            [str(candidate), "-I", "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            timeout=1.5, check=True, encoding="utf-8", **get_subprocess_creation_kwargs(),
+        )
+        major, minor = map(int, result.stdout.split())
+        return major, minor
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _macos_python_directories() -> list[Path]:
+    framework = Path("/Library/Frameworks/Python.framework/Versions")
+    try:
+        versions = sorted(
+            (path for path in framework.iterdir() if re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", path.name)),
+            key=lambda path: tuple(map(int, path.name.split("."))), reverse=True,
+        ) if framework.is_dir() else []
+    except OSError:
+        versions = []
+    home = Path.home()
+    return [
+        *(path / "bin" for path in versions), Path("/opt/homebrew/bin"),
+        Path("/opt/miniconda3/bin"), Path("/opt/anaconda3/bin"),
+        *(home / path for path in ("miniconda3/bin", "anaconda3/bin", "miniforge3/bin", ".pyenv/shims")),
+        Path("/usr/local/bin"),
+    ]
+
+
 def _resolve_unit_python() -> Path:
     executable = Path(sys.executable)
     if not getattr(sys, "frozen", False):
         return executable
-    path = build_augmented_env()["PATH"]
-    for name in ("python3", "python"):
-        if located := shutil.which(name, path=path):
-            candidate = Path(located)
-            if candidate.resolve() != executable.resolve():
-                return candidate
+    delimiter = ";" if is_windows() else os.pathsep
+    directories = build_augmented_env()["PATH"].split(delimiter)
+    if is_macos():
+        directories.extend(str(path) for path in _macos_python_directories() if path.is_dir())
+    seen = {executable.resolve()}
+    fallback = None
+    for directory in dict.fromkeys(filter(None, directories)):
+        for name in ("python3", "python"):
+            if located := shutil.which(name, path=directory):
+                candidate = Path(located)
+                resolved = candidate.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                fallback = fallback or candidate
+                if (_probe_python_version(candidate) or (0, 0)) >= (3, 10):
+                    return candidate
+    if fallback is not None:
+        return fallback
     raise FileNotFoundError("No external Python interpreter found on PATH for unit tests")
 
 
@@ -436,6 +482,7 @@ class FormatCheckValidator(BaseValidator):
         config = self.spec.config
         text = ctx.agent_message if config.target == "agent_message" else _read_file(ctx, config.target)
         violations: list[dict[str, Any]] = []
+        obj = None
         if config.forbid_markdown_fences and re.search(r"```|^[ \t]*~{3,}", text, re.MULTILINE):
             return self.checks_result([{"rule": "markdown_fences", "message": "Markdown fences are forbidden"}], "")
         if config.exact_json or config.json_schema is not None:
@@ -456,7 +503,47 @@ class FormatCheckValidator(BaseValidator):
                                    ("max_lines", len(text.splitlines()), config.max_lines)):
             if limit is not None and count > limit:
                 violations.append({"rule": name, "message": f"{name}: {count} exceeds {limit}"})
+        if (violations and all(item["rule"] == "json_schema" for item in violations)
+                and isinstance(obj, dict) and config.json_schema and config.json_schema.get("type") == "object"):
+            matches = list(_json_const_matches(config.json_schema, obj))
+            if len(matches) >= 2 and (matched := sum(matches)):
+                denominator = len(matches) + len(violations) if matched == len(matches) else len(matches)
+                summary = (
+                    f"JSON matches {matched}/{len(matches)} expected fields ({violations[0]['message']})"
+                    if matched == len(matches) else f"JSON matches {matched}/{len(matches)} expected fields"
+                )
+                return self.result(False, summary,
+                                   score=round(100.0 * matched / denominator, 1), violations=violations)
         return self.checks_result(violations, "Format checks passed")
+
+
+def _strict_json_equal(actual: Any, expected: Any) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _strict_json_equal(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _strict_json_equal(left, right) for left, right in zip(actual, expected)
+        )
+    return actual == expected
+
+
+def _json_const_matches(schema: dict[str, Any], obj: Any) -> Iterator[bool]:
+    properties = schema.get("properties", {})
+    for name, leaf in properties.items():
+        if not isinstance(leaf, dict):
+            continue
+        value = obj.get(name, _MISSING_JSON_FIELD) if isinstance(obj, dict) else _MISSING_JSON_FIELD
+        if leaf.get("properties"):
+            yield from _json_const_matches(leaf, value)
+        elif "const" in leaf:
+            yield _strict_json_equal(value, leaf["const"])
+
+
+_MISSING_JSON_FIELD = object()
 
 
 class VisionCaptchaValidator(BaseValidator):
@@ -628,7 +715,7 @@ async def evaluate_case_validators(
     floor_failed = (weighted_validator_score(deterministic) < 40.0
                     or any(result.required and not result.passed for result in deterministic))
     passed = not (required_failed or floor_failed) and any(result.passed for result in deterministic)
-    return round(min(score, 40.0) if floor_failed or required_failed else score, 1), passed, results
+    return apply_required_cap(score, deterministic, effective), passed, results
 
 
 # Embedded alongside the launcher so the isolated interpreter needs no package imports.

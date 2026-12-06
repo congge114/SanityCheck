@@ -127,8 +127,10 @@ def test_builtin_suites_and_template(tmp_data_dir: Path) -> None:
         assert validator.config.must_match_regex == [r"^\s*406\s*$"]
         assert (validator.config.max_lines, validator.config.max_chars) == (1, 10)
     vision = suites[2].cases[-1]
+    assert vision.weight == 0.4
     assert (vision.id, vision.category, vision.sandbox_mode) == ("vision-captcha-probe", "multimodal", "read-only")
     captcha, = vision.validators
+    assert captcha.config.noise_lines == 1
     assert isinstance(captcha, VisionCaptchaValidatorSpec)
     assert captcha.required and captcha.id == "captcha-match" and captcha.config.image_path == "captcha.png"
     for fmt in ("yaml", "json"):

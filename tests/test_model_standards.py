@@ -209,7 +209,11 @@ def test_codex_max_slug_defaults_to_medium() -> None:
     assert (rule.vendor_family, rule.matched_effort) == ("openai_flagship", "medium")
 
 
-@pytest.mark.parametrize("model", ["gemini-4-neon-high", "gemini-4-hydrogen-xhigh"])
-def test_frontier_gemini_models_match_suite_rule(loader: SuiteLoader, model: str) -> None:
+@pytest.mark.parametrize(("model", "effort", "source"), [
+    ("gemini-4-neon-high", "high", "suite"), ("gemini-4-hydrogen-xhigh", "xhigh", "suite"),
+    ("gemini-4-neon-low", "low", "builtin"),
+])
+def test_frontier_gemini_models_match_suite_rule(loader: SuiteLoader, model: str, effort: str, source: str) -> None:
     _, standard = resolve_model_standard("auto", "gemini_cli", model, None, loader.get_suite("frontier"))
-    assert (standard.source, standard.label) == ("suite", "Frontier · Gemini Pro")
+    assert (standard.source, standard.matched_effort) == (source, effort)
+    assert standard.label == (f"Frontier · Gemini Pro ({effort})" if source == "suite" else "Gemini Pro (low)")

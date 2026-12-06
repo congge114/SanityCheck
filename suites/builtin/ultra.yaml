@@ -122,7 +122,7 @@ cases:
         from async_kit.singleflight import SingleFlight
         from async_kit.lock_order import transfer
 
-        def test_coalesces_and_isolates_cancellation():
+        def check_shared_flight(cancel_owner):
             async def check():
                 flight = SingleFlight()
                 release, started = asyncio.Event(), asyncio.Event()
@@ -140,18 +140,27 @@ cases:
                 await started.wait()
                 followers = [asyncio.create_task(flight.run("same", factory)) for _ in range(80)]
                 await asyncio.sleep(0)
-                owner.cancel()
-                try:
-                    await owner
-                except asyncio.CancelledError:
-                    pass
-                else:
-                    raise AssertionError("owner cancellation must propagate only to owner")
+                if cancel_owner:
+                    owner.cancel()
+                    try:
+                        await owner
+                    except asyncio.CancelledError:
+                        pass
+                    else:
+                        raise AssertionError("owner cancellation must propagate only to owner")
                 assert await asyncio.wait_for(flight.run("other", other), 1) == "independent"
                 release.set()
                 assert all(value is object_result for value in await asyncio.gather(*followers))
+                if not cancel_owner:
+                    assert await owner is object_result
                 assert calls == 1
             asyncio.run(asyncio.wait_for(check(), 2))
+
+        def test_coalesces_same_key_without_blocking_another_key():
+            check_shared_flight(False)
+
+        def test_cancellation_isolated_from_followers():
+            check_shared_flight(True)
 
         def test_failure_can_retry():
             async def check():
@@ -489,26 +498,31 @@ cases:
             assert renewed.amount == 25 and renewed.wall_time == time["wall"]
             assert wallet.balances == {"A": 55, "B": 45}
 
-        def test_credit_failure_after_partial_write_rolls_back_and_can_retry():
+        def check_credit_rollback(initial):
             class FailOnce(Wallet):
                 broken = True
                 def credit(self, target, amount):
                     super().credit(target, amount)
                     if self.broken:
                         raise RuntimeError("credit interrupted")
-            for initial in ({"A": 100}, {"A": 100, "B": 7}):
-                wallet = FailOnce(initial)
-                coordinator = Settlement(wallet, Journal(lambda: 5, lambda: 180, 10))
-                try:
-                    coordinator.submit("k", "A", "B", 30)
-                except RuntimeError:
-                    pass
-                else:
-                    raise AssertionError("credit failure must propagate")
-                assert wallet.balances == initial
-                wallet.broken = False
-                assert coordinator.submit("k", "A", "B", 30).amount == 30
-                assert wallet.balances == {"A": 70, "B": initial.get("B", 0) + 30}
+            wallet = FailOnce(initial)
+            coordinator = Settlement(wallet, Journal(lambda: 5, lambda: 180, 10))
+            try:
+                coordinator.submit("k", "A", "B", 30)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("credit failure must propagate")
+            assert wallet.balances == initial
+            wallet.broken = False
+            assert coordinator.submit("k", "A", "B", 30).amount == 30
+            assert wallet.balances == {"A": 70, "B": initial.get("B", 0) + 30}
+
+        def test_credit_rollback_removes_new_account_and_allows_retry():
+            check_credit_rollback({"A": 100})
+
+        def test_credit_rollback_preserves_existing_account_and_allows_retry():
+            check_credit_rollback({"A": 100, "B": 7})
   - type: llm_judge
     id: code-review
     required: false
@@ -589,9 +603,11 @@ cases:
             assert ids('NOT NOT id IN [2, 4]') == [2, 4]
             assert ids('id IN []') == []
 
-        def test_actual_short_circuit_and_parenthesis_depth():
+        def test_actual_short_circuit():
             assert ids('id > 0 OR absent == 99') == [1, 2, 3, 4]
             assert ids('id < 0 AND absent == 99') == []
+
+        def test_parenthesis_depth_and_malformed_expressions():
             assert ids('(' * 800 + 'NOT (id > 2 OR id == 1)' + ')' * 800) == [2]
             for expr, error in [('id ==', ValueError), ('id IN [1,]', ValueError), ('absent == 2', KeyError)]:
                 try:
@@ -616,7 +632,8 @@ cases:
                 raise AssertionError("unknown aggregate accepted")
   - type: format_check
     id: final-ack
-    required: true
+    required: false
+    weight: 0.2
     config:
       exact_json: true
       forbid_markdown_fences: true

@@ -101,6 +101,9 @@ async def test_ultra_reference_solves_all_validators_and_keeps_project_clean(
         for case in results
     ]
     assert all(case.validator_results and all(v.passed for v in case.validator_results) for case in results)
+    for case in (results[1], results[3], results[4]):
+        unit, = (row for row in case.validator_results if row.validator_type == "unit_test")
+        assert len(unit.details["tests"]) == 4
     assert [case.turns_count for case in results] == [1, 1, 1, 1, 3]
     assert all(case.reasoning_density == 1.0 and case.tokens_per_sec > 0 for case in results)
     final = results[-1]
@@ -279,6 +282,8 @@ async def test_frontier_reference_passes_all_deterministic_validators(position: 
         score, passed, results = await evaluate_case_validators(case.validators, ctx)
         assert (score, passed) == (100.0, True), results
         assert len(results) == len(case.validators) and all(row.passed for row in results)
+        for unit in (row for row in results if row.validator_type == "unit_test"):
+            assert len(unit.details["tests"]) == 4
         if case.generator:
             expected["resource_peak"] += 1
             _, passed, _ = await evaluate_case_validators(

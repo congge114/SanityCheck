@@ -10,12 +10,12 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.0.6`（commit `c335240`，`origin/main` 已同步）
-  - 本地工作区：大号背景水印更换为六瓣花结矢量 SVG（**待 `git commit` / `git push`**）
+  - 最新 Tag：`v3.0.6`（commit `c335240`），最新已推送 commit：`386369c`（六瓣花结背景水印）
+  - 本地工作区：T13 评判标准校准、单测 Python 3.10+ 修复与题库梯度计分优化（**待 `git commit` / `git push`**）
 - **验证基线**：
-  - `pytest -q`：**450 passed**
+  - `pytest -q`：**463 passed**
   - `scripts/build_app.py --check`：**6/6 PASS**
-  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含六瓣花结背景水印）
+  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T13 全部改动）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -58,13 +58,35 @@
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
 ### P2 · 待提交/推送改动
-- 本次背景水印更换（`static/index.html`、`static/styles.css`、`CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`。
+- 本次 **T13** 评判标准与题库校准改动（14 个核心/题库/测试文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议顺手打 `v3.0.7` Tag）。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地工作区，待 commit / push）
+### [Unreleased] — 2026-12-06（本地工作区 · T13，待 commit / push）
+**主题：评判标准校准、macOS 打包版 Python 3.10+ 修复与题库梯度计分优化**
+
+- **消除 `reasoning_bypass_warning` 误杀与 78 分硬封顶**（`core/scorer.py`）：
+  - `_check_reasoning_bypass` 仅在显式高强度（`high`/`xhigh`/`max`/`ultra`）启用，不再把 `medium` 档位强行当高强度检查；豁免静态微题（`warehouse-balance`、`lite-order-total`、`state-aliasing-micro`），且要求 ≥50% 的可评推理题同时缺失思考遥测才触发，杜绝单题偶发缺失一票否决整场。
+  - 当正确率已达标（`objective >= correctness_pass`）但 CLI 未回传思考遥测时，不再扣除 12 分或硬封顶 78 分，`推理深度` 维度客观显示 `N/A` 并提示可用双强度梯度校验复核；仅在缺少遥测且正确率不达标时触发 `-12` 与 `78` 分封顶。
+  - `tokens_and_duration` 模式下计算中位数优先取非豁免推理类题目，并忽略未上报的 `0 ms` 思考耗时。
+- **修复四维度口径矛盾与 0-Token 超时归因误报**（`core/scorer.py`、`core/storage.py`、`api/routes.py`）：
+  - 超时/报错题（无 `validator_results`）同步计入 `correctness` 维度并标注超时题数，消除“总评测分 64、正确度却 89.7 满血”的矛盾。
+  - 区分 0-Token 超时/断流与模型真降智：已完成题目达标而仅因 0-Token 超时掉分时，归因为 `CODEX_RUNTIME_ERROR` 且不误报 `SESSION_POISONING_SUSPECTED`。
+  - `get_baseline_samples` 支持按 `reasoning_effort` 隔离基线（同步透传至 `_run()` 与 `GET /api/baseline`）并自动剔除含 `timeout` 题的历史局；`get_recent_completed_runs` 返回 `timeout_cases` 避免上一局超时误导归因。
+- **修复 macOS 打包版单测误选系统 Python 3.9.6**（`probe/validators.py`）：
+  - 冻结模式下 `_resolve_unit_python()` 新增版本探测（`_probe_python_version`，LRU 缓存 1.5s 超时）并扩展 macOS 高版本 Python 搜索路径（Python.framework 降序、Homebrew、miniconda/anaconda/miniforge、pyenv、`/usr/local/bin`），优先选择 Python ≥ 3.10，彻底解决 `str | None` 等 PEP 604 语法在 `.app` 中被误判 `TypeError` 的问题。
+- **单题梯度计分与题库公平性优化**（`core/models.py`、`probe/validators.py`、`suites/builtin/{standard,deep,frontier,ultra}.yaml`）：
+  - 新增 `apply_required_cap()` 统一供 `evaluate_case_validators`、`_review_scores`、`_dimensions` 调用：保留确定性总分 `<40` 的安全硬底线，同时对必选单测/JSON 高比例部分通过给予平滑上限（`max(40, 0.8 * min_failed)`），消除 100→40 断崖。
+  - `FormatCheckValidator` 支持 JSON 叶子 `const` 字段严格类型部分分（全字段匹配但存在额外非法键时自动按违例数折减，绝不出现 `passed=False` 却 `score=100`）。
+  - 代码/多轮题末尾的完成回执 `format_check` 改为 `required: false`、`weight: 0.2`，不再因回复多写解释或围栏把 100% 过单测的题压到 40 分。
+  - `frontier.yaml` 按 `xhigh`/`high`/`medium` 拆分 Claude/Gemini 标准规则（低强度正常回退内置矩阵）；拆分 `frontier.yaml` 与 `ultra.yaml` 粗粒度单测为 4 个独立 `test_*`；`deep.yaml` 视觉验证码探针调为 `weight: 0.4`、`noise_lines: 1`。
+- **测试**：`tests/test_{scorer_storage,validators,model_standards,ultra_and_generator,benchmark_engine}.py` 同步更新并扩充（+13 用例）；全量 **463 passed**，`scripts/build_app.py --check` **6/6 PASS**。
+
+---
+
+### commit `386369c` — 2026-12-06（已推送 `origin/main`）
 - **背景水印更新**（`static/index.html`、`static/styles.css`）：
   - 将大号 Liquid Glass 背景水印从圆角方框 `>_` 更换为纯矢量无缝单路径 **六瓣交织花结 SVG**（100% 离线，零缩放失真、零交叉叠色），通过 `--watermark-c1/c2/c3` 与 `.codex-watermark` 透明度自动适配浅色与深色（Obsidian Liquid Glass）主题。
 

@@ -96,6 +96,7 @@ async def test_frozen_unit_python_uses_augmented_path(
     monkeypatch.setattr(sys, "executable", str(bundled_app))
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(validators, "build_augmented_env", lambda: {"PATH": path})
+    monkeypatch.setattr(validators, "is_macos", lambda: False)
     monkeypatch.setattr(validators.shutil, "which", which)
     assert validators._resolve_unit_python() == external_python
     assert lookups == [("python3", path), ("python", path)]
@@ -579,3 +580,65 @@ async def test_required_failure_caps_case_score() -> None:
         assert (await evaluate_case_validators([always_pass, fails], context(sandbox, "good")))[:2] == (40, False)
         optional = fails.model_copy(update={"required": False})
         assert (await evaluate_case_validators([always_pass, optional], context(sandbox, "good")))[:2] == (90, True)
+
+
+async def test_frozen_unit_python_skips_macos_python39(tmp_path, monkeypatch) -> None:
+    system, framework = tmp_path / "system", tmp_path / "framework"
+    system.mkdir()
+    framework.mkdir()
+    versions = {system / "python3": (3, 9), framework / "python3": (3, 12)}
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "SanityCheck"))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(validators, "is_macos", lambda: True)
+    monkeypatch.setattr(validators, "is_windows", lambda: False)
+    monkeypatch.setattr(validators, "build_augmented_env", lambda: {"PATH": str(system)})
+    monkeypatch.setattr(validators, "_macos_python_directories", lambda: [framework])
+    monkeypatch.setattr(validators.shutil, "which", lambda name, path: (
+        str(candidate) if (candidate := Path(path) / name) in versions else None
+    ))
+    monkeypatch.setattr(validators, "_probe_python_version", versions.get)
+    assert validators._resolve_unit_python() == framework / "python3"
+
+
+async def test_required_json_leaf_partial_credit_is_strict() -> None:
+    schema = {"type": "object", "properties": {
+        "balances": {"type": "object", "properties": {
+            name: {"const": value} for name, value in zip("ABCD", (1, 2, 3, 4))
+        }},
+        "total_fees": {"const": 1},
+    }}
+    checker = spec("format_check", exact_json=True, forbid_markdown_fences=True, json_schema=schema)
+    async with SandboxContext() as sandbox:
+        score, passed, (result,) = await evaluate_case_validators(
+            [checker], context(sandbox, '{"balances":{"A":1,"B":2,"C":3,"D":4},"total_fees":true}'),
+        )
+        assert (score, passed, result.score) == (64.0, False, 80.0)
+        _, _, (result,) = await evaluate_case_validators(
+            [checker], context(sandbox, '\x60\x60\x60json\n{}\n\x60\x60\x60'),
+        )
+        assert result.score == 0
+
+        strict_schema = {**schema, "additionalProperties": False}
+        strict_checker = spec("format_check", exact_json=True, forbid_markdown_fences=True, json_schema=strict_schema)
+        score, passed, (result,) = await evaluate_case_validators(
+            [strict_checker], context(sandbox, '{"balances":{"A":1,"B":2,"C":3,"D":4},"total_fees":1,"extra":9}'),
+        )
+        assert not passed and 0 < result.score < 100 and score < 100
+
+
+async def test_required_unit_partial_credit_and_optional_completion_receipt() -> None:
+    async with SandboxContext() as sandbox:
+        unit = spec("unit_test", test_code="\n".join(
+            f"def test_{i}(): assert {i} < 4" for i in range(5)
+        ))
+        score, passed, (result,) = await evaluate_case_validators([unit], context(sandbox))
+        assert (score, passed, result.score) == (64.0, False, 80.0)
+
+        unit = spec("unit_test", test_code="def test_pass(): pass")
+        ast = spec("ast_check", target_file="solution.py", required_symbols=["answer"])
+        (sandbox.sandbox_dir / "solution.py").write_text("def answer(): return 1\n", encoding="utf-8")
+        ack = spec("format_check", required=False, weight=0.2, forbid_markdown_fences=True)
+        score, passed, results = await evaluate_case_validators(
+            [unit, ast, ack], context(sandbox, '\x60\x60\x60json\n{}\n\x60\x60\x60'),
+        )
+        assert passed and score >= 90 and not results[-1].passed

@@ -248,14 +248,24 @@ class StorageManager:
 
     async def get_baseline_samples(
         self, tier: str, codex_model: str | None = None, limit: int = 10, agent_id: AgentId = "codex",
+        reasoning_effort: str | None = None,
     ) -> list[dict[str, float]]:
         model_filter = "AND codex_model = ?" if codex_model is not None else ""
         params = (tier, agent_id, codex_model) if codex_model is not None else (tier, agent_id)
+        effort = (reasoning_effort or "").strip().lower()
+        effort_filter = "AND LOWER(COALESCE(reasoning_effort, '')) = ?" if effort else ""
+        if effort:
+            params += (effort,)
         async with self._connect() as db:
             rows = await db.execute_fetchall(f"""
                 SELECT bench_score, median_case_duration_ms, median_reasoning_duration_ms
                 FROM diagnostic_runs
-                WHERE tier = ? AND agent_id = ? AND status = 'completed' AND bench_score >= 50 {model_filter}
+                WHERE tier = ? AND agent_id = ? AND status = 'completed' AND bench_score >= 50
+                    {model_filter} {effort_filter}
+                    AND NOT EXISTS (
+                        SELECT 1 FROM case_results WHERE case_results.run_id = diagnostic_runs.run_id
+                            AND case_results.status = 'timeout'
+                    )
                 ORDER BY COALESCE(completed_at, started_at) DESC, run_id DESC LIMIT ?
             """, (*params, max(0, limit)))
         return [{key: float(value) for key, value in dict(row).items() if value is not None}
@@ -268,7 +278,10 @@ class StorageManager:
         params = (agent_id, codex_model) if codex_model is not None else (agent_id,)
         async with self._connect() as db:
             rows = await db.execute_fetchall(f"""
-                SELECT bench_score, ip_score, completed_at FROM diagnostic_runs
+                SELECT bench_score, ip_score, completed_at, (
+                    SELECT COUNT(*) FROM case_results WHERE case_results.run_id = diagnostic_runs.run_id
+                        AND case_results.status = 'timeout'
+                ) AS timeout_cases FROM diagnostic_runs
                 WHERE status = 'completed' AND agent_id = ? {model_filter}
                 ORDER BY COALESCE(completed_at, started_at) DESC, run_id DESC LIMIT ?
             """, (*params, max(0, limit)))

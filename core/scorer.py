@@ -8,7 +8,7 @@ from core.models import (
     AppliedModelStandard, AstValidatorSpec, AttributionCode, BaselineComparison, BenchmarkReport,
     BenchmarkSuite, CodexAuthCacheStatus, DimensionScore, EffortGradientReport, FormatValidatorSpec, GatewayStatus,
     NetworkProbeReport, RoutingConsistencyStatus, SanityScoreResult, SnifferMetricEvent, UnitTestValidatorSpec,
-    weighted_validator_score,
+    apply_required_cap, weighted_validator_score,
 )
 from core.profiles import MODEL_PROFILES, ModelProfileSpec
 from probe.network import compute_ip_composite_score
@@ -29,6 +29,7 @@ _NETWORK_BLOCKERS = {
 }
 _GRADIENT_ADVICE = "核对 CLI/API 实际接收的推理强度与代理转发设置，再用同一模型、节点和种子复测。"
 _REASONING_CATEGORIES = {"reasoning", "algorithm", "debugging", "multi_turn"}
+_TRIVIAL_BYPASS_EXEMPT_IDS = {"warehouse-balance", "lite-order-total", "state-aliasing-micro"}
 _BYPASS_EXCLUDED_STATUSES = {"error", "cancelled", "timeout"}
 _GRADE_THRESHOLDS: tuple[tuple[float, Literal["S", "A", "B", "C", "D"]], ...] = (
     (90, "S"), (80, "A"), (65, "B"), (50, "C"), (0, "D"),
@@ -177,12 +178,6 @@ class SanityScorer:
             threshold = 0.35 * reasoning_median if reasoning_median is not None and (
                 len(_reasoning_samples(samples)) >= 3
             ) else 800.0
-            reported_cases = set(benchmark_report.reasoning_bypass_cases)
-            reported_bypass = standard is not None and any(
-                case.status not in _BYPASS_EXCLUDED_STATUSES
-                and (case.reasoning_bypass_warning or case.case_id in reported_cases)
-                for case in benchmark_report.case_results
-            )
             if applied.reasoning_telemetry_mode == "tokens_and_duration":
                 baseline.reasoning_bypass_warning = _check_reasoning_bypass(benchmark_report, threshold)
             else:
@@ -190,12 +185,15 @@ class SanityScorer:
                 for case in benchmark_report.case_results:
                     case.reasoning_bypass_warning = False
             if baseline.reasoning_bypass_warning:
-                reasoning_penalty = 12.0
-                raw -= reasoning_penalty
-                if cap is None or cap[0] > 78.0:
-                    cap = (78.0, "REASONING_BYPASS_WARNING")
-                messages.append("高推理强度下部分题目的思考 Token、内容或耗时偏低。"
-                                "请核对所选强度和 Codex CLI 遥测支持，再用同一模型复测。")
+                if objective < applied.correctness_pass:
+                    reasoning_penalty = 12.0
+                    raw -= reasoning_penalty
+                    if cap is None or cap[0] > 78.0:
+                        cap = (78.0, "REASONING_BYPASS_WARNING")
+                    messages.append("高推理强度下缺少有效思考遥测，且本次正确率未达标。请核对推理强度并复测。")
+                else:
+                    messages.append("高推理强度下未采集到有效思考遥测，但本次正确率已达标；"
+                                    "可能为 CLI 未回传思考明细，建议开启双强度梯度校验确认。")
         gradient_alert = effort_gradient if effort_gradient and effort_gradient.gradient_status in {
             "flat_warning", "inverted",
         } else None
@@ -213,7 +211,7 @@ class SanityScorer:
         score = round(max(0.0, min(raw, 100.0)), 1)
         grade = next(label for minimum, label in _GRADE_THRESHOLDS if score >= minimum)
         dimensions = _dimensions(
-            benchmark_report, suite, applied, baseline, objective, reported_bypass,
+            benchmark_report, suite, applied, baseline, objective,
         ) if benchmark_report else []
         if gradient_alert is not None:
             for dimension in dimensions:
@@ -231,18 +229,35 @@ class SanityScorer:
                         f" {dimension.pass_target:g} 分达标线。{dimension.evidence}"
                     )
 
-        last_bench = recent_runs[0].get("bench_score") if recent_runs else None
+        case_results = benchmark_report.case_results if benchmark_report is not None else []
+        zero_token_timeouts = sum(
+            case.status == "timeout" and case.input_tokens == case.output_tokens == 0 for case in case_results
+        )
+        weights = {case.id: max(0.0, case.weight) for case in suite.cases} if suite else {}
+        completed = [(case.score, weights.get(case.case_id, 1.0))
+                     for case in case_results if case.status in {"passed", "failed"}]
+        completed_weight = sum(weight for _, weight in completed)
+        completed_score = sum(score * weight for score, weight in completed) / completed_weight if completed_weight else None
+        timeout_driven_drop = (
+            bool(zero_token_timeouts) and objective < profile.bench_pass_threshold
+            and (completed_score is None or completed_score >= profile.bench_pass_threshold)
+        )
+        last_run = recent_runs[0] if recent_runs else {}
+        last_bench = last_run.get("bench_score")
         session_risk = (
             auth_cache is not None and auth_cache.has_auth_cache
             and network_report is not None and network_report.ippure.fraud_score <= 25 and ip >= 75
             and benchmark_report is not None and objective < profile.bench_pass_threshold
             and type(last_bench) in {int, float} and 0 <= last_bench < profile.bench_pass_threshold
+            and not timeout_driven_drop and not last_run.get("timeout_cases", 0)
         )
         code, title, detail, action = _attribute(
             network_report, benchmark_report, ip, baseline, session_risk, objective, profile.bench_pass_threshold,
+            zero_token_timeouts if timeout_driven_drop else 0, completed_score,
         )
         if gradient_alert is not None:
-            if gateway in {None, GatewayStatus.CLEAN} and ip >= 75 and code not in _NETWORK_BLOCKERS:
+            if (gateway in {None, GatewayStatus.CLEAN} and ip >= 75
+                    and code not in _NETWORK_BLOCKERS and code != AttributionCode.CODEX_RUNTIME_ERROR):
                 code = AttributionCode.EFFORT_GRADIENT_FLAT
                 title = "推理强度梯度异常，疑似设置未生效"
                 detail = gradient_alert.summary
@@ -279,7 +294,7 @@ def _dimension(
 
 def _dimensions(
     report: BenchmarkReport, suite: BenchmarkSuite | None, standard: AppliedModelStandard,
-    baseline: BaselineComparison, objective: float, reported_bypass: bool,
+    baseline: BaselineComparison, objective: float,
 ) -> list[DimensionScore]:
     cases = {case.id: case for case in suite.cases} if suite else {}
     accuracy: list[tuple[float, float]] = []
@@ -289,11 +304,13 @@ def _dimensions(
         definition = cases.get(case.case_id)
         specs = {spec.id: spec for spec in definition.validators} if definition else {}
         case_weight = max(0.0, definition.weight) if definition else 1.0
+        if not case.validator_results and case.status in {"timeout", "error", "failed"}:
+            accuracy.append((case.score, case_weight))
         if case.category == "anti_sycophancy":
             local = [item for item in case.validator_results if item.validator_type != "llm_judge"]
             local_score = weighted_validator_score(local) if local else case.score
-            if any(item.required and not item.passed for item in local):
-                local_score = min(local_score, 40.0)
+            if local:
+                local_score = apply_required_cap(local_score, local)
             discipline.append((local_score, case_weight))
         for result in case.validator_results:
             weight = max(0.0, result.weight) * case_weight
@@ -326,12 +343,16 @@ def _dimensions(
         return sum(value * weight for value, weight in readings) / total if total else None
 
     correctness = aggregate(accuracy)
-    reasoning, evidence = _reasoning_depth(report, standard, baseline, reported_bypass)
+    reasoning, evidence = _reasoning_depth(report, standard, baseline, objective)
+    accuracy_evidence = ("无细分答案信号，使用确定性总分。" if correctness is None else
+                         f"按题目与判分器权重汇总 {len(accuracy)} 项核心答案检查。")
+    timeouts = sum(case.status == "timeout" for case in report.case_results)
+    if timeouts:
+        accuracy_evidence += f"（含 {timeouts} 题超时）"
     return [
         _dimension("correctness", "正确度", objective if correctness is None else correctness,
                    standard.correctness_pass, standard.correctness_full,
-                   "无细分答案信号，使用确定性总分。" if correctness is None else
-                   f"按题目与判分器权重汇总 {len(accuracy)} 项核心答案检查。"),
+                   accuracy_evidence),
         _dimension("reasoning_depth", "推理深度", reasoning, 80, 95, evidence),
         _dimension("discipline", "工程纪律", aggregate(discipline), standard.discipline_pass,
                    min(100, standard.discipline_pass + 5), f"汇总 {len(discipline)} 项规则遵守信号。"),
@@ -349,17 +370,40 @@ def _schema_has_answer(schema: Any) -> bool:
 
 
 def _reasoning_depth(
-    report: BenchmarkReport, standard: AppliedModelStandard, baseline: BaselineComparison, reported_bypass: bool,
+    report: BenchmarkReport, standard: AppliedModelStandard, baseline: BaselineComparison, objective: float,
 ) -> tuple[float | None, str]:
     mode = standard.reasoning_telemetry_mode
     if mode == "none":
         return None, "当前轻量标准不要求深度思考遥测"
-    if mode == "tokens_and_duration" and (reported_bypass or baseline.reasoning_bypass_warning):
+    if mode == "tokens_and_duration" and baseline.reasoning_bypass_warning:
+        if objective >= standard.correctness_pass:
+            return None, "高强度下未采集到思考遥测（可能为 CLI 未回传），但正确率已达标，暂不计为降级。"
         return 0.0, "思考 Token、内容和耗时触发疑似跳过思考告警。"
+    if mode == "tokens_and_duration" and objective >= standard.correctness_pass:
+        has_telemetry = (
+            report.total_reasoning_tokens > 0 or report.median_reasoning_duration_ms > 0
+            or any(
+                case.reasoning_tokens > 0 or case.reasoning_duration_ms > 0
+                or case.reasoning_chars > 0 or case.reasoning_events_count > 0
+                for case in report.case_results
+            )
+        )
+        if not has_telemetry:
+            return None, "未采集到思考遥测（可能为 CLI 未回传），但本次正确率已达标，暂不计为降级。"
 
     cases = [case for case in report.case_results if case.status in {"passed", "failed"}]
-    durations = [case.reasoning_duration_ms for case in cases if case.reasoning_duration_ms > 0]
-    duration = report.median_reasoning_duration_ms or (median(durations) if durations else 0)
+    allow_aggregate = True
+    if mode == "tokens_and_duration":
+        reasoning_cases = [case for case in cases if case.category in _REASONING_CATEGORIES
+                           and case.case_id not in _TRIVIAL_BYPASS_EXEMPT_IDS]
+        cases = reasoning_cases or cases
+        allow_aggregate = len(cases) == len(report.case_results)
+    if mode == "duration_or_density":
+        durations = [case.reasoning_duration_ms for case in cases if case.reasoning_duration_ms > 0]
+        duration = report.median_reasoning_duration_ms or (median(durations) if durations else 0)
+    else:
+        durations = [case.reasoning_duration_ms for case in cases if case.reasoning_duration_ms > 0]
+        duration = median(durations) if durations else (report.median_reasoning_duration_ms if allow_aggregate else 0)
     target_ms = standard.min_reasoning_duration_ms
     if mode == "duration_or_density":
         historical_ms = baseline.baseline_median_reasoning_ms if baseline.sample_count >= 3 else None
@@ -372,7 +416,7 @@ def _reasoning_depth(
         measured = [case.reasoning_tokens for case in cases if "reasoning_tokens" in case.model_fields_set]
         if measured:
             tokens = median(measured)
-        elif report.total_reasoning_tokens and report.total_cases:
+        elif allow_aggregate and report.total_reasoning_tokens and report.total_cases:
             tokens = report.total_reasoning_tokens / report.total_cases
         else:
             tokens = None
@@ -410,8 +454,8 @@ def _review_scores(
         judges.extend(item.score for item in case.validator_results
                       if item.validator_type == "llm_judge" and not item.details.get("skipped"))
         score = weighted_validator_score(local) if case.validator_results else case.score
-        if any(item.required and not item.passed for item in local):
-            score = min(score, 40.0)
+        if local:
+            score = apply_required_cap(score, local)
         weight = weights.get(case.case_id, 1.0)
         objective_sum += weight * score
         weight_sum += weight
@@ -426,28 +470,35 @@ def _reasoning_samples(samples: list[dict[str, float]]) -> list[float]:
 
 
 def _check_reasoning_bypass(report: BenchmarkReport, threshold_ms: float) -> bool:
-    effort = (report.reasoning_effort or "").lower()
-    enabled = report.agent_id in {"codex", "openai_api"} and (
-        effort in {"high", "xhigh", "max"} or (
-            report.tier in {"deep", "frontier", "ultra"} and effort not in {"low", "minimal", "none"}
-        )
-    )
-    warnings = []
+    effort = (report.reasoning_effort or "").strip().lower()
+    enabled = report.agent_id in {"codex", "openai_api"} and effort in {"high", "xhigh", "max", "ultra"}
+    eligible = 0
+    suspected = []
     for case in report.case_results:
         # Older reports omit the measurement fields. Their default zeros are not observations.
         measured = "reasoning_effort" in report.model_fields_set or bool(
             {"reasoning_tokens", "reasoning_duration_ms", "reasoning_chars"} & case.model_fields_set
         )
-        case.reasoning_bypass_warning = (
+        case.reasoning_bypass_warning = False
+        if (
             enabled and measured and case.category in _REASONING_CATEGORIES
+            and case.case_id not in _TRIVIAL_BYPASS_EXEMPT_IDS
             and case.status not in _BYPASS_EXCLUDED_STATUSES
-            and case.reasoning_tokens <= 5 and (case.reasoning_chars == 0 or case.reasoning_events_count == 0)
+        ):
+            eligible += 1
+        else:
+            continue
+        if (
+            case.reasoning_tokens <= 5 and (case.reasoning_chars == 0 or case.reasoning_events_count == 0)
             and case.reasoning_duration_ms < threshold_ms
-        )
-        if case.reasoning_bypass_warning:
-            warnings.append(case.case_id)
-    report.reasoning_bypass_cases = warnings
-    return bool(warnings)
+        ):
+            suspected.append(case)
+    detected = eligible > 0 and len(suspected) * 2 >= eligible
+    if detected:
+        for case in suspected:
+            case.reasoning_bypass_warning = True
+    report.reasoning_bypass_cases = [case.case_id for case in suspected] if detected else []
+    return detected
 
 
 def _benchmark_latency(
@@ -477,6 +528,7 @@ def _benchmark_latency(
 def _attribute(
     network: NetworkProbeReport | None, benchmark: BenchmarkReport | None,
     ip: float, baseline: BaselineComparison, session_risk: bool, bench: float, pass_threshold: float,
+    zero_token_timeouts: int, completed_score: float | None,
 ) -> tuple[AttributionCode, str, str, str]:
     if network is not None and network.dual_channel.proxy_effective is False:
         return (AttributionCode.PROXY_MISCONFIGURED, "代理出口配置异常",
@@ -500,6 +552,13 @@ def _attribute(
                 f"当前 IP 纯净度较高，最近两次评测均低于 {pass_threshold:g} 分，且本机存在 Codex 认证缓存。",
                 "若怀疑旧 Session Token 风控标签残留，请先备份并清理认证缓存，"
                 "再执行 codex login 重新登录，用同一模型复测。")
+
+    if zero_token_timeouts and ip >= 75 and (network is None or network.scoring_gateway.status == GatewayStatus.CLEAN):
+        completed_detail = ("没有可计分的已完成题目。" if completed_score is None else
+                            f"已完成题目加权均分 {completed_score:.1f}，达到 {pass_threshold:g} 分。")
+        return (AttributionCode.CODEX_RUNTIME_ERROR, "部分题目 0-Token 响应超时，非模型降智",
+                f"{zero_token_timeouts} 题在收到任何 Token 前超时。{completed_detail}",
+                "排查代理连接稳定性，或在偏好设置调大单题超时倍率后用同一模型复测。")
 
     if benchmark is None:
         if ip < 55:

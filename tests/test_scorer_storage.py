@@ -10,7 +10,7 @@ import aiosqlite
 import pytest
 
 from core.models import (
-    AttributionCode, BenchmarkReport, BenchmarkTier, CaseResult, DataSourceType,
+    AttributionCode, BenchmarkReport, BenchmarkTier, CaseResult, CodexAuthCacheStatus, DataSourceType,
     DiagnosticRunRecord, DomainRoutingConsistency, DualChannelComparison, GatewayProbeResult,
     GatewayStatus, IPPureInfo, IPType, NetworkProbeReport, ProxyDetectResult,
     RoutingConsistencyStatus, RoutingMode, SnifferMetricEvent, ValidatorResult,
@@ -150,7 +150,9 @@ def test_cold_start_network_only_and_penalty() -> None:
 @pytest.mark.parametrize(("effort", "tier", "case_ms", "history_ms", "warn"), [
     ("high", "standard", 0, [], True),
     ("xhigh", "standard", 800, [], False),
-    ("medium", "deep", 0, [], True),
+    ("medium", "deep", 0, [], False),
+    ("medium", "frontier", 0, [], False),
+    ("medium", "ultra", 0, [], False),
     ("low", "deep", 0, [], False),
     ("minimal", "deep", 0, [], False),
     ("high", "standard", 600, [1000, 1200], True),
@@ -160,7 +162,7 @@ def test_cold_start_network_only_and_penalty() -> None:
 def test_reasoning_bypass_threshold_and_cap(
     effort: str, tier: BenchmarkTier, case_ms: float, history_ms: list[float], warn: bool,
 ) -> None:
-    report = benchmark(100, tier=tier)
+    report = benchmark(73, tier=tier)
     report.reasoning_effort = effort
     case = report.case_results[0]
     case.category = "reasoning"
@@ -174,7 +176,7 @@ def test_reasoning_bypass_threshold_and_cap(
     assert result.cap_applied == ("REASONING_BYPASS_WARNING" if warn else None)
     assert result.baseline.baseline_median_reasoning_ms == (median(history_ms) if history_ms else None)
     if warn:
-        assert result.sanity_score == 78.0
+        assert result.sanity_score <= 78.0
         assert any("高推理强度" in message for message in result.recommendations)
         blocked = SanityScorer.score(
             network_report=network_sample(gateway=GatewayStatus.UNREACHABLE),
@@ -186,8 +188,6 @@ def test_reasoning_bypass_threshold_and_cap(
         if case_ms < 800:
             assert low_score.reasoning_penalty == 12.0
             assert low_score.cap_applied == "BENCHMARK_BELOW_60" and low_score.sanity_score <= 72.0
-    else:
-        assert result.sanity_score > 78.0
 
 
 def test_reasoning_bypass_requires_corroborating_case_signals() -> None:
@@ -438,16 +438,21 @@ def test_reasoning_radar_uses_claude_duration_or_density_without_tokens(
     assert not result.baseline.reasoning_bypass_warning and result.reasoning_penalty == 0
 
 
-def test_reasoning_bypass_overrides_token_and_duration_radar() -> None:
+@pytest.mark.parametrize(("score", "status", "depth_score", "penalty"), [
+    (73, "degraded", 0.0, 12.0), (100, "na", None, 0.0),
+])
+def test_reasoning_bypass_overrides_token_and_duration_radar(score, status, depth_score, penalty) -> None:
     profile, standard = resolve_model_standard("auto", "codex", "gpt-5.4", "high")
-    report = benchmark(100)
+    report = benchmark(score)
     report.reasoning_effort = "high"
     report.case_results[0].category = "reasoning"
     report.case_results[0].reasoning_tokens = 0
     result = SanityScorer.score(benchmark_report=report, profile=profile, standard=standard)
     depth = result.dimensions[1]
-    assert (depth.key, depth.status, depth.score) == ("reasoning_depth", "degraded", 0)
-    assert result.baseline.reasoning_bypass_warning and "告警" in depth.evidence
+    assert (depth.key, depth.status, depth.score) == ("reasoning_depth", status, depth_score)
+    assert result.baseline.reasoning_bypass_warning and result.reasoning_penalty == penalty
+    assert result.cap_applied == ("REASONING_BYPASS_WARNING" if penalty else None)
+    assert ("告警" if penalty else "已达标") in depth.evidence
 
 
 def _effort_report(
@@ -551,3 +556,97 @@ async def test_effort_gradient_migration_and_round_trip(tmp_path: Path) -> None:
             SELECT effort_gradient_status, payload_json FROM diagnostic_runs ORDER BY run_id
         """)
         assert rows == [(None, legacy_payload), ("flat_warning", record.model_dump_json())]
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2])
+def test_reasoning_bypass_requires_half_of_nontrivial_cases(missing: int) -> None:
+    report = benchmark(70, tier="deep")
+    report.reasoning_effort = "xhigh"
+    report.case_results = [
+        CaseResult(case_id=f"case-{i}", title="Case", category="reasoning", status="passed",
+                   reasoning_tokens=0 if i < missing else 700,
+                   reasoning_duration_ms=0 if i < missing else 3500)
+        for i in range(4)
+    ] + [
+        CaseResult(case_id="warehouse-balance", title="Short", category="reasoning", status="passed",
+                   reasoning_tokens=0, reasoning_duration_ms=0, reasoning_bypass_warning=True)
+    ]
+    report.reasoning_bypass_cases = ["warehouse-balance"]
+    score = SanityScorer.score(benchmark_report=report)
+    assert score.baseline.reasoning_bypass_warning is (missing >= 2)
+    assert report.reasoning_bypass_cases == (["case-0", "case-1"] if missing >= 2 else [])
+    assert not report.case_results[-1].reasoning_bypass_warning
+
+
+def test_reasoning_radar_uses_nontrivial_per_case_medians() -> None:
+    profile, standard = resolve_model_standard("auto", "codex", "gpt-5.4", "high")
+    report = benchmark(100)
+    report.reasoning_effort = "high"
+    report.median_reasoning_duration_ms = 0
+    report.case_results = [
+        CaseResult(case_id="real", title="Case", category="algorithm", status="passed",
+                   reasoning_tokens=600, reasoning_duration_ms=3000),
+        CaseResult(case_id="state-aliasing-micro", title="Micro", category="reasoning", status="passed",
+                   reasoning_tokens=0, reasoning_duration_ms=0),
+        CaseResult(case_id="short-text", title="Text", category="format", status="passed",
+                   reasoning_tokens=0, reasoning_duration_ms=0),
+    ]
+    score = SanityScorer.score(benchmark_report=report, profile=profile, standard=standard)
+    assert score.dimensions[1].status == "full"
+    assert "3000 ms" in score.dimensions[1].evidence
+
+    # Medium effort with zero CLI reasoning telemetry but passing score should report N/A, not 0.0 degraded.
+    med_profile, med_standard = resolve_model_standard("auto", "codex", "gpt-6.2-sol", "medium")
+    silent = benchmark(100, tier="frontier")
+    silent.reasoning_effort = "medium"
+    silent.case_results[0].category = "reasoning"
+    silent.case_results[0].reasoning_tokens = 0
+    silent.case_results[0].reasoning_duration_ms = 0
+    med_result = SanityScorer.score(benchmark_report=silent, profile=med_profile, standard=med_standard)
+    assert (med_result.dimensions[1].status, med_result.dimensions[1].score) == ("na", None)
+    assert med_result.reasoning_penalty == 0.0 and med_result.cap_applied is None
+
+
+def test_zero_token_timeout_counts_toward_correctness_and_is_not_session_poisoning() -> None:
+    report = benchmark(50)
+    passed = report.case_results[0]
+    passed.score = 100
+    passed.validator_results = [ValidatorResult(
+        validator_id="unit", validator_type="unit_test", required=True, score=100, passed=True,
+    )]
+    timeout = CaseResult(case_id="timed", title="Timed", category="reasoning", status="timeout")
+    report.case_results.append(timeout)
+    auth = CodexAuthCacheStatus(codex_home="synthetic", has_auth_cache=True)
+    score = SanityScorer.score(network_report=network_sample(), benchmark_report=report,
+                               recent_runs=[{"bench_score": 50}], auth_cache=auth)
+    assert score.attribution_code is AttributionCode.CODEX_RUNTIME_ERROR
+    assert not score.session_poisoning_suspected and "1 题" in score.attribution_detail
+    assert score.dimensions[0].score == 50 and "含 1 题超时" in score.dimensions[0].evidence
+
+    report.case_results.pop()
+    passed.score = 50
+    passed.validator_results = []
+    score = SanityScorer.score(network_report=network_sample(), benchmark_report=report,
+                               recent_runs=[{"bench_score": 50, "timeout_cases": 1}], auth_cache=auth)
+    assert not score.session_poisoning_suspected
+
+
+@pytest.mark.asyncio
+async def test_baseline_isolated_by_effort_and_excludes_runs_with_timeouts(tmp_storage) -> None:
+    for status, effort, score in (("passed", "LOW", 81), ("passed", "high", 83), ("timeout", "high", 96),
+                                  ("passed", None, 89)):
+        report = benchmark(score, status=status)
+        report.reasoning_effort = effort
+        await tmp_storage.save_run(DiagnosticRunRecord(
+            run_id=f"run-{score}", tier=report.tier, status="completed", codex_model=report.codex_model,
+            benchmark_report=report,
+        ))
+    assert [row["bench_score"] for row in await tmp_storage.get_baseline_samples(
+        "standard", reasoning_effort=" HiGh ",
+    )] == [83]
+    assert [row["bench_score"] for row in await tmp_storage.get_baseline_samples(
+        "standard", reasoning_effort="LOW",
+    )] == [81]
+    assert {row["bench_score"] for row in await tmp_storage.get_baseline_samples("standard")} == {81, 83, 89}
+    recent = await tmp_storage.get_recent_completed_runs()
+    assert {row["bench_score"]: row["timeout_cases"] for row in recent} == {81: 0, 83: 0, 89: 0, 96: 1}

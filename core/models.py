@@ -425,6 +425,19 @@ def weighted_validator_score(results: list[ValidatorResult]) -> float:
     return sum(weight * item.score for weight, item in zip(weights, results)) / total if total else 0.0
 
 
+def apply_required_cap(
+    score: float, deterministic: list[ValidatorResult], effective: list[ValidatorResult] | None = None,
+) -> float:
+    effective = deterministic if effective is None else effective
+    failed_scores = [result.score for result in effective if result.required and not result.passed]
+    cap = 100.0
+    if weighted_validator_score(deterministic) < 40.0:
+        cap = 40.0
+    elif failed_scores or any(result.required and not result.passed for result in deterministic):
+        cap = max(40.0, round(0.8 * min(failed_scores, default=0.0), 1))
+    return round(min(score, cap), 1)
+
+
 class CaseResult(BaseModel):
     case_id: str
     title: str
