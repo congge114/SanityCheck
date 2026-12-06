@@ -236,70 +236,6 @@
         ctx.restore();
     }
 
-    function drawDerpEyes(ctx, derpEyes, projectPoint, size, time, reducedMotion) {
-        if (!derpEyes) return;
-        const paintEye = (spec, baseDx, baseDy, phase) => {
-            const center = projectPoint(spec.x, spec.y);
-            const rx = size * spec.rx / 100;
-            const ry = size * spec.ry / 100;
-            const wobbleX = reducedMotion ? 0 : Math.sin(time * 2.1 + phase) * rx * .085;
-            const wobbleY = reducedMotion ? 0 : Math.cos(time * 1.7 + phase * 1.4) * ry * .085;
-            const px = rx * baseDx + wobbleX;
-            const py = ry * baseDy + wobbleY;
-            const irisR = Math.min(rx, ry) * .41;
-
-            ctx.save();
-            ctx.translate(center.x, center.y);
-            ctx.rotate(center.angle + spec.tilt * Math.PI / 180);
-
-            // Subtle skin-matched rim to cleanly cover underlying normal iris edges
-            ellipse(ctx, 0, 0, rx * 1.07, ry * 1.07, derpEyes.skin || "#FDF3EE");
-
-            // Soft shaded anime sclera mask
-            ctx.beginPath();
-            ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-            ctx.save();
-            ctx.clip();
-            const sclera = ctx.createLinearGradient(0, -ry, 0, ry);
-            sclera.addColorStop(0, "#E4DFF0");
-            sclera.addColorStop(.32, "#FBFBFF");
-            sclera.addColorStop(1, "#FFFFFF");
-            ctx.fillStyle = sclera;
-            ctx.fillRect(-rx - 2, -ry - 2, rx * 2 + 4, ry * 2 + 4);
-
-            // Shrunken off-center unfocused iris (left up-left, right down-right)
-            ellipse(ctx, px, py, irisR, irisR, spec.iris);
-            ctx.lineWidth = Math.max(.9, size * .006);
-            ctx.strokeStyle = spec.ring;
-            ctx.stroke();
-            ellipse(ctx, px, py, irisR * .44, irisR * .44, "#252233");
-            // Blank tiny dead-fish specular speck
-            ellipse(ctx, px - irisR * .28, py - irisR * .28, irisR * .21, irisR * .21, "#FFFFFF");
-            ctx.restore();
-
-            // Subtle lower rim & crisp upper anime eyelash curve
-            ctx.beginPath();
-            ctx.ellipse(0, 0, rx, ry, 0, .18 * Math.PI, .82 * Math.PI);
-            ctx.strokeStyle = derpEyes.lash;
-            ctx.globalAlpha = .38;
-            ctx.lineWidth = Math.max(.7, size * .005);
-            ctx.stroke();
-            ctx.globalAlpha = 1;
-
-            ctx.beginPath();
-            ctx.moveTo(-rx * 1.05, -ry * .18);
-            ctx.quadraticCurveTo(0, -ry * 1.24, rx * 1.05, -ry * .18);
-            ctx.strokeStyle = derpEyes.lash;
-            ctx.lineCap = "round";
-            ctx.lineWidth = Math.max(1.5, size * .011);
-            ctx.stroke();
-            ctx.restore();
-        };
-
-        paintEye(derpEyes.left, -.46, -.45, 0);
-        paintEye(derpEyes.right, .48, .45, 2.2);
-    }
-
     function drawClawdMascot(ctx, x, y, size, time, reducedMotion) {
         const hop = reducedMotion ? 0 : Math.abs(Math.sin(time * 3.4)) * size * .055;
         const wiggle = reducedMotion ? 0 : Math.sin(time * 5.2) * .12;
@@ -395,38 +331,61 @@
     }
 
     function droolTip(mouth, size, time) {
-        return { x: mouth.x + Math.sin(time * 5) * size * .018, y: mouth.y + size * (.115 + Math.sin(time * 4) * .018) };
+        return { x: mouth.x + Math.sin(time * 4.4) * size * .009, y: mouth.y + size * (.076 + Math.sin(time * 3.6) * .011) };
     }
 
     function drawDrool(ctx, mouth, tip, floor, physics, size) {
-        const water = ctx.createLinearGradient(0, mouth.y, 0, tip.y);
-        water.addColorStop(0, "#A7EDFC");
-        water.addColorStop(.55, "#EEF9FF");
-        water.addColorStop(1, "#5EBDDE");
-        ellipse(ctx, mouth.x, mouth.y, size * .014, size * .008, "#765163B3");
+        const w = Math.max(1.1, size * .0095);
+        const bulb = Math.max(1.7, size * .0155);
+        const water = ctx.createLinearGradient(0, mouth.y, 0, tip.y + bulb);
+        water.addColorStop(0, "rgba(222, 248, 255, .68)");
+        water.addColorStop(.52, "rgba(186, 238, 255, .82)");
+        water.addColorStop(1, "rgba(128, 206, 242, .86)");
+        // Tiny dainty open-mouth dot
+        ellipse(ctx, mouth.x, mouth.y, size * .0095, size * .006, "rgba(148, 96, 114, .58)");
+        // Slender translucent crystal drool thread + dainty glistening tip
         ctx.beginPath();
-        ctx.moveTo(mouth.x - 1, mouth.y + 1);
-        ctx.bezierCurveTo(mouth.x + 1, mouth.y + size * .05, tip.x - 4, tip.y - 3, tip.x - 1.5, tip.y + 1);
-        ctx.bezierCurveTo(tip.x + 2, tip.y + 4, tip.x + 4, tip.y - 1, tip.x + 2, tip.y - 3);
-        ctx.quadraticCurveTo(mouth.x + 1, tip.y - 7, mouth.x + 1.6, mouth.y);
+        ctx.moveTo(mouth.x - w * .65, mouth.y + .5);
+        ctx.bezierCurveTo(
+            mouth.x - w * .15, mouth.y + (tip.y - mouth.y) * .45,
+            tip.x - bulb, tip.y - bulb * .45,
+            tip.x - bulb * .72, tip.y + bulb * .25,
+        );
+        ctx.bezierCurveTo(
+            tip.x - bulb * .15, tip.y + bulb * 1.15,
+            tip.x + bulb * .85, tip.y + bulb * .95,
+            tip.x + bulb * .78, tip.y + bulb * .1,
+        );
+        ctx.bezierCurveTo(
+            tip.x + bulb * .65, tip.y - bulb * .55,
+            mouth.x + w * .5, mouth.y + (tip.y - mouth.y) * .42,
+            mouth.x + w * .72, mouth.y + .3,
+        );
+        ctx.closePath();
         ctx.fillStyle = water;
         ctx.fill();
-        const puddle = ctx.createLinearGradient(0, floor - 4, 0, floor + 4);
-        puddle.addColorStop(0, "#E1FAFBE0");
-        puddle.addColorStop(1, "#55ADDDAC");
-        ellipse(ctx, mouth.x, floor + 1, size * .081, size * .021, puddle);
+        ctx.strokeStyle = "rgba(156, 224, 248, .55)";
+        ctx.lineWidth = Math.max(.6, size * .004);
+        ctx.stroke();
+        // Crisp tiny specular shimmer on drool tip
+        ellipse(ctx, tip.x - bulb * .22, tip.y - bulb * .05, Math.max(.55, bulb * .24), Math.max(.9, bulb * .42), "rgba(255, 255, 255, .88)");
+
+        const puddle = ctx.createLinearGradient(0, floor - 3, 0, floor + 3);
+        puddle.addColorStop(0, "rgba(225, 250, 255, .62)");
+        puddle.addColorStop(1, "rgba(128, 204, 238, .48)");
+        ellipse(ctx, mouth.x, floor + 1, size * .056, size * .014, puddle);
 
         for (const drop of physics.drops) {
-            ellipse(ctx, drop.x, drop.y, size * .009, size * .017, "#7CD0F0");
-            ellipse(ctx, drop.x - .4, drop.y - .6, .6, 1, "#EAF9FF");
+            ellipse(ctx, drop.x, drop.y, size * .0065, size * .0125, "rgba(156, 224, 248, .85)");
+            ellipse(ctx, drop.x - .3, drop.y - .4, .45, .75, "rgba(255, 255, 255, .9)");
         }
         for (const ripple of physics.ripples) {
-            ctx.lineWidth = 1;
+            ctx.lineWidth = .85;
             for (let ring = 0; ring < 2; ring++) {
                 const t = ripple.age / .72 - ring * .18;
                 if (t < 0) continue;
-                ellipse(ctx, ripple.x, ripple.y, 2 + t * size * .09, 1 + t * size * .022);
-                ctx.strokeStyle = `rgba(219, 248, 255, ${Math.max(0, .9 * (1 - t))})`;
+                ellipse(ctx, ripple.x, ripple.y, 1.5 + t * size * .068, .8 + t * size * .017);
+                ctx.strokeStyle = `rgba(219, 248, 255, ${Math.max(0, .75 * (1 - t))})`;
                 ctx.stroke();
             }
         }
@@ -810,7 +769,8 @@
                     angle: tilt,
                 };
             };
-            const mouth = projectPoint(character.mouth.x, character.mouth.y);
+            const mouthSpec = this.state.pose === "degraded" && character.degradedMouth ? character.degradedMouth : character.mouth;
+            const mouth = projectPoint(mouthSpec.x, mouthSpec.y);
             this.drawEffects({ w, size, center, base, floor, time, mouth, character, projectPoint });
         }
 
@@ -820,22 +780,21 @@
             const fade = this.transition
                 ? computeTransitionBlend(this.transition.elapsed, TRANSITION_SECONDS, this.reducedMotion) : 1;
             const t = this.reducedMotion ? 0 : this.poseTime;
-            const starY = base - size * .68;
+            const starY = base - size * (pose === "degraded" && character.degradedMouth ? .58 : .68);
             ctx.save();
             ctx.globalAlpha = fade;
             if (pose === "full") {
                 drawFist(ctx, Math.min(w - size * .12, center + size * .33), starY + size * .18, size * .102, time);
                 if (!this.reducedMotion) this.orbitStars(center, starY, size, time, "#FFF0A3", fade);
             } else if (pose === "degraded") {
-                drawDerpEyes(ctx, character.derpEyes, projectPoint, size, time, this.reducedMotion);
                 const tip = droolTip(mouth, size, time);
                 if (!this.reducedMotion) this.drool = stepDroolPhysics(this.drool, this.effectDt ?? 0, { ...tip, floor, gravity: size * 2.9 });
                 drawDrool(ctx, mouth, tip, floor, this.drool, size);
                 if (!this.reducedMotion) {
                     const drift = (t % 3.6) / 3.6;
-                    ctx.globalAlpha = fade * Math.sin(Math.PI * drift);
+                    ctx.globalAlpha = fade * Math.sin(Math.PI * drift) * .82;
                     drawGhost(ctx, center + size * (.28 + .04 * Math.sin(3 * time)),
-                        starY - size * (.12 + .14 * drift), size * .13);
+                        starY - size * (.12 + .14 * drift), size * .115);
                     this.orbitStars(mouth.x, starY - size * .10, size * .63, time, "#FFD872", fade);
                 }
             } else if (pose === "codex_outline") {

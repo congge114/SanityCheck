@@ -708,10 +708,11 @@ for (const [id, [mx, my, hasBlink]] of Object.entries(characters)) {
             }
         }
         if (mood === 'degraded') {
-            assert.ok(html.includes('class="pet-derp-eyes"'));
-            assert.ok(html.includes(`class="pet-mouth-drool" cx="${mx}" cy="${my}"`));
-            assert.ok(html.includes(`transform="translate(${mx} ${my + 12})" style="--pet-drop-distance:${93 - (my + 12)}px"`));
-            assert.ok(html.includes(`transform="translate(${mx} 95)"`));
+            const {x: dmx, y: dmy} = pet.PET_CHARACTERS[id].degradedMouth || pet.PET_CHARACTERS[id].mouth;
+            assert.ok(!html.includes('class="pet-derp-eyes"'));
+            assert.ok(html.includes(`class="pet-mouth-drool" cx="${dmx}" cy="${dmy}"`));
+            assert.ok(html.includes(`transform="translate(${dmx} ${dmy + 12})" style="--pet-drop-distance:${93 - (dmy + 12)}px"`));
+            assert.ok(html.includes(`transform="translate(${dmx} 95)"`));
             for (const part of ['pet-drool-strand', 'pet-drool-drop-1', 'pet-drool-drop-2', 'pet-drool-puddle', 'pet-soul',
                 'pet-dizzy-stars']) {
                 assert.ok(html.includes(part));

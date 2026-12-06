@@ -10,11 +10,11 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.3.0`（T18 二次元桌宠模式 + 液态玻璃悬浮窗 + Apple HIG 双层重塑 + 6 分类设置中心）
+  - 最新 Tag：`v3.3.1`（桌宠降智立绘萌系螺旋眼 `@_@` + Codex 坐地瘫坐姿 + 纤细水晶口水精修）
 - **验证基线**：
   - `pytest -q`：**639 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
-  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、降智斜眼斗鸡眼神、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
+  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -62,7 +62,14 @@
 
 ## 3. 版本更新记录（Changelog）
 
-### `v3.3.0` — 2026-12-07（T18）
+### `v3.3.1` — 2026-12-07（桌宠降智原画与口水特效精修）
+- **原生萌系螺旋眼 `@_@` 立绘**：移除覆盖在刘海上的夸张矢量白眼叠加，改为在三张 `degraded.webp` 眼眶内部绘制与 CrossPet 原画同款的柔和发光白螺旋彩瞳（完整保留刘海与睫毛自然压盖，Gemini 保留左粉＋右金异色瞳螺旋眼，全像素 384×384 RGBA 且零 `#FF0000`）。
+- **Codex 酱「瘫坐在地上」姿态重塑**：去掉行李箱与二郎腿，基于原画无接缝重塑为八字小靴子摊坐地上、白发与龙尾摊地、螺旋眼配发呆小张嘴 `"o"` 姿态，并新增 `degradedMouth: { x: 42.4, y: 56.8 }` 精准对齐坐姿口水与眩晕星芒高度（不影响站立打哈欠）。
+- **纤细水晶口水与柔和灵魂特效**：收敛过粗过实的亮蓝口水为纤细半透明水晶细丝、高光小水滴与轻柔水洼（Canvas 与 SVG 降级同步精修）。
+
+---
+
+### `v3.3.0` — 2026-12-07（commit `8784f91` · T18）
 **主题：二次元桌宠模式（Codex 酱 / Gemini 酱 / Claude 酱）+ 液态玻璃悬浮窗 + 6 分类「设置」中心**
 
 - **跨平台 `pywebview` 双窗桌面伴侣生命周期**（`core/config.py`、`core/desktop_shell.py`、`main.py`、`app.py`、`api/routes.py`）：
@@ -70,7 +77,7 @@
   - `DesktopShellController` 在 `--desktop` 模式预建固定尺寸宽裕透明无边框置顶伴侣画布（桌宠 `452×446` / 悬浮窗 `364×428`，`hidden=True, frameless=True, transparent=True, easy_drag=False`）：关闭主窗口时自动隐藏主面板并驻留桌宠/悬浮窗；**展开/收起气泡全程零 `NSWindow.resize()` 调用**，并在 macOS 首次显示前应用 `NSWindowStyleMaskBorderless`、`NSWindowAnimationBehaviorNone`、`NSColor.clearColor`、`WKWebView drawsBackground=False` 与 **30Hz 原生 `NSTimer` + `set_hit_rects` 点击穿透**（拖拽期间检测 `NSEvent.pressedMouseButtons()` 防止断触），彻底根治点击桌宠时的白底闪烁与卡顿；同时修复 macOS `pywebview` 桌宠退出死锁（伴侣改走 `POST /api/desktop/quit` 规避 `js_bridge_call` 非守护线程、`quit_app()` 立即隐藏并延迟 150ms 销毁窗口 + 投递 `NSEventTypeApplicationDefined` 唤醒 `NSApp`，并在 `main.py` 退出兜底清理残留桥接线程），保留 Windows EdgeChromium DPI 缩放换算、macOS `Cmd+Q` 正常退出与系统「降低透明度」状态探测（`get_reduce_transparency`）。
 - **Codex 酱 / Gemini 酱 / Claude 酱 60fps Live2D 风格弹性网格连续动画引擎与自动走墙趴边**（`static/pets/`、`static/pet-art.js`、`static/pet-art.css`、`static/pet-animator.js`）：
   - 参考并基于 `lokicorvus/crosspet`（CC BY-NC-SA 4.0 授权，详见 `static/pets/LICENSE.md`）整合 **53 张** 384×384 透明底 Retina WebP 拟人化立绘（含核心态、自然眨眼、伸懒腰/打哈欠/哼歌/摸头/思考、左/右贴壁零缝隙趴边与探头偷看），全像素通过 Windows `TransparencyKey (#FF0000)` 零冲突校验。
-  - 全新 `static/pet-animator.js`（`PetCanvasAnimator`）在 HiDPI `<canvas>` 上以 60fps 运行 **24 切片水平弹性网格形变 + 解析阻尼弹簧骨架物理**：实时驱动连贯呼吸波、发丝/裙摆微摆、鼠标微视差跟随、3 帧平滑自然眨眼、拖拽水平速度惯性钟摆倾斜；任意形态切换采用 **预备下蹲 → 峰值预乘混合（`lighter` 零半透变薄）→ 弹性回弹** 连贯过渡并可无缝打断；内置抛物线双跳+落地尘土（**合格**）、金色握拳徽章+星芒环绕（**满血**）、**降智斜眼失焦眼神**（左眼左上、右眼右下带独立醉酒微漂移，完整保留 Gemini 粉金异色瞳）+ 重力加速度滴落口水珠+脚底双圈扩散涟漪+漂浮灵魂（**降智**）以及 `prefers-reduced-motion` 静止降级。
+  - 全新 `static/pet-animator.js`（`PetCanvasAnimator`）在 HiDPI `<canvas>` 上以 60fps 运行 **24 切片水平弹性网格形变 + 解析阻尼弹簧骨架物理**：实时驱动连贯呼吸波、发丝/裙摆微摆、鼠标微视差跟随、3 帧平滑自然眨眼、拖拽水平速度惯性钟摆倾斜；任意形态切换采用 **预备下蹲 → 峰值预乘混合（`lighter` 零半透变薄）→ 弹性回弹** 连贯过渡并可无缝打断；内置抛物线双跳+落地尘土（**合格**）、金色握拳徽章+星芒环绕（**满血**）、**萌系原生螺旋眼 `@_@`（完整保留 Gemini 粉金异色瞳螺旋眼，Codex 改为瘫坐地上八字腿姿势）** + 纤细半透明水晶口水滴落+脚底双圈扩散涟漪+漂浮灵魂（**降智**）以及 `prefers-reduced-motion` 静止降级。
   - **三角色深度人设台词库 + 9 套专属待机动画与主人互动**（`static/pet-art.js`、`static/pet-animator.js`、`static/companion.js`）：
     - **Codex 酱（GPT 娘 · 全能靠谱/班味六边形前辈）**：总分总列提纲（`① ② ③`）、摸鱼甩注释（`// 其余自行补充`）、高情商捧哏（`✨🚀`）与画 `\$200` 大饼彩蛋互动；台词涵盖「好的，我们可以从以下几个方面来看」「这是一个非常深刻且有洞察力的问题」「作为一个人工智能语言模型……」。
     - **Gemini 酱（多模态少女 · 灵动花哨魔术师）**：反重力漂浮 + 四芒星环绕、Nano Banana 香蕉魔术画笔（附彩虹星轨）、一眼看图扫描框特效与递 Nano 香蕉彩蛋互动；保留粉金异色瞳与「我看了一眼图」招牌梗。

@@ -16,7 +16,7 @@
     const PET_CHARACTERS = {
         codex: {
             id: "codex", name: "Codex 酱", title: "GPT 娘 · 六边形前辈", personality: "全能靠谱 · 班味高情商",
-            accent: "#7A8FA8", hasBlink: true, mouth: { x: 46, y: 43.5 },
+            accent: "#7A8FA8", hasBlink: true, mouth: { x: 46, y: 43.5 }, degradedMouth: { x: 42.4, y: 56.8 },
             derpEyes: {
                 skin: "#FDF5F2",
                 left: { x: 39.0, y: 39.2, rx: 4.7, ry: 4.1, tilt: -3, iris: "#8D97DC", ring: "#575F9E" },
@@ -344,48 +344,29 @@
         </g>`;
     }
 
-    function renderDerpEyesSvg(derpEyes) {
-        if (!derpEyes) return "";
-        const eye = (spec, px, py) => {
-            const { x, y, rx, ry, tilt, iris, ring } = spec;
-            const r = Math.min(rx, ry) * 0.44;
-            return `<g transform="translate(${x} ${y}) rotate(${tilt})">
-                <ellipse cx="0" cy="0" rx="${(rx * 1.07).toFixed(2)}" ry="${(ry * 1.07).toFixed(2)}" fill="${derpEyes.skin || "#FDF3EE"}"/>
-                <ellipse cx="0" cy="0" rx="${rx}" ry="${ry}" fill="#FBFBFF" stroke="${derpEyes.lash}" stroke-opacity=".35" stroke-width=".42"/>
-                <circle cx="${(rx * px).toFixed(2)}" cy="${(ry * py).toFixed(2)}" r="${r.toFixed(2)}" fill="${iris}" stroke="${ring}" stroke-width=".35"/>
-                <circle cx="${(rx * px).toFixed(2)}" cy="${(ry * py).toFixed(2)}" r="${(r * 0.44).toFixed(2)}" fill="#252233"/>
-                <circle cx="${(rx * px - r * 0.26).toFixed(2)}" cy="${(ry * py - r * 0.26).toFixed(2)}" r="${(r * 0.22).toFixed(2)}" fill="#FFFFFF"/>
-                <path d="M${(-rx * 1.04).toFixed(2)} ${(-ry * 0.22).toFixed(2)}Q0 ${(-ry * 1.24).toFixed(2)} ${(rx * 1.04).toFixed(2)} ${(-ry * 0.22).toFixed(2)}"
-                      fill="none" stroke="${derpEyes.lash}" stroke-width=".85" stroke-linecap="round"/>
-            </g>`;
-        };
-        return `<g class="pet-derp-eyes">${eye(derpEyes.left, -0.46, -0.45)}${eye(derpEyes.right, 0.48, 0.45)}</g>`;
-    }
-
     function renderDrool(c, fill) {
-        const { x: mx, y: my } = c.mouth;
-        const drop = "M0-2.6C-.4-1.1-1.35-.2-1.35.8a1.35 1.35 0 0 0 2.7 0C1.35-.2.4-1.1 0-2.6Z";
+        const { x: mx, y: my } = c.degradedMouth || c.mouth;
+        const drop = "M0-2.0C-.32-.85-1.0-.15-1.0.6a1.0 1.0 0 0 0 2.0 0C1.0-.15.32-.85 0-2.0Z";
         return `<g class="pet-drool-fx">
-            ${renderDerpEyesSvg(c.derpEyes)}
-            <ellipse class="pet-mouth-drool" cx="${mx}" cy="${my}" rx="1.45" ry=".7" fill="#765163" opacity=".7"/>
+            <ellipse class="pet-mouth-drool" cx="${mx}" cy="${my}" rx="1.0" ry=".55" fill="#946072" opacity=".55"/>
             <g transform="translate(${mx} ${my})">
                 <g class="pet-drool-strand">
-                    <path d="M-.65.1C.5 3-1.4 7-.8 11c.3 1.9-.5 4.3.8 4.9 1.8.8 2.4-1.5 1.6-3.5C.4 9 2 4.2.65.1Z"
-                          fill="${fill}" stroke="#8ECDEC" stroke-width=".3"/>
-                    <path d="M.2 2.4C.7 5.5-.6 8 .1 10.8" fill="none" stroke="#F3FCFF" stroke-width=".45" stroke-linecap="round"/>
+                    <path d="M-.45.1C.2 2.4-.75 5.4-.45 7.8c.2 1.2-.2 2.3.55 2.6 1.05.4 1.35-.9.9-2.1C.35 6.1 1.15 2.8.45.1Z"
+                          fill="${fill}" fill-opacity=".82" stroke="#9CE0F8" stroke-width=".24"/>
+                    <path d="M.1 1.8C.45 4.2-.25 6.0.1 7.8" fill="none" stroke="#FFFFFF" stroke-opacity=".88" stroke-width=".36" stroke-linecap="round"/>
                 </g>
             </g>
             <g transform="translate(${mx} ${my + 12})" style="--pet-drop-distance:${93 - (my + 12)}px"
-               fill="${fill}" stroke="#81CAE9" stroke-width=".32">
+               fill="${fill}" fill-opacity=".82" stroke="#96D8F4" stroke-width=".25">
                 <path class="pet-drool-drop-1" d="${drop}"/>
                 <path class="pet-drool-drop-2" d="${drop}"/>
             </g>
             <g transform="translate(${mx} 95)">
-                <path class="pet-drool-puddle" d="M-8.3 0C-8.1-1.8-4-2.3-.8-2.3 2.9-2.4 8.5-1.6 8.5.2 8.5 2.8-8.7 2.7-8.3 0Z"
-                      fill="${fill}" stroke="#86CDEB" stroke-width=".45"/>
-                <ellipse class="pet-drool-ripple" rx="6.2" ry="1.6" fill="none" stroke="#E9FAFF" stroke-width=".6"/>
-                <path class="pet-drool-splash" d="M-3-.9-4.4-2.7M2.9-.9 4.2-2.7M.2-1.2.5-3.6"
-                      fill="none" stroke="#BAEDFF" stroke-width=".75" stroke-linecap="round"/>
+                <path class="pet-drool-puddle" d="M-5.8 0C-5.6-1.2-2.8-1.6-.6-1.6 2.0-1.7 5.9-1.1 5.9.1 5.9 1.8-6.1 1.8-5.8 0Z"
+                      fill="${fill}" fill-opacity=".62" stroke="#9AD9F3" stroke-width=".35"/>
+                <ellipse class="pet-drool-ripple" rx="4.8" ry="1.2" fill="none" stroke="#E9FAFF" stroke-opacity=".75" stroke-width=".5"/>
+                <path class="pet-drool-splash" d="M-2.4-.7-3.4-2.1M2.3-.7 3.3-2.1M.15-1.0.4-2.8"
+                      fill="none" stroke="#C8F1FF" stroke-width=".6" stroke-linecap="round"/>
             </g>
             <g transform="translate(80 16)">
                 <g class="pet-soul">
