@@ -25,7 +25,7 @@ from core.platform import is_windows
 from core.storage import StorageManager, _SCHEMA
 from probe import agent_models
 from probe.agent_models import _local_models, _parse_agy_models, clear_agent_models_cache, discover_agent_models
-from probe.codex_runner import SandboxContext
+from probe.codex_runner import CodexCLIInfo, SandboxContext
 from probe.network import (
     ANTHROPIC_URL, CHATGPT_URL, CLAUDE_WEB_URL, GEMINI_MODELS_URL, OPENAI_MODELS_URL, NetworkProbe,
 )
@@ -298,6 +298,7 @@ _AGY = r'''
 import json
 from pathlib import Path
 import sys
+import time
 
 name, *args = sys.argv[1:]
 native = NATIVE
@@ -334,6 +335,11 @@ emit("init", conversation_id="agy-session")
 usage = {"input_tokens": 31, "output_tokens": 10, "thinking_tokens": 7, "cached_input_tokens": 3}
 if native:
     emit("step_update", step_update={"conversation_id": "agy-session", "text_delta": prompt[:2]})
+    if prompt == "中文首轮":
+        deadline = time.monotonic() + 5
+        while not Path("callback-ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert Path("callback-ready").exists(), "step_update callback was not awaited during streaming"
     emit("step_update", step_update={"text_delta": prompt[2:]})
     emit("result", result={"status": "SUCCESS", "conversation_id": "agy-session", "usage": usage})
 else:
@@ -362,11 +368,19 @@ async def test_antigravity_discovery_effort_resume_and_stream_events(
     assert runner.resume_flag(cli.supported_flags) == "--conversation"
     async with SandboxContext() as box:
         events = []
+
+        async def on_event(event: dict[str, Any]) -> None:
+            events.append(event)
+            if native and event["type"] == "step_update" and len(events) == 2:
+                await asyncio.sleep(0)
+                (box.sandbox_dir / "callback-ready").touch()
+
         output = await runner.execute_turn(
-            "中文首轮", box.sandbox_dir, codex_model="gemini-test", reasoning_effort="high", on_event=events.append,
+            "中文首轮", box.sandbox_dir, codex_model="gemini-test", reasoning_effort="high", on_event=on_event,
         )
         assert output.exit_code == 0 and not output.failed, output.stderr
         assert output.thread_id == "agy-session" and output.agent_message == "中文首轮"
+        assert output.saw_stream_activity and output.streamed_event_count == len(events) == 4
         assert (output.input_tokens, output.output_tokens, output.reasoning_tokens, output.cached_input_tokens) == (31, 10, 7, 3)
         if not native:
             assert output.reasoning_events_count == 1 and output.reasoning_chars == 4
@@ -379,6 +393,89 @@ async def test_antigravity_discovery_effort_resume_and_stream_events(
         assert resumed.exit_code == 0 and resumed.agent_message == "中文续轮"
         with pytest.raises(ValueError, match="Invalid reasoning effort"):
             await runner.execute_turn("中文", box.sandbox_dir, reasoning_effort="high;invalid")
+
+
+@pytest.fixture
+def agy_step_runner(make_vendor_cli) -> GeminiCLIRunner:
+    entry = make_vendor_cli("agy", '''
+import json
+import sys
+import time
+
+request = json.loads(sys.stdin.buffer.read())
+stream = json.loads(request["message"]["content"])
+for event in stream["events"]:
+    print(json.dumps(event), flush=True)
+if stream.get("hang"):
+    print("process stderr", file=sys.stderr, flush=True)
+    time.sleep(30)
+''')
+    runner = GeminiCLIRunner()
+    runner.cli_info = CodexCLIInfo(binary=entry, supported_flags=frozenset({
+        "-p", "--mode", "--output-format", "--input-format",
+    }))
+    return runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step_type", [None, "tool", "agent_response"])
+async def test_antigravity_handshake_does_not_count_as_activity(
+    agy_step_runner: GeminiCLIRunner, tmp_path: Path, step_type: str | None,
+) -> None:
+    events = [{"event": "init", "conversation_id": "session"}]
+    events.extend({"event": "step_update", "step_update": {"step_type": kind, "state": "DONE"}}
+                  for kind in ("user_input", "system_message"))
+    if step_type is not None:
+        events.append({"event": "step_update", "step_update": {"step_type": step_type}})
+
+    output = await agy_step_runner.execute_turn(json.dumps({"events": events}), tmp_path)
+
+    assert output.exit_code == 0 and output.thread_id == "session"
+    assert output.streamed_event_count == len(events)
+    assert output.saw_stream_activity is (step_type is not None)
+    assert output.input_tokens == output.output_tokens == 0 and output.agent_message == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hang", [False, True], ids=["final-usage", "timeout"])
+async def test_antigravity_step_usage_and_errors_survive_streaming(
+    agy_step_runner: GeminiCLIRunner, tmp_path: Path, hang: bool,
+) -> None:
+    eof = "stream reading error: unexpected EOF"
+    events = [
+        {"event": "step_update", "step_update": {
+            "step_type": "agent_response", "state": "RUNNING", "usage": {"input_tokens": 1000},
+        }},
+        {"event": "step_update", "step_update": {
+            "step_type": "agent_response", "state": "done",
+            "usage": {"input_tokens": 10, "output_tokens": 2, "thinking_tokens": 5, "cache_read_tokens": 4},
+        }},
+        {"event": "step_update", "step_update": {
+            "step_type": "agent_response", "state": "DONE",
+            "usage": {"input_tokens": 7, "output_tokens": 3, "reasoning_tokens": 6, "cached_input_tokens": 1},
+        }},
+        {"event": "step_update", "step_update": {
+            "tool_info": {"error_details": {"message": "stream reading error:\n unexpected EOF"}},
+        }},
+        {"event": "step_update", "step_update": {"error_message": eof, "error": "x" * 400}},
+    ]
+    if not hang:
+        events.append({"event": "result", "result": {
+            "status": "SUCCESS",
+            "usage": {"input_tokens": 21, "output_tokens": 8, "reasoning_tokens": 12, "cached_input_tokens": 6},
+        }})
+
+    output = await agy_step_runner.execute_turn(
+        json.dumps({"events": events, "hang": hang}), tmp_path, timeout_sec=5.0, idle_timeout_sec=0.01,
+    )
+
+    assert output.timed_out is hang and not output.stalled
+    assert output.saw_stream_activity and output.streamed_event_count == len(events)
+    assert (output.input_tokens, output.output_tokens, output.reasoning_tokens, output.cached_input_tokens) == (
+        (17, 5, 11, 5) if hang else (21, 8, 12, 6)
+    )
+    stderr_lines = output.stderr.splitlines()
+    assert stderr_lines == (["process stderr"] if hang else []) + [eof, "x" * 300]
 
 
 def test_antigravity_diagnostics_for_unknown_protocol_and_error_usage() -> None:

@@ -231,16 +231,18 @@ class SanityScorer:
                     )
 
         case_results = benchmark_report.case_results if benchmark_report is not None else []
+        timeout_cases = sum(case.status == "timeout" for case in case_results)
         zero_token_timeouts = sum(
             case.status == "timeout" and case.input_tokens == case.output_tokens == 0 for case in case_results
         )
+        all_zero_token_timeout = bool(timeout_cases) and zero_token_timeouts == timeout_cases
         weights = {case.id: max(0.0, case.weight) for case in suite.cases} if suite else {}
         completed = [(case.score, weights.get(case.case_id, 1.0))
                      for case in case_results if case.status in {"passed", "failed"}]
         completed_weight = sum(weight for _, weight in completed)
         completed_score = sum(score * weight for score, weight in completed) / completed_weight if completed_weight else None
         timeout_driven_drop = (
-            bool(zero_token_timeouts) and objective < profile.bench_pass_threshold
+            bool(timeout_cases) and objective < profile.bench_pass_threshold
             and (completed_score is None or completed_score >= profile.bench_pass_threshold)
         )
         last_run = recent_runs[0] if recent_runs else {}
@@ -254,7 +256,8 @@ class SanityScorer:
         )
         code, title, detail, action = _attribute(
             network_report, benchmark_report, ip, baseline, session_risk, objective, profile.bench_pass_threshold,
-            zero_token_timeouts if timeout_driven_drop else 0, completed_score,
+            timeout_cases if timeout_driven_drop else 0, completed_score,
+            all_zero_token_timeout=all_zero_token_timeout,
         )
         if gradient_alert is not None:
             if (gateway in {None, GatewayStatus.CLEAN} and ip >= 75
@@ -529,7 +532,7 @@ def _benchmark_latency(
 def _attribute(
     network: NetworkProbeReport | None, benchmark: BenchmarkReport | None,
     ip: float, baseline: BaselineComparison, session_risk: bool, bench: float, pass_threshold: float,
-    zero_token_timeouts: int, completed_score: float | None,
+    timeout_cases: int = 0, completed_score: float | None = None, *, all_zero_token_timeout: bool = True,
 ) -> tuple[AttributionCode, str, str, str]:
     if network is not None and network.dual_channel.proxy_effective is False:
         return (AttributionCode.PROXY_MISCONFIGURED, "代理出口配置异常",
@@ -554,12 +557,21 @@ def _attribute(
                 "若怀疑旧 Session Token 风控标签残留，请先备份并清理认证缓存，"
                 "再执行 codex login 重新登录，用同一模型复测。")
 
-    if zero_token_timeouts and ip >= 75 and (network is None or network.scoring_gateway.status == GatewayStatus.CLEAN):
+    if timeout_cases:
         completed_detail = ("没有可计分的已完成题目。" if completed_score is None else
                             f"已完成题目加权均分 {completed_score:.1f}，达到 {pass_threshold:g} 分。")
-        return (AttributionCode.CODEX_RUNTIME_ERROR, "部分题目 0-Token 响应超时，非模型降智",
-                f"{zero_token_timeouts} 题在收到任何 Token 前超时。{completed_detail}",
-                "排查代理连接稳定性，或在偏好设置调大单题超时倍率后用同一模型复测。")
+        if ip >= 75 and (network is None or network.scoring_gateway.status == GatewayStatus.CLEAN):
+            if all_zero_token_timeout:
+                return (AttributionCode.CODEX_RUNTIME_ERROR, "部分题目 0-Token 响应超时，非模型降智",
+                        f"{timeout_cases} 题在收到任何 Token 前超时。{completed_detail}",
+                        "排查代理连接稳定性，或在偏好设置调大单题超时倍率后用同一模型复测。")
+            return (AttributionCode.CODEX_RUNTIME_ERROR, "部分题目响应超时，非模型降智",
+                    f"{timeout_cases} 题响应超时拉低总分。{completed_detail}",
+                    "检查代理稳定性、更换更快模型/调低推理强度，或适当调整超时倍率后复测。")
+        if completed_score is not None and completed_score >= pass_threshold:
+            return (AttributionCode.CODEX_RUNTIME_ERROR, "部分题目响应超时，已完成题达标（出口风险或延迟偏高）",
+                    f"{timeout_cases} 题响应超时导致总分偏低，IP 子分为 {ip:.1f}。{completed_detail}",
+                    "已完成题目表现达标；请优先检查代理断流/切换高纯净稳定节点，或调低推理强度后复测。")
 
     if benchmark is None:
         if ip < 55:

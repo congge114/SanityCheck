@@ -8,7 +8,7 @@ import os
 import re
 import signal
 import stat
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
@@ -102,6 +102,121 @@ def snapshot_hashes(sandbox_dir: Path, *, exclude_internal: bool = False) -> dic
     return hashes
 
 
+def _grant_windows_current_user_access(path: Path) -> None:
+    """Add an inheritable explicit Full Control ACE for the current user on Windows.
+
+    Python 3.12's TemporaryDirectory creates a protected DACL granting access via
+    OWNER RIGHTS instead of the caller's explicit SID. If an external sandboxed CLI
+    (such as Codex CLI's Windows sandbox user) creates new files or __pycache__
+    directories inside the sandbox, those objects are owned by the sandbox account,
+    leaving the current user with WinError 5 (Access Denied) during validation and
+    cleanup. Keeping SE_DACL_PROTECTED avoids inheriting unrelated parent ACEs.
+    """
+    if os.name != "nt":
+        return
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    advapi = c.WinDLL("advapi32", use_last_error=True)
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    ptr = c.c_void_p
+
+    class SidAndAttributes(c.Structure):
+        _fields_ = [("sid", ptr), ("attributes", w.DWORD)]
+
+    class Trustee(c.Structure):
+        _fields_ = [
+            ("multiple_trustee", ptr),
+            ("multiple_trustee_operation", c.c_int),
+            ("trustee_form", c.c_int),
+            ("trustee_type", c.c_int),
+            ("name", ptr),
+        ]
+
+    class ExplicitAccess(c.Structure):
+        _fields_ = [
+            ("permissions", w.DWORD),
+            ("mode", c.c_int),
+            ("inheritance", w.DWORD),
+            ("trustee", Trustee),
+        ]
+
+    kernel.GetCurrentProcess.argtypes, kernel.GetCurrentProcess.restype = [], w.HANDLE
+    kernel.CloseHandle.argtypes, kernel.CloseHandle.restype = [w.HANDLE], w.BOOL
+    kernel.LocalFree.argtypes, kernel.LocalFree.restype = [ptr], ptr
+    advapi.OpenProcessToken.argtypes, advapi.OpenProcessToken.restype = [
+        w.HANDLE, w.DWORD, c.POINTER(w.HANDLE),
+    ], w.BOOL
+    advapi.GetTokenInformation.argtypes, advapi.GetTokenInformation.restype = [
+        w.HANDLE, c.c_int, ptr, w.DWORD, c.POINTER(w.DWORD),
+    ], w.BOOL
+    advapi.GetNamedSecurityInfoW.argtypes, advapi.GetNamedSecurityInfoW.restype = [
+        w.LPCWSTR, c.c_int, w.DWORD, c.POINTER(ptr), c.POINTER(ptr),
+        c.POINTER(ptr), c.POINTER(ptr), c.POINTER(ptr),
+    ], w.DWORD
+    advapi.GetSecurityDescriptorControl.argtypes, advapi.GetSecurityDescriptorControl.restype = [
+        ptr, c.POINTER(w.WORD), c.POINTER(w.DWORD),
+    ], w.BOOL
+    advapi.SetEntriesInAclW.argtypes, advapi.SetEntriesInAclW.restype = [
+        w.ULONG, c.POINTER(ExplicitAccess), ptr, c.POINTER(ptr),
+    ], w.DWORD
+    advapi.SetNamedSecurityInfoW.argtypes, advapi.SetNamedSecurityInfoW.restype = [
+        w.LPCWSTR, c.c_int, w.DWORD, ptr, ptr, ptr, ptr,
+    ], w.DWORD
+
+    token = w.HANDLE()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, c.byref(token)):
+        raise c.WinError(c.get_last_error())
+    try:
+        needed = w.DWORD()
+        advapi.GetTokenInformation(token, 1, None, 0, c.byref(needed))
+        if not needed.value:
+            raise c.WinError(c.get_last_error())
+        buffer = c.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(token, 1, buffer, needed.value, c.byref(needed)):
+            raise c.WinError(c.get_last_error())
+        user_sid = c.cast(buffer, c.POINTER(SidAndAttributes)).contents.sid
+
+        old_dacl = ptr()
+        descriptor = ptr()
+        err = advapi.GetNamedSecurityInfoW(
+            str(path), 1, 4, None, None, c.byref(old_dacl), None, c.byref(descriptor),
+        )
+        if err:
+            if err in {1, 50, 87, 120}:  # Non-ACL filesystems (e.g. FAT32/exFAT).
+                return
+            raise c.WinError(err)
+        try:
+            if not old_dacl.value:
+                return
+            control = w.WORD()
+            revision = w.DWORD()
+            flags = 4  # DACL_SECURITY_INFORMATION
+            if advapi.GetSecurityDescriptorControl(descriptor, c.byref(control), c.byref(revision)):
+                if control.value & 0x1000:  # SE_DACL_PROTECTED
+                    flags |= 0x80000000  # PROTECTED_DACL_SECURITY_INFORMATION
+            entry = ExplicitAccess(
+                permissions=0x001F01FF,  # FILE_ALL_ACCESS
+                mode=1,  # GRANT_ACCESS
+                inheritance=0x3,  # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+                trustee=Trustee(None, 0, 0, 1, user_sid),  # TRUSTEE_IS_SID, TRUSTEE_IS_USER
+            )
+            new_dacl = ptr()
+            err = advapi.SetEntriesInAclW(1, c.byref(entry), old_dacl, c.byref(new_dacl))
+            if err:
+                raise c.WinError(err)
+            try:
+                err = advapi.SetNamedSecurityInfoW(str(path), 1, flags, None, None, new_dacl, None)
+                if err and err not in {1, 50, 87, 120}:
+                    raise c.WinError(err)
+            finally:
+                kernel.LocalFree(new_dacl)
+        finally:
+            kernel.LocalFree(descriptor)
+    finally:
+        kernel.CloseHandle(token)
+
+
 class SandboxContext:
     def __init__(self, fixtures: list[FixtureFile] | None = None) -> None:
         self.fixtures = fixtures or []
@@ -113,6 +228,8 @@ class SandboxContext:
         self._temporary = TemporaryDirectory(prefix="sanitycheck_sbx_")
         self.sandbox_dir = Path(self._temporary.name).resolve()
         try:
+            if is_windows():
+                _grant_windows_current_user_access(self.sandbox_dir)
             for fixture in self.fixtures:
                 case_path_parts(fixture.path)
                 path = safe_resolve_under_sandbox(self.sandbox_dir, fixture.path)
@@ -130,7 +247,7 @@ class SandboxContext:
         try:
             await asyncio.shield(cleanup)
         except asyncio.CancelledError:
-            await cleanup
+            await asyncio.gather(cleanup, return_exceptions=True)
             raise
 
     async def _cleanup(self) -> None:
@@ -181,6 +298,22 @@ class CodexTurnOutput:
     reasoning_duration_ms: float = 0.0
     reasoning_chars: int = 0
     stalled: bool = False
+    saw_stream_activity: bool = False
+    streamed_event_count: int = 0
+
+
+def _error_text(error: Any) -> str:
+    value = error.get("message") if isinstance(error, dict) else error
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _step_update_errors(payload: dict[str, Any]) -> Iterator[str]:
+    tool_info = payload.get("tool_info")
+    for row in (payload, tool_info):
+        if isinstance(row, dict):
+            for key in ("error", "error_message", "error_details"):
+                if error := _error_text(row.get(key)):
+                    yield error
 
 
 def child_job(proc: asyncio.subprocess.Process) -> Callable[[], None]:
@@ -435,6 +568,7 @@ async def run_cli_turn(
     on_event: EventCallback | None, consume: Callable[[dict[str, Any], CodexTurnOutput], None],
     *, secrets: tuple[str, ...] = (), idle_timeout_sec: float | None = None,
     proxy_override: str | None = None,
+    normalize_event: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> CodexTurnOutput:
     if cancel_event is not None and cancel_event.is_set():
         result.cancelled = True
@@ -486,31 +620,47 @@ async def run_cli_turn(
                 raw.append(safe_text)
                 if text.strip():
                     last_activity = received_at
+                    result.saw_stream_activity = True
                 fallback.append(safe_text)
                 continue
             safe_event = redact_secrets(event, secrets)
             if safe_event != event:
                 safe_text = json.dumps(safe_event, ensure_ascii=False) + ("\n" if text.endswith("\n") else "")
             raw.append(safe_text)
-            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            dispatched = None
+            if isinstance(safe_event, dict):
+                if normalize_event is not None:
+                    dispatched = normalize_event(safe_event)
+                elif isinstance(safe_event.get("type"), str):
+                    dispatched = safe_event
+            if dispatched is None or not isinstance(event_type := dispatched.get("type"), str):
                 fallback.append(safe_text)
                 continue
-            if event["type"] not in {"thread.started", "turn.started"}:
+            result.streamed_event_count += 1
+            step = dispatched.get("step_update")
+            handshake = event_type in {"thread.started", "turn.started", "init"} or (
+                event_type == "step_update" and isinstance(step, dict)
+                and step.get("step_type") in ("user_input", "system_message")
+                and not any(step.get(key) for key in (
+                    "text_delta", "delta", "tool_name", "usage", "error", "error_message", "error_details",
+                ))
+            )
+            if not handshake:
                 last_activity = received_at
-            event = safe_event
-            item = event.get("item")
+                result.saw_stream_activity = True
+            item = dispatched.get("item")
             if isinstance(item, dict) and item.get("type") == "reasoning":
                 item_id = item.get("id")
                 key = item_id if isinstance(item_id, str) else None
-                if event["type"] in {"item.started", "item.updated"}:
+                if event_type in {"item.started", "item.updated"}:
                     reasoning_started_at.setdefault(key, received_at)
-                elif event["type"] == "item.completed":
+                elif event_type == "item.completed":
                     began = reasoning_started_at.pop(key, previous_event_at)
                     result.reasoning_duration_ms += (received_at - began) * 1000
             previous_event_at = received_at
-            consume(event, result)
+            consume(dispatched, result)
             if on_event is not None:
-                pending = on_event(event)
+                pending = on_event(dispatched)
                 if inspect.isawaitable(pending):
                     await pending
 
@@ -570,7 +720,12 @@ async def run_cli_turn(
 
     result.exit_code = proc.returncode
     result.raw_stdout = "".join(raw)
-    result.stderr = redact_secrets(b"".join(errors).decode("utf-8", errors="replace"), wire_secrets)
+    stderr = redact_secrets(b"".join(errors).decode("utf-8", errors="replace"), wire_secrets)
+    if result.stderr:
+        stream_stderr = redact_secrets(result.stderr, wire_secrets)
+        result.stderr = "\n".join(part for part in (stderr.rstrip(), stream_stderr) if part)
+    else:
+        result.stderr = stderr
     result.agent_message = redact_secrets(result.agent_message or "".join(fallback), secrets)
     result.duration_ms = (perf_counter() - started) * 1000
     return result

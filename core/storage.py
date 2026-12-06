@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -50,6 +52,30 @@ CREATE INDEX IF NOT EXISTS diagnostic_runs_tier_idx ON diagnostic_runs(tier, sta
 CREATE INDEX IF NOT EXISTS sniffer_timestamp_idx ON sniffer_events(timestamp, event_id);
 """
 
+_INIT_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_INIT_MAX_ATTEMPTS = 20
+
+
+def _init_lock(path: Path) -> asyncio.Lock:
+    key = os.path.normcase(str(path.resolve()))
+    loop = asyncio.get_running_loop()
+    loop_locks = _INIT_LOCKS.get(loop)
+    if loop_locks is None:
+        loop_locks = weakref.WeakValueDictionary()
+        _INIT_LOCKS[loop] = loop_locks
+    lock = loop_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[key] = lock
+    return lock
+
+
+def _is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
 
 def _timestamp(value: datetime | None) -> str | None:
     if value is None:
@@ -64,24 +90,31 @@ class StorageManager:
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
-        async with aiosqlite.connect(self.db_path, timeout=5) as db:
+        async with aiosqlite.connect(self.db_path, timeout=10) as db:
             db.row_factory = aiosqlite.Row
+            await db.execute("PRAGMA busy_timeout=10000")
             await db.execute("PRAGMA foreign_keys=ON")
             yield db
 
     async def init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        async with self._connect() as db:
-            for attempt in range(5):
+        async with _init_lock(self.db_path):
+            delay = 0.02
+            for attempt in range(1, _INIT_MAX_ATTEMPTS + 1):
                 try:
-                    await db.execute("PRAGMA journal_mode=WAL")
-                    break
+                    async with self._connect() as db:
+                        async with db.execute("PRAGMA journal_mode") as query:
+                            row = await query.fetchone()
+                        if not row or str(row[0]).lower() != "wal":
+                            await db.execute("PRAGMA journal_mode=WAL")
+                        await db.executescript(_SCHEMA)
+                        await self._apply_migrations(db)
+                    return
                 except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc).lower() or attempt == 4:
+                    if not _is_sqlite_busy(exc) or attempt == _INIT_MAX_ATTEMPTS:
                         raise
-                    await asyncio.sleep(0.05 * (attempt + 1))
-            await db.executescript(_SCHEMA)
-            await self._apply_migrations(db)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 1.5, 0.25)
 
     @staticmethod
     async def _apply_migrations(db: aiosqlite.Connection) -> None:

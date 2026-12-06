@@ -14,12 +14,16 @@ from core.models import BenchmarkCase, BenchmarkReport, BenchmarkSuite, CaseResu
 from probe.captcha_gen import write_captcha_png
 from probe.case_generator import CaseTemplateEngine, resolve_seed
 from probe.codex_runner import (
-    CodexTurnOutput, SandboxContext, case_path_parts, file_sha256, safe_resolve_under_sandbox,
+    CodexTurnOutput, SandboxContext, _error_text, _step_update_errors,
+    case_path_parts, file_sha256, safe_resolve_under_sandbox,
 )
 from probe.llm_judge import LLMJudgeEvaluator
 from probe.runners.base import BaseAgentRunner, redact_secrets
 from probe.suite_loader import SuiteLoader
 from probe.validators import ValidationContext, evaluate_case_validators
+
+_MAX_PER_TURN_SEC = 600.0
+_MAX_LLM_BUDGET_SEC = 900.0
 
 
 def _effective_case_budgets(
@@ -29,8 +33,8 @@ def _effective_case_budgets(
     base = float(case.timeout_sec)
     efforts = {"low": 1.0, "minimal": 1.0, "none": 1.0, "high": 1.6, "xhigh": 2.0, "max": 2.0, "ultra": 2.0}
     factor = efforts.get((reasoning_effort or "").lower(), 1.25) if base >= 10 else 1.0
-    per_turn = min(600.0, base * factor * timeout_multiplier)
-    llm_budget = min(900.0, per_turn * (1.0 + 0.75 * len(case.follow_up_turns)))
+    per_turn = min(_MAX_PER_TURN_SEC, base * factor * timeout_multiplier)
+    llm_budget = min(_MAX_LLM_BUDGET_SEC, per_turn * (1.0 + 0.75 * len(case.follow_up_turns)))
     return per_turn, llm_budget, 45.0 if base >= 10 else max(5.0, base)
 
 
@@ -56,11 +60,6 @@ async def _wait_or_cancel(seconds: float, cancel_event: asyncio.Event | None) ->
     return True
 
 
-def _error_text(error: Any) -> str:
-    value = error.get("message") if isinstance(error, dict) else error
-    return value.strip() if isinstance(value, str) else ""
-
-
 def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
     event_type = event.get("type")
     if not isinstance(event_type, str):
@@ -72,6 +71,40 @@ def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
         item_type = event_type
     nested = event.get(event_type)
     nested = nested if isinstance(nested, dict) else {}
+    if event_type == "step_update":
+        if error := next(_step_update_errors(nested), ""):
+            return "error", error[:200]
+        for delta in (nested.get("text_delta"), nested.get("delta")):
+            if isinstance(delta, dict):
+                delta = delta.get("text")
+            if isinstance(delta, str) and (text := delta.strip()):
+                return "text_delta", text[:200]
+        state = nested.get("state")
+        state = state.strip() if isinstance(state, str) else ""
+        tool_name = nested.get("tool_name")
+        if isinstance(tool_name, str) and (tool := tool_name.strip()):
+            tool_info = nested.get("tool_info")
+            parameters = tool_info.get("parameters") if isinstance(tool_info, dict) else None
+            target = ""
+            if isinstance(parameters, dict):
+                path = parameters.get("Path")
+                command = parameters.get("CommandLine")
+                if isinstance(path, str) and path.strip():
+                    target = Path(path.strip().replace("\\", "/")).name
+                elif isinstance(command, str):
+                    target = command.strip()
+            preview = " · ".join(part for part in (tool, state, target) if part)
+            return "tool", preview[:200]
+        step_type = nested.get("step_type")
+        if isinstance(step_type, str) and (step_type := step_type.strip()):
+            usage = nested.get("usage")
+            if step_type == "agent_response" and isinstance(usage, dict):
+                out = usage.get("output_tokens", 0)
+                think = usage.get("reasoning_tokens", usage.get("thinking_tokens", 0))
+                preview = f"思考/回复完成（out {out} / think {think}）"
+            else:
+                preview = f"{step_type} · {state}" if state else step_type
+            return step_type[:200], preview[:200]
     for value in (item.get("text"), item.get("command"), item.get("message"),
                   item.get("aggregated_output"), item.get("name"), event.get("message"),
                   event.get("content"), event.get("tool_name"), _error_text(event.get("error")),
@@ -232,6 +265,9 @@ class BenchmarkEngine:
             result.status = "timeout"
             if output is not None and output.stalled:
                 message = f"第 {turn}/{total_turns} 轮长时间无响应假死（静默超时，可能为上游限流重试或代理断流）"
+            elif turn_budget >= _MAX_PER_TURN_SEC - 0.5:
+                message = (f"第 {turn}/{total_turns} 轮模型响应超时（已达单轮硬上限 {round(turn_budget, 1):g}s，"
+                           "模型思考过长或上游断流，建议更换更快模型、调低推理强度或检查代理）")
             elif turn_budget > 0:
                 message = (f"第 {turn}/{total_turns} 轮模型响应超时"
                            f"（上限 {round(turn_budget, 1):g}s，可在偏好设置调大超时倍率）")
@@ -246,7 +282,9 @@ class BenchmarkEngine:
             nonlocal secret_pattern, turn, turn_budget, validating
             secret_pattern = None
             turn, turn_budget = 1, per_turn
-            async with SandboxContext(case.fixtures) as sandbox:
+            sandbox = SandboxContext(case.fixtures)
+            await sandbox.__aenter__()
+            try:
                 image_paths: list[Path] = []
                 dynamic_secrets: dict[str, str] = {}
                 for spec in case.validators:
@@ -306,7 +344,8 @@ class BenchmarkEngine:
                         return False
                     result.codex_thread_id = output.thread_id or result.codex_thread_id
                     if (attempt < retry_limit and turn == 1 and output.timed_out and not output.cancelled
-                            and output.input_tokens == 0 and output.output_tokens == 0 and not output.agent_message.strip()
+                            and not output.saw_stream_activity and output.input_tokens == 0
+                            and output.output_tokens == 0 and not output.agent_message.strip()
                             and (cancel_event is None or not cancel_event.is_set())):
                         await mark_model_timeout(output)
                         await self.event_bus.log(
@@ -351,6 +390,15 @@ class BenchmarkEngine:
                         validation.details = redact(validation.details)
                 result.status = "passed" if passed else "failed"
                 return False
+            finally:
+                try:
+                    await sandbox.__aexit__(None, None, None)
+                except OSError as exc:
+                    await self.event_bus.log(
+                        "warn", "benchmark",
+                        f"用例 {case.id} 临时沙盒清理失败（不影响已完成的判分结果）：{redact(str(exc))}",
+                        run_id,
+                    )
 
         async def run() -> None:
             for attempt in range(retry_limit + 1):

@@ -144,6 +144,9 @@ class JSONLCLIRunner(BaseAgentRunner):
     @abstractmethod
     def consume_event(self, event: dict[str, Any], result: CodexTurnOutput) -> None: ...
 
+    def normalize_event(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        return event if isinstance(event.get("type"), str) else None
+
     async def execute_turn(
         self, prompt: str, sandbox_dir: Path, sandbox_mode: SandboxMode = "workspace-write",
         *, codex_model: str | None = None, thread_id: str | None = None,
@@ -182,7 +185,6 @@ class JSONLCLIRunner(BaseAgentRunner):
             assert resume_flag is not None
             args.extend([resume_flag, thread_id])
         args.extend(self.effort_args(cli.supported_flags, reasoning_effort, codex_model))
-        # NDJSON protocols with a different envelope are decoded from the captured stream.
         wire_prompt = self.prompt_payload(args, cli.supported_flags, prompt)
         custom_stream = wire_prompt != prompt
         async with SandboxContext() as controls:
@@ -191,7 +193,7 @@ class JSONLCLIRunner(BaseAgentRunner):
                 cli.binary, args, wire_prompt, sandbox_dir.resolve(strict=True), result,
                 started, timeout_sec, cancel_event, on_event, self.consume_event, secrets=self._secrets(),
                 idle_timeout_sec=None if custom_stream else idle_timeout_sec,
-                proxy_override=self.proxy_override,
+                proxy_override=self.proxy_override, normalize_event=self.normalize_event,
             )
         await self.complete_output(cli.supported_flags, output, on_event)
         return output

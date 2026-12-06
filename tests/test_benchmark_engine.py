@@ -90,6 +90,30 @@ async def test_follow_up_receives_remaining_independent_turn_budget(
 
 
 @pytest.mark.asyncio
+async def test_model_timeout_message_at_single_turn_hard_cap(
+    tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = suite.cases[:1]
+    suite.cases[0].timeout_sec = 120
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    execute = AsyncMock(return_value=CodexTurnOutput(timed_out=True, saw_stream_activity=True))
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    monkeypatch.setattr(benchmark_module, "perf_counter", lambda: 10.0)
+
+    report = await BenchmarkEngine(runner, loader, event_bus, timeout_multiplier=4.0).run_suite(suite, "hard-cap")
+
+    execute.assert_awaited_once()
+    assert execute.await_args.kwargs["timeout_sec"] == 600
+    result, = report.case_results
+    assert result.status == "timeout"
+    assert "已达单轮硬上限 600s" in result.error_message
+    assert "调大超时倍率" not in result.error_message
+
+
+@pytest.mark.asyncio
 async def test_local_validation_outlives_case_model_budget(
     tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -261,7 +285,24 @@ def test_codex_event_preview_truncates_text_and_uses_command() -> None:
     }) == ("result", "Eligibility check failed")
     assert _codex_event_preview({
         "type": "step_update", "step_update": {"text_delta": "新进度"},
-    }) == ("step_update", "新进度")
+    }) == ("text_delta", "新进度")
+
+
+@pytest.mark.parametrize(("step", "expected"), [
+    ({"tool_name": "read_file", "state": "RUNNING", "tool_info": {"parameters": {"Path": r"dir\answer.py"}}},
+     ("tool", "read_file · RUNNING · answer.py")),
+    ({"tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "x" * 250}}},
+     ("tool", ("run_command · " + "x" * 250)[:200])),
+    ({"step_type": "agent_response", "usage": {"output_tokens": 8, "thinking_tokens": 13}},
+     ("agent_response", "思考/回复完成（out 8 / think 13）")),
+    ({"step_type": "agent_response", "state": "RUNNING"}, ("agent_response", "agent_response · RUNNING")),
+    ({"step_type": "system_message", "state": "DONE"}, ("system_message", "system_message · DONE")),
+    ({"tool_name": "read_file", "text_delta": "partial", "error_details": {"message": "unexpected EOF"}},
+     ("error", "unexpected EOF")),
+    ({"delta": {"text": "x" * 250}, "tool_name": "read_file"}, ("text_delta", "x" * 200)),
+])
+def test_codex_event_preview_formats_step_updates(step: dict[str, Any], expected: tuple[str, str]) -> None:
+    assert _codex_event_preview({"type": "step_update", "step_update": step}) == expected
 
 
 @pytest.mark.asyncio
@@ -695,7 +736,7 @@ def test_automatic_idle_timeout_scales_with_effort(per_turn, effort, expected) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "second-stall", "refused", "tokens", "answer", "follow-up"])
+@pytest.mark.parametrize("outcome", ["success", "second-stall", "refused", "tokens", "answer", "activity", "follow-up"])
 async def test_retry_only_initial_empty_timeout_in_a_fresh_sandbox(
     outcome: str, tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -734,6 +775,7 @@ async def test_retry_only_initial_empty_timeout_in_a_fresh_sandbox(
             exit_code=1, thread_id="first" if len(calls) == 1 or thread_id else "second",
             timed_out=outcome != "refused", stalled=outcome != "refused", input_tokens=1 if outcome == "tokens" else 0,
             agent_message="partial text" if outcome == "answer" else "",
+            saw_stream_activity=outcome == "activity",
             stderr="old-line " * 60 + "\n  429   rate limit\t secret-value   ",
         )
 
@@ -862,3 +904,64 @@ async def test_slug_effort_sets_case_budget_and_idle_timeout(
     assert captured['timeout_sec'] == pytest.approx(200, abs=0.1)
     assert captured['idle_timeout_sec'] == 105
     assert 'reasoning_effort' not in captured
+
+
+@pytest.mark.asyncio
+async def test_windows_sandbox_grants_inheritable_current_user_full_control() -> None:
+    if sys.platform != "win32":
+        pytest.skip("Windows NTFS ACL check only")
+    import subprocess
+
+    account = subprocess.check_output(["whoami"], text=True, encoding="utf-8", errors="replace").strip().casefold()
+    async with SandboxContext() as sandbox:
+        root_acl = subprocess.check_output(
+            ["icacls", str(sandbox.sandbox_dir)], text=True, encoding="utf-8", errors="replace",
+        ).casefold()
+        assert f"{account}:(oi)(ci)(f)" in root_acl
+        assert "(i)" not in root_acl
+        nested = sandbox.sandbox_dir / "nested"
+        nested.mkdir()
+        nested_acl = subprocess.check_output(
+            ["icacls", str(nested)], text=True, encoding="utf-8", errors="replace",
+        ).casefold()
+        assert f"{account}:(i)(oi)(ci)(f)" in nested_acl
+
+
+@pytest.mark.asyncio
+async def test_sandbox_cleanup_permission_error_preserves_passed_case_result(
+    tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    case = next(entry for entry in suite.cases if entry.validators)
+    suite.cases = [case]
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    monkeypatch.setattr(
+        runner, "execute_turn",
+        AsyncMock(return_value=CodexTurnOutput(exit_code=0, agent_message="ok")),
+    )
+    monkeypatch.setattr(
+        benchmark_module, "evaluate_case_validators",
+        AsyncMock(return_value=(100.0, True, [])),
+    )
+    original_aexit = SandboxContext.__aexit__
+
+    async def failing_aexit(self: SandboxContext, *exc_info: object) -> None:
+        await original_aexit(self, *exc_info)
+        raise PermissionError("[WinError 5] Access is denied: '__pycache__'")
+
+    monkeypatch.setattr(SandboxContext, "__aexit__", failing_aexit)
+    engine = BenchmarkEngine(runner, loader, event_bus)
+    report = await engine.run_suite(suite, "cleanup-warn")
+    assert len(report.case_results) == 1
+    case_result = report.case_results[0]
+    assert case_result.status == "passed"
+    assert case_result.score == 100.0
+    assert case_result.error_message is None
+    warnings = [
+        env.payload["message"]
+        for env in event_bus._run_events["cleanup-warn"]
+        if env.event == "log.line" and env.payload.get("level") == "warn"
+    ]
+    assert any("临时沙盒清理失败" in message and "__pycache__" in message for message in warnings)

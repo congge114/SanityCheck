@@ -102,6 +102,50 @@ async def test_frozen_unit_python_uses_augmented_path(
     assert lookups == [("python3", path), ("python", path)]
 
 
+async def test_frozen_unit_python_skips_windows_app_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundled_app = tmp_path / "SanityCheck.exe"
+    windows_apps = tmp_path / "WindowsApps"
+    real_dir = tmp_path / "Python312"
+    windows_apps.mkdir()
+    real_dir.mkdir()
+    stub_py3 = windows_apps / "python3.exe"
+    stub_py = windows_apps / "python.exe"
+    real_py = real_dir / "python.exe"
+    for item in (stub_py3, stub_py, real_py):
+        item.write_bytes(b"")
+    real_py.write_bytes(b"real-python")
+    aliases = {stub_py3, stub_py}
+    search_path = f"{windows_apps};{real_dir}"
+
+    def which(name: str, *, path: str) -> str | None:
+        for entry in path.split(";"):
+            candidate = Path(entry) / f"{name}.exe"
+            if candidate.is_file():
+                return str(candidate)
+        return None
+
+    monkeypatch.setattr(sys, "executable", str(bundled_app))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(validators, "is_windows", lambda: True)
+    monkeypatch.setattr(validators, "is_macos", lambda: False)
+    monkeypatch.setattr(validators, "_is_windows_app_alias", lambda p: p in aliases)
+    monkeypatch.setattr(validators, "_probe_python_version", lambda p: (3, 12) if p == real_py else None)
+    monkeypatch.setattr(validators.shutil, "which", which)
+    monkeypatch.setattr(validators, "build_augmented_env", lambda: {"PATH": search_path})
+    monkeypatch.setattr(validators, "_resolve_windows_app_alias", lambda _: pytest.fail("should not probe alias"))
+    assert validators._resolve_unit_python() == real_py
+
+    monkeypatch.setattr(validators, "build_augmented_env", lambda: {"PATH": str(windows_apps)})
+    monkeypatch.setattr(validators, "_resolve_windows_app_alias", lambda _: None)
+    with pytest.raises(FileNotFoundError, match="No external Python interpreter"):
+        validators._resolve_unit_python()
+
+    monkeypatch.setattr(validators, "_resolve_windows_app_alias", lambda _: real_py)
+    assert validators._resolve_unit_python() == real_py
+
+
 async def test_frozen_windows_profile_rejects_interpreter_without_lib(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -394,7 +438,7 @@ async def test_appcontainer_create_process_uses_sandboxed_utf16_environment(
 
     def create_process(application, command, _, __, inherit, flags, environment, directory, *args):
         assert application == r"C:\sandbox\python.exe" and inherit and directory == cwd
-        assert flags == 0x08080400
+        assert flags == 0x00080408
         assert environment.value is not None
         actual = ctypes.string_at(environment, len(expected_block)).decode("utf-16-le")
         assert actual.endswith("\0\0") and not actual.endswith("\0\0\0")
@@ -412,6 +456,8 @@ async def test_appcontainer_create_process_uses_sandboxed_utf16_environment(
         "checked": checked,
     }
     assert validators._WINDOWS_CHILD_ENVIRONMENT in validators._WINDOWS_LAUNCHER
+    assert "(0x2000e, child_policy)" in validators._WINDOWS_LAUNCHER
+    assert "sys.exit(c.c_long(code.value).value)" in validators._WINDOWS_LAUNCHER
     exec(validators._WINDOWS_CHILD_ENVIRONMENT, namespace)
     namespace["_create_appcontainer_process"](
         [r"C:\sandbox\python.exe", "-I"], cwd, local_appdata, ctypes.c_int(), ctypes.c_int(),
@@ -495,6 +541,91 @@ async def test_unit_os_sandbox_blocks_external_writes(
         assert (sandbox.sandbox_dir / "inside.txt").read_text(encoding="utf-8") == "ok"
     assert protected.read_text(encoding="utf-8") == "preserve me"
     assert not nonexistent.exists()
+
+
+async def test_unit_run_reports_ntstatus_hex_and_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = SimpleNamespace(
+        returncode=0xC0000142,
+        communicate=AsyncMock(return_value=(b"out detail\n", b"err detail\n")),
+    )
+    monkeypatch.setattr(validators.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(validators, "child_job", Mock())
+    monkeypatch.setattr(validators, "finish_child", AsyncMock())
+    validator = validators.UnitTestValidator(spec("unit_test", test_code="def test_x(): pass"))
+    output = await validator._run(ValidationContext(tmp_path, {}, "", ""), [sys.executable], use_appcontainer=False)
+    assert output is not None
+    assert output["load_error"] == "Unit test process exited with code 3221225794 (0xc0000142): err detail\nout detail"
+
+
+async def test_unit_windows_appcontainer_blocks_child_processes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not validators.is_windows():
+        pytest.skip("Windows AppContainer check only")
+    unit_command = validators._unit_command
+
+    def require_appcontainer(
+        python_exe: Path, root: Path, script: Path, test_target: str,
+        appcontainer: tuple[str, Path] | None,
+    ) -> list[str]:
+        if appcontainer is None:
+            pytest.skip("AppContainer is unavailable on this host")
+        return unit_command(python_exe, root, script, test_target, appcontainer)
+
+    monkeypatch.setattr(validators, "_unit_command", require_appcontainer)
+    async with SandboxContext() as sandbox:
+        code = (
+            "import subprocess, sys\n"
+            "def test_no_descendants():\n"
+            "    try:\n"
+            "        subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
+            "    except OSError as exc:\n"
+            "        assert exc.winerror == 367, exc\n"
+            "        return\n"
+            "    raise AssertionError('child process spawn succeeded inside AppContainer')\n"
+        )
+        score, passed, results = await evaluate_case_validators([spec("unit_test", test_code=code)], context(sandbox))
+        assert (score, passed) == (100, True), results
+
+
+async def test_unit_windows_appcontainer_supports_temporary_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not validators.is_windows():
+        pytest.skip("Windows AppContainer check only")
+    unit_command = validators._unit_command
+
+    def require_appcontainer(
+        python_exe: Path, root: Path, script: Path, test_target: str,
+        appcontainer: tuple[str, Path] | None,
+    ) -> list[str]:
+        if appcontainer is None:
+            pytest.skip("AppContainer is unavailable on this host")
+        return unit_command(python_exe, root, script, test_target, appcontainer)
+
+    monkeypatch.setattr(validators, "_unit_command", require_appcontainer)
+    async with SandboxContext() as sandbox:
+        code = (
+            "import os, tempfile\n"
+            "from pathlib import Path\n"
+            "def test_tempdir_and_named_tempfile():\n"
+            "    with tempfile.TemporaryDirectory() as tmp:\n"
+            "        nested = Path(tmp) / 'sub' / 'out.txt'\n"
+            "        nested.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        nested.write_text('ok', encoding='utf-8')\n"
+            "        assert nested.read_text(encoding='utf-8') == 'ok'\n"
+            "    assert not os.path.exists(tmp)\n"
+            "    with tempfile.NamedTemporaryFile('w+', encoding='utf-8', delete=True) as fh:\n"
+            "        fh.write('hi')\n"
+            "        fh.seek(0)\n"
+            "        assert fh.read() == 'hi'\n"
+        )
+        score, passed, results = await evaluate_case_validators(
+            [spec("unit_test", test_code=code, timeout_sec=10)], context(sandbox),
+        )
+        assert (score, passed) == (100, True), results
 
 
 async def test_format_exact_json_regex_and_schema_errors() -> None:

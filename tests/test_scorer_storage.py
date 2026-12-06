@@ -620,6 +620,7 @@ def test_zero_token_timeout_counts_toward_correctness_and_is_not_session_poisoni
     score = SanityScorer.score(network_report=network_sample(), benchmark_report=report,
                                recent_runs=[{"bench_score": 50}], auth_cache=auth)
     assert score.attribution_code is AttributionCode.CODEX_RUNTIME_ERROR
+    assert score.attribution_title == "部分题目 0-Token 响应超时，非模型降智"
     assert not score.session_poisoning_suspected and "1 题" in score.attribution_detail
     assert score.dimensions[0].score == 50 and "含 1 题超时" in score.dimensions[0].evidence
 
@@ -629,6 +630,35 @@ def test_zero_token_timeout_counts_toward_correctness_and_is_not_session_poisoni
     score = SanityScorer.score(network_report=network_sample(), benchmark_report=report,
                                recent_runs=[{"bench_score": 50, "timeout_cases": 1}], auth_cache=auth)
     assert not score.session_poisoning_suspected
+
+
+@pytest.mark.parametrize(("fraud", "title"), [
+    (0, "部分题目响应超时，非模型降智"),
+    (80, "部分题目响应超时，已完成题达标（出口风险或延迟偏高）"),
+])
+def test_timeouts_with_completed_work_drive_attribution(fraud: float, title: str) -> None:
+    report = benchmark(50)
+    report.total_cases = 4
+    report.case_results[0].score = 100
+    report.case_results.extend([
+        CaseResult(case_id="passed-2", title="Passed", category="test", status="passed", score=100),
+        CaseResult(case_id="timeout-1", title="Timed", category="test", status="timeout", input_tokens=30),
+        CaseResult(case_id="timeout-2", title="Timed", category="test", status="timeout"),
+    ])
+    network = network_sample(fraud)
+
+    score = SanityScorer.score(network_report=network, benchmark_report=report)
+
+    assert score.attribution_code is AttributionCode.CODEX_RUNTIME_ERROR
+    assert score.attribution_title == title
+    assert "2 题响应超时" in score.attribution_detail and "100.0" in score.attribution_detail
+    if fraud:
+        assert score.ip_component < 60
+        assert f"IP 子分为 {score.ip_component:.1f}" in score.attribution_detail
+        for case in report.case_results[2:]:
+            case.status = "failed"
+        score = SanityScorer.score(network_report=network, benchmark_report=report)
+        assert score.attribution_code is AttributionCode.IP_RISK_SILENT_DEGRADATION
 
 
 @pytest.mark.asyncio
@@ -650,3 +680,52 @@ async def test_baseline_isolated_by_effort_and_excludes_runs_with_timeouts(tmp_s
     assert {row["bench_score"] for row in await tmp_storage.get_baseline_samples("standard")} == {81, 83, 89}
     recent = await tmp_storage.get_recent_completed_runs()
     assert {row["bench_score"]: row["timeout_cases"] for row in recent} == {81: 0, 83: 0, 89: 0, 96: 1}
+
+@pytest.mark.asyncio
+async def test_init_db_handles_cross_thread_contention_retries_and_releases_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import asynccontextmanager
+    from core import storage as storage_mod
+
+    path = tmp_path / "concurrent-init.db"
+    async with aiosqlite.connect(path) as db:
+        await db.executescript(_SCHEMA)
+        await db.commit()
+
+    def init_in_new_loop() -> None:
+        asyncio.run(StorageManager(path).init_db())
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(init_in_new_loop) for _ in range(4)]
+        for future in futures:
+            future.result()
+
+    async with aiosqlite.connect(path) as db:
+        mode = (await (await db.execute("PRAGMA journal_mode")).fetchone())[0]
+        assert str(mode).lower() == "wal"
+
+    retry_path = tmp_path / "retry-init.db"
+    manager = StorageManager(retry_path)
+    original_connect = manager._connect
+    attempts = 0
+
+    @asynccontextmanager
+    async def flaky_connect():
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise sqlite3.OperationalError("database is locked")
+        async with original_connect() as db:
+            yield db
+
+    monkeypatch.setattr(manager, "_connect", flaky_connect)
+    await manager.init_db()
+    assert attempts == 3
+
+    gc.collect()
+    loop_locks = storage_mod._INIT_LOCKS.get(asyncio.get_running_loop())
+    assert loop_locks is None or len(loop_locks) == 0

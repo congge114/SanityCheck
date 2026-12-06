@@ -10,17 +10,18 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.0.7`（commit `b29e6fd`，T13 评判标准校准与单题梯度计分优化）
-  - 本地工作区：T14 四家厂商专属评测题库（16 题）+ `agy` 沙盒权限/超时预算修复与 UI 智能联动（**待 `git commit` / `git push`**）
+  - 最新 Tag：`v3.1.0`（commit `1cb3d19`，T14 四家厂商专属评测题库与 `agy` 沙盒权限/超时预算修复）
+  - 本地工作区：T15 Windows 11 实机兼容修复 + `agy` 实时事件流归一化/防误重试/600s 硬上限提示/超时归因校准与 `gemini_suite` 边界澄清（**待 `git commit` / `git push`，拟发布 `v3.1.1`**）
 - **验证基线**：
-  - `pytest -q`：**468 passed**
+  - `pytest -q`：**488 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**6/6 PASS**
-  - 已构建本地产物：`/Applications/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T14 全部改动）
+  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T15 全部改动）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
-    - Codex CLI：`/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`（`codex-cli 0.173.0-alpha.4.1`）
+    - Codex CLI：`~/.local/bin/codex`（`0.174.0-alpha.17`）及 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`
     - Antigravity CLI：`~/.local/bin/agy`（`1.5.25`）及 `/Applications/Gemini.app/Contents/Helpers/agy`（`1.5.5`）
+    - GitHub CLI：`~/.local/bin/gh`（`2.106.1`，已登录 `congge114`）
   - 注意：`/Applications/Antigravity.app` 本身只包含 Electron GUI 与 desktop helper，不含 `agy` 可执行文件，因此 T10 已做 `.app` → 伴随 `agy` 映射。
 
 ### 核心目录职责
@@ -55,13 +56,35 @@
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
 ### P2 · 待提交/推送改动
-- 本次 **T14** 四家专属题库与执行器修复改动（13 个修改文件 + 5 个新增文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议打 `v3.1.0` Tag）。
+- 本次 **T15** Windows 11 实机兼容补丁整合 + 5 项架构/超时缺陷修复（15 个代码/测试文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议打 `v3.1.1` Tag 并发布 GitHub Release）。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地工作区 · T14，待 commit / push）
+### [Unreleased] — 2026-12-06（本地工作区 · T15，拟发布 `v3.1.1`）
+**主题：Windows 11 实机兼容修复整合 + `agy` 实时事件流归一化、防误重试、硬上限提示与超时归因校准**
+
+- **Windows 11 实机兼容与 AppContainer / NTFS / SQLite 稳定性修复**（`core/platform.py`、`core/storage.py`、`probe/codex_runner.py`、`probe/benchmark.py`、`probe/validators.py`）：
+  - `core/platform.py`：Windows 增强 `PATH` 补充 `%LOCALAPPDATA%\agy\bin` 以自动发现 `agy.exe`，并修正 `_which_cli` 在跨平台测试模拟 Windows `PATH` 时的 `;` 分隔符兼容。
+  - `core/storage.py`：`init_db` 增加按 event loop + 数据库路径的并发互斥锁、`timeout=10`、`PRAGMA busy_timeout=10000`、先查询再切 WAL 模式以及 20 次指数退避重试，根治 Windows 并发 SQLite `database is locked`。
+  - `probe/codex_runner.py` & `probe/benchmark.py`：Windows 沙盒通过 `advapi32` 为当前用户添加可继承的完全控制 ACE（同时保留 `SE_DACL_PROTECTED`），解决 Codex 沙盒账户创建 `__pycache__` 引发的 `WinError 5`；取消路径用 `asyncio.gather(..., return_exceptions=True)` 保护，且 `sandbox.__aexit__` 的 `OSError` 仅记录告警而不覆盖已完成的 `passed`/`failed` 判分结果。
+  - `probe/validators.py`：AppContainer 启动标志改为 `DETACHED_PROCESS (0x00080408)` 修复 `conhost.exe` `0xC0000142`、保留子进程禁建策略、Launcher 输出带十六进制 NTSTATUS 与 stdout/stderr 诊断；`_resolve_unit_python()` 跳过 0 字节 `WindowsApps` Store alias；`_UNIT_RUNNER` 在 Windows 下兼容 Python 3.12+ `os.mkdir(..., 0o700)` `WinError 5` 回退 `0o777`，避免 `tempfile.TemporaryDirectory()` 在 AppContainer 中死循环。
+- **`agy` 实时事件流归一化、步骤级用量追踪与断流可观测**（`probe/codex_runner.py`、`probe/runners/base.py`、`probe/runners/gemini_cli.py`、`probe/benchmark.py`）：
+  - `CodexTurnOutput` 新增 `saw_stream_activity` 与 `streamed_event_count`；`run_cli_turn` / `JSONLCLIRunner` / `GeminiCLIRunner` 新增 `normalize_event` 钩子，使 `agy` 原生 `event`-keyed NDJSON 实时消费与推送至前端（`complete_output` 在已流式消费后跳过重复回放）；同时保留 `agy` 不启用 105s 静默超时，防止误杀单步深度思考 115–150s 的满分题。
+  - `GeminiCLIRunner.consume_event` 对 `step_update`（`state == "DONE"`）累加步骤级 Token（中途超时时保留已消耗用量，正常结束由最终 `result.usage` 精确覆盖、绝不双倍计数），并提取 `stream reading error: unexpected EOF` 等断流错误写入 `stderr`（同时保留进程原始 stderr 与脱敏）。
+  - `_codex_event_preview` 将 `step_update` 渲染为人类可读进度（工具名/状态/目标文件或命令、`思考/回复完成（out X / think Y）`、`text_delta`、`error` 摘要），消除无意义的 `step_update · step_update` 刷屏。
+- **修复 0-Token 首包误重试与单轮 600s 硬上限提示**（`probe/benchmark.py`、`static/index.html`）：
+  - 第 1 轮超时自动重试新增 `not output.saw_stream_activity` 守卫（纯 `init`/`user_input`/`system_message` 握手不算活跃），只要模型已产生工具调用或思考进度，超时即刻止损，不再将 `600s` 拖成 `1203s`。
+  - 抽离 `_MAX_PER_TURN_SEC = 600.0` / `_MAX_LLM_BUDGET_SEC = 900.0`，触达单轮硬上限时给出明确诊断建议，并在偏好设置「单题超时倍率」下补充 600s / 900s 硬上限说明。
+- **澄清 `gemini_suite` 后两题边界并校准超时归因**（`suites/builtin/gemini_suite.yaml`、`core/scorer.py`）：
+  - 不改变任何 `validators` / `test_code` / 难度，补充 `gemini-iterative-dag-engine` 与 `gemini-two-turn-query-patch` 的空目录、`CycleError` 继承与 `json.loads` 解析边界，减少 2–3 万 Token 无效猜测。
+  - `SanityScorer` 在已完成题目全部达标、总分仅因超时（含非 0-Token 超时与高延迟/风险出口）掉至阈值下方时，归因为 `CODEX_RUNTIME_ERROR` 并明确提示已完成题达标，不再误判 `IP_RISK_SILENT_DEGRADATION`。
+- **测试与验证**：扩充 `tests/test_{multi_runners,benchmark_engine,scorer_storage,platform_proxy,validators}.py`；宿主机全量 **488 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **6/6 PASS**，本机实测 `agy 1.5.25` 实时流式推送与 Token 汇总均验证通过。
+
+---
+
+### `v3.1.0` — 2026-12-06（commit `1cb3d19` · T14）
 **主题：四家厂商专属内置题库体系 + Antigravity (`agy`) 沙盒权限/超时预算与强度透传修复**
 
 - **修复 Antigravity (`agy`) 无头模式权限静默中断与 `denied_actions` 误判**（`probe/runners/gemini_cli.py`）：

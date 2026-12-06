@@ -248,10 +248,31 @@ import contextlib
 import inspect
 import io
 import json
+import os
 import runpy
 import sys
 from pathlib import Path
 from time import perf_counter
+
+
+if os.name == "nt":
+    # Python 3.12+ attaches a protected DACL without the AppContainer SID when os.mkdir receives
+    # mode=0o700 (CVE-2024-4030), failing with WinError 5 inside AppContainer and making
+    # tempfile.mkdtemp() spin TMP_MAX (~2^31) times because os.access() only checks read-only.
+    # Inheriting the sandbox root's already-protected DACL preserves isolation and host cleanup rights.
+    _orig_mkdir = os.mkdir
+
+    def _compat_mkdir(path, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None:
+            return _orig_mkdir(path, mode, dir_fd=dir_fd)
+        try:
+            return _orig_mkdir(path, mode)
+        except PermissionError as exc:
+            if mode == 0o700 and getattr(exc, "winerror", None) == 5 and not os.path.lexists(path):
+                return _orig_mkdir(path, 0o777)
+            raise
+
+    os.mkdir = _compat_mkdir
 
 started = perf_counter()
 root = Path.cwd()
@@ -315,16 +336,52 @@ def _macos_python_directories() -> list[Path]:
     ]
 
 
+def _is_windows_app_alias(path: Path) -> bool:
+    if not is_windows():
+        return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    app_exec_link = getattr(stat, "IO_REPARSE_TAG_APPEXECLINK", 0x8000001B)
+    is_reparse = bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return info.st_size == 0 and (
+        getattr(info, "st_reparse_tag", 0) == app_exec_link
+        or (is_reparse and path.parent.name.casefold() == "windowsapps")
+    )
+
+
+def _resolve_windows_app_alias(alias: Path) -> Path | None:
+    try:
+        probe = subprocess.run(
+            [str(alias), "-I", "-c", "import sys; print(sys.base_executable)"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=5,
+            **get_subprocess_creation_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if probe.returncode != 0:
+        return None
+    target = probe.stdout.strip()
+    if target:
+        resolved = Path(target)
+        if resolved.is_file():
+            return resolved
+    return alias
+
+
 def _resolve_unit_python() -> Path:
     executable = Path(sys.executable)
     if not getattr(sys, "frozen", False):
         return executable
     delimiter = ";" if is_windows() else os.pathsep
-    directories = build_augmented_env()["PATH"].split(delimiter)
+    directories = [entry.strip('"') for entry in build_augmented_env()["PATH"].split(delimiter)]
     if is_macos():
         directories.extend(str(path) for path in _macos_python_directories() if path.is_dir())
     seen = {executable.resolve()}
-    fallback = None
+    fallback: Path | None = None
+    alias_fallbacks: list[Path] = []
     for directory in dict.fromkeys(filter(None, directories)):
         for name in ("python3", "python"):
             if located := shutil.which(name, path=directory):
@@ -333,9 +390,16 @@ def _resolve_unit_python() -> Path:
                 if resolved in seen:
                     continue
                 seen.add(resolved)
+                if _is_windows_app_alias(candidate):
+                    alias_fallbacks.append(candidate)
+                    continue
                 fallback = fallback or candidate
                 if (_probe_python_version(candidate) or (0, 0)) >= (3, 10):
                     return candidate
+    for alias in alias_fallbacks:
+        if (resolved_alias := _resolve_windows_app_alias(alias)) is not None:
+            if fallback is None or (_probe_python_version(resolved_alias) or (0, 0)) >= (3, 10):
+                return resolved_alias
     if fallback is not None:
         return fallback
     raise FileNotFoundError("No external Python interpreter found on PATH for unit tests")
@@ -467,8 +531,16 @@ class UnitTestValidator(BaseValidator):
                     await asyncio.gather(io, return_exceptions=True)
 
         if proc.returncode != 0:
-            detail = stderr.decode("utf-8", errors="replace").strip()
-            return {"tests": [], "duration_ms": 0, "load_error": detail[-1000:] or "Unit test process failed"}
+            stdout_text = stdout.decode("utf-8", errors="replace").strip()
+            stderr_text = stderr.decode("utf-8", errors="replace").strip()
+            detail = "\n".join(part for part in (stderr_text, stdout_text) if part)
+            code = proc.returncode
+            code_label = f"{code} (0x{code & 0xffffffff:08x})" if code is not None and (code < 0 or code >= 0x80000000) else str(code)
+            message = f"Unit test process exited with code {code_label}"
+            return {
+                "tests": [], "duration_ms": 0,
+                "load_error": f"{message}: {detail}"[-1000:] if detail else message,
+            }
         for line in reversed(stdout.decode("utf-8", errors="replace").splitlines()):
             if line.startswith(_UNIT_REPORT):
                 return _json_load(line.removeprefix(_UNIT_REPORT))
@@ -755,9 +827,14 @@ def _create_appcontainer_process(command, cwd, local_appdata, startup, process):
     command_line = c.create_unicode_buffer(subprocess.list2cmdline(command))
     block = _build_windows_env_block(os.environ, cwd, local_appdata)
     environment = c.create_string_buffer(block, len(block))
+    # Use DETACHED_PROCESS instead of CREATE_NO_WINDOW: stdio uses redirected pipes, and
+    # CREATE_NO_WINDOW spawns conhost.exe which fails with 0xC0000142 under child-process restriction.
+    DETACHED_PROCESS = 0x00000008
     CREATE_UNICODE_ENVIRONMENT = 0x00000400
+    EXTENDED_STARTUPINFO_PRESENT = 0x00080000
     checked(kernel.CreateProcessW(
-        command[0], command_line, None, None, True, 0x08080000 | CREATE_UNICODE_ENVIRONMENT,
+        command[0], command_line, None, None, True,
+        DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
         c.cast(environment, ptr), cwd, c.byref(startup), c.byref(process),
     ))
 """
@@ -866,7 +943,9 @@ try:
                 raise c.WinError(c.get_last_error())
             code = w.DWORD()
             checked(kernel.GetExitCodeProcess(process.process, c.byref(code)))
-            sys.exit(code.value)
+            # Convert unsigned DWORD to signed 32-bit int so NTSTATUS codes (>= 0x80000000)
+            # do not overflow CPython's C long conversion on Windows and turn into -1.
+            sys.exit(c.c_long(code.value).value)
         finally:
             kernel.CloseHandle(process.process)
     finally:

@@ -202,6 +202,7 @@ def test_augmented_windows_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     assert env["PATH"].split(";") == [
         npm.upper(), str(local / "Volta" / "bin"), str(tmp_path / ".local" / "bin"),
         str(tmp_path / ".claude/local"),
+        str(local / "agy/bin"),
         str(local / "Programs/Antigravity/bin"), str(local / "Programs/Antigravity"), str(local / "Antigravity/bin"),
         str(local / "pnpm"), str(app_data / "pnpm"), str(tmp_path / ".bun/bin"), str(tmp_path / ".cargo/bin"),
         str(tmp_path / "scoop/shims"), str(local / "Microsoft/WinGet/Links"), str(nvm),
@@ -262,6 +263,12 @@ def test_windows_cli_directory_suffixes_and_antigravity_desktop_mapping(
     cli = _fake_binary(tmp_path / "npm/codex.cmd")
     assert platform.find_codex_binary(f'"{cli.parent}"') == cli
     desktop = _fake_binary(tmp_path / "desktop/Antigravity.exe")
+    local_app = tmp_path / "AppData/Local"
+    default_agy = _fake_binary(local_app / "agy/bin/agy.exe")
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    monkeypatch.setenv("PATH", "")
+    assert platform.find_cli_binary(("gemini", "agy")) == default_agy
+    assert platform.find_cli_binary(("gemini", "agy"), f'"{desktop}"') == default_agy
     agy = _fake_binary(tmp_path / ".local/bin/agy.exe")
     assert platform.find_cli_binary(("gemini", "agy"), f'"{desktop}"') == agy
     bundled = _fake_binary(desktop.parent / "bin" / "agy.bat")

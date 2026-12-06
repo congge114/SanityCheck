@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from core.profiles import _model_slug, infer_effort_from_slug
-from probe.codex_runner import CodexTurnOutput, EventCallback, SandboxMode
+from probe.codex_runner import CodexTurnOutput, EventCallback, SandboxMode, _step_update_errors
 from probe.runners.base import JSONLCLIRunner
 
 
@@ -84,10 +84,17 @@ class GeminiCLIRunner(JSONLCLIRunner):
             return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
         return prompt
 
+    def normalize_event(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        if isinstance(event.get("type"), str):
+            return event
+        if "type" not in event and isinstance(event.get("event"), str):
+            return {**event, "type": event["event"]}
+        return None
+
     async def complete_output(
         self, flags: frozenset[str], output: CodexTurnOutput, on_event: EventCallback | None,
     ) -> None:
-        if not self._is_antigravity(flags):
+        if output.streamed_event_count > 0 or not self._is_antigravity(flags):
             return
         native_events = []
         for line in output.raw_stdout.splitlines():
@@ -99,7 +106,6 @@ class GeminiCLIRunner(JSONLCLIRunner):
                 native_events.append({**event, "type": event["event"]})
         if not native_events:
             return
-        # The shared transport treats event-keyed lines as plain text.
         output.agent_message = ""
         for event in native_events:
             self.consume_event(event, output)
@@ -135,6 +141,14 @@ class GeminiCLIRunner(JSONLCLIRunner):
                 delta = delta.get("text")
             if isinstance(delta, str):
                 result.agent_message += delta
+            if kind == "step_update":
+                usage = payload.get("usage")
+                if isinstance(usage, dict) and str(payload.get("state", "DONE")).upper() == "DONE":
+                    _record_usage(result, usage, accumulate=True)
+                for error in _step_update_errors(payload):
+                    line = " ".join(error.split())[:300]
+                    if line not in result.stderr:
+                        result.stderr = "\n".join(part for part in (result.stderr.rstrip(), line) if part)
         elif kind in {"result", "error"}:
             result.failed |= kind == "error" or any(
                 str(row.get("status", "")).casefold() == "error" or row.get("is_error") is True or bool(row.get("error"))
@@ -182,7 +196,7 @@ def _message_text(content: Any, result: CodexTurnOutput) -> str:
     return "".join(texts)
 
 
-def _record_usage(result: CodexTurnOutput, usage: dict[str, Any]) -> None:
+def _record_usage(result: CodexTurnOutput, usage: dict[str, Any], *, accumulate: bool = False) -> None:
     for field, aliases in (
         ("input_tokens", ("input_tokens",)),
         ("output_tokens", ("output_tokens",)),
@@ -192,5 +206,5 @@ def _record_usage(result: CodexTurnOutput, usage: dict[str, Any]) -> None:
     ):
         for key in aliases:
             if type(value := usage.get(key)) is int and value >= 0:
-                setattr(result, field, value)
+                setattr(result, field, getattr(result, field) + value if accumulate else value)
                 break

@@ -86,6 +86,7 @@ def build_augmented_env(extra_env: dict[str, str] | None = None) -> dict[str, st
             ("LOCALAPPDATA", ("Volta", "bin")),
             ("USERPROFILE", (".local", "bin")),
             ("USERPROFILE", (".claude", "local")),
+            ("LOCALAPPDATA", ("agy", "bin")),
             ("LOCALAPPDATA", ("Programs", "Antigravity", "bin")),
             ("LOCALAPPDATA", ("Programs", "Antigravity")),
             ("LOCALAPPDATA", ("Antigravity", "bin")),
@@ -125,7 +126,9 @@ def _cli_names(names: tuple[str, ...], windows: bool) -> tuple[str, ...]:
     )))
 
 
-def _which_cli(names: tuple[str, ...], path: str) -> Path | None:
+def _which_cli(names: tuple[str, ...], path: str, *, windows: bool = False) -> Path | None:
+    if windows and os.pathsep != ";":
+        path = os.pathsep.join(entry for entry in path.split(";") if entry)
     for name in names:
         if found := shutil.which(name, path=path):
             return Path(found).absolute()
@@ -143,7 +146,7 @@ def find_cli_binary(names: tuple[str, ...], override: str | None = None) -> Path
     if len(entered) >= 2 and entered[0] in {"'", '"'} and entered[-1] == entered[0]:
         entered = entered[1:-1]
     if not entered:
-        return _which_cli(names, build_augmented_env()["PATH"])
+        return _which_cli(names, build_augmented_env()["PATH"], windows=windows)
     if "\x00" in entered:
         return None
 
@@ -182,12 +185,12 @@ def find_cli_binary(names: tuple[str, ...], override: str | None = None) -> Path
                         binary = directory / name
                         if _executable(binary, windows):
                             return binary.resolve()
-                return _which_cli(search_names, build_augmented_env()["PATH"])
+                return _which_cli(search_names, build_augmented_env()["PATH"], windows=windows)
             return None
         if _executable(candidate, windows):
             return candidate.resolve()
         if not any(separator in entered for separator in ("/", "\\")) and str(candidate) == entered:
-            return _which_cli(_cli_names((entered,), windows), build_augmented_env()["PATH"])
+            return _which_cli(_cli_names((entered,), windows), build_augmented_env()["PATH"], windows=windows)
     except (OSError, RuntimeError, ValueError):
         return None
     return None
