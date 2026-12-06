@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from core.profiles import _model_slug, infer_effort_from_slug
-from probe.codex_runner import CodexTurnOutput, EventCallback, SandboxMode, _step_update_errors
+from probe.codex_runner import CodexTurnOutput, EventCallback, SandboxMode, _error_text, _step_update_errors
 from probe.runners.base import JSONLCLIRunner
 
 
@@ -154,14 +154,23 @@ class GeminiCLIRunner(JSONLCLIRunner):
                 str(row.get("status", "")).casefold() == "error" or row.get("is_error") is True or bool(row.get("error"))
                 for row in (event, payload)
             )
-            answer = raw_payload if isinstance(raw_payload, str) else (
-                payload.get("response") or payload.get("text") or payload.get("content") or payload.get("message")
-                or payload.get("result")
-            )
-            if isinstance(answer, dict):
-                answer = answer.get("content")
-            if text := _message_text(answer, result):
-                result.agent_message = text
+            if kind == "error":
+                for row in (payload, event) if payload is not event else (event,):
+                    for key in ("error", "error_message", "error_details", "message"):
+                        if err := _error_text(row.get(key)):
+                            line = " ".join(err.split())[:300]
+                            if line not in result.stderr:
+                                result.stderr = "\n".join(part for part in (result.stderr.rstrip(), line) if part)
+                            break
+            else:
+                answer = raw_payload if isinstance(raw_payload, str) else (
+                    payload.get("response") or payload.get("text") or payload.get("content") or payload.get("message")
+                    or payload.get("result")
+                )
+                if isinstance(answer, dict):
+                    answer = answer.get("content")
+                if text := _message_text(answer, result):
+                    result.agent_message = text
             denied = payload.get("denied_actions") or event.get("denied_actions")
             if isinstance(denied, list) and denied and not result.agent_message.strip():
                 result.failed = True

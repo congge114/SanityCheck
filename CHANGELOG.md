@@ -10,12 +10,12 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.1.0`（commit `1cb3d19`，T14 四家厂商专属评测题库与 `agy` 沙盒权限/超时预算修复）
-  - 本地工作区：T15 Windows 11 实机兼容修复 + `agy` 实时事件流归一化/防误重试/600s 硬上限提示/超时归因校准与 `gemini_suite` 边界澄清（**待 `git commit` / `git push`，拟发布 `v3.1.1`**）
+  - 最新 Tag：`v3.1.1`（commit `db9a2f5`，T15 Windows 11 实机兼容修复 + `agy` 实时事件流归一化与超时归因校准）
+  - 本地工作区：T16 瞬时网络 EOF 容错重试 + 执行报错题归因/基线保护（**待 `git commit` / `git push`，拟发布 `v3.1.2`**）
 - **验证基线**：
-  - `pytest -q`：**488 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**493 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**6/6 PASS**
-  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T15 全部改动）
+  - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T16 全部改动）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
   - 本机已验证 CLI：
@@ -56,13 +56,27 @@
 - 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
 
 ### P2 · 待提交/推送改动
-- 本次 **T15** Windows 11 实机兼容补丁整合 + 5 项架构/超时缺陷修复（15 个代码/测试文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议打 `v3.1.1` Tag 并发布 GitHub Release）。
+- 本次 **T16** 瞬时网络 EOF 容错重试与执行报错归因/基线保护改动（8 个代码/测试文件 + `CHANGELOG.md`）位于本地工作区，待手动 `git commit` 与 `git push` 至 `origin/main`（建议打 `v3.1.2` Tag 并发布 GitHub Release）。
 
 ---
 
 ## 3. 版本更新记录（Changelog）
 
-### [Unreleased] — 2026-12-06（本地工作区 · T15，拟发布 `v3.1.1`）
+### [Unreleased] — 2026-12-06（本地工作区 · T16，拟发布 `v3.1.2`）
+**主题：启动阶段瞬时网络 EOF 容错自动重试 + 执行报错题归因与历史基线保护**
+
+- **启动阶段瞬时传输错误识别与自动重试**（`probe/benchmark.py`、`probe/codex_runner.py`、`probe/runners/gemini_cli.py`）：
+  - 新增 `_is_transient_transport_error()`，严格匹配独立 `EOF`/`unexpected EOF`、连接重置/中断、TLS/IO 超时与 `ssl_error_syscall`（不误伤 `429 rate limit`）；`_is_fatal_cli_error()` 放行瞬时传输型 `eligibility check failed`（如 `loadCodeAssist: EOF`），保留真正的地区/账号/认证失败拦截。
+  - 第 1 轮在 `0 Token`、`not saw_stream_activity` 且命中瞬时传输错误时，自动清理沙盒、退避并重试 1 次，避免单次代理抖动直接判 0 分或误中止剩余题目。
+  - `run_cli_turn` 改为在 `consume()` 之后判断活跃度：纯错误终结事件（`result`/`error` 且 `failed=True`、0 Token、空回复）不置 `saw_stream_activity = True`；`GeminiCLIRunner.consume_event` 对 `kind == "error"` 仅提取报错至 `stderr` 而不污染 `agent_message`。
+- **执行报错题归因校准与基线去污**（`core/scorer.py`、`core/storage.py`）：
+  - `SanityScorer` 将「已完成题均达标、仅因运行时异常拉低总分」的归因保护从 `timeout` 扩展至 `timeout` + `error`，同时兼容 Gemini 无 API Key 探针的非阻断 `403 (HTTP_ERROR)` 与高纯净 IP 组合，消除 3/4 满分 + 1 题 EOF 报错被误判为 `IP_CLEAN_REASONING_DEGRADED` 或误触 `SESSION_POISONING_SUSPECTED` 的问题；`正确度` 维度证据同步标注报错题数（`含 N 题执行报错`）。
+  - `StorageManager.get_baseline_samples()` 同步剔除含 `error` 题的历史局（`status IN ('timeout', 'error')`）；`get_recent_completed_runs()` 补充返回 `error_cases`。
+- **测试与验证**：扩充 `tests/test_{benchmark_engine,multi_runners,scorer_storage}.py`；宿主机全量 **493 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **6/6 PASS**，真实 Windows EOF 日志（`run-3ad32ec8`）回放验证归因与维度证据均准确。
+
+---
+
+### `v3.1.1` — 2026-12-06（commit `db9a2f5` · T15）
 **主题：Windows 11 实机兼容修复整合 + `agy` 实时事件流归一化、防误重试、硬上限提示与超时归因校准**
 
 - **Windows 11 实机兼容与 AppContainer / NTFS / SQLite 稳定性修复**（`core/platform.py`、`core/storage.py`、`probe/codex_runner.py`、`probe/benchmark.py`、`probe/validators.py`）：

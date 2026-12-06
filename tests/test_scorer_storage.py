@@ -661,10 +661,51 @@ def test_timeouts_with_completed_work_drive_attribution(fraud: float, title: str
         assert score.attribution_code is AttributionCode.IP_RISK_SILENT_DEGRADATION
 
 
+@pytest.mark.parametrize(("fraud", "title"), [
+    (0, "部分题目执行报错，非模型降智"),
+    (80, "部分题目执行报错，已完成题达标（出口风险或延迟偏高）"),
+])
+def test_runtime_error_cases_with_completed_work_drive_attribution(fraud: float, title: str) -> None:
+    report = benchmark(75, tier="vendor")
+    report.codex_model = "gemini-4-neon-xhigh"
+    report.total_cases = 4
+    report.case_results[0].score = 100
+    report.case_results.extend([
+        CaseResult(case_id="passed-2", title="Passed", category="test", status="passed", score=100),
+        CaseResult(case_id="passed-3", title="Passed", category="test", status="passed", score=100),
+        CaseResult(case_id="errored-4", title="Err", category="test", status="error", score=0,
+                   error_message='error: Eligibility check failed: Post "...:loadCodeAssist": EOF'),
+    ])
+    profile, standard = resolve_model_standard("auto", "gemini_cli", "gemini-4-neon-xhigh", None)
+    auth = CodexAuthCacheStatus(codex_home="synthetic", has_auth_cache=True)
+    network = network_sample(fraud, gateway=GatewayStatus.HTTP_ERROR if not fraud else GatewayStatus.CLEAN)
+    score = SanityScorer.score(
+        network_report=network, benchmark_report=report,
+        recent_runs=[{"bench_score": 50}], auth_cache=auth, profile=profile, standard=standard,
+    )
+    assert score.attribution_code is AttributionCode.CODEX_RUNTIME_ERROR
+    assert score.attribution_title == title
+    assert not score.session_poisoning_suspected
+    assert "1 题执行报错" in score.attribution_detail and "100.0" in score.attribution_detail
+    assert "含 1 题执行报错" in score.dimensions[0].evidence
+
+    report.case_results.pop()
+    report.case_results[0].score = 50
+    for case in report.case_results[1:]:
+        case.score = 50
+    report.weighted_score = 50
+    if not fraud:
+        guarded = SanityScorer.score(
+            network_report=network_sample(0), benchmark_report=report,
+            recent_runs=[{"bench_score": 75, "error_cases": 1}], auth_cache=auth, profile=profile, standard=standard,
+        )
+        assert not guarded.session_poisoning_suspected
+
+
 @pytest.mark.asyncio
 async def test_baseline_isolated_by_effort_and_excludes_runs_with_timeouts(tmp_storage) -> None:
     for status, effort, score in (("passed", "LOW", 81), ("passed", "high", 83), ("timeout", "high", 96),
-                                  ("passed", None, 89)):
+                                  ("error", "high", 75), ("passed", None, 89)):
         report = benchmark(score, status=status)
         report.reasoning_effort = effort
         await tmp_storage.save_run(DiagnosticRunRecord(
@@ -679,7 +720,8 @@ async def test_baseline_isolated_by_effort_and_excludes_runs_with_timeouts(tmp_s
     )] == [81]
     assert {row["bench_score"] for row in await tmp_storage.get_baseline_samples("standard")} == {81, 83, 89}
     recent = await tmp_storage.get_recent_completed_runs()
-    assert {row["bench_score"]: row["timeout_cases"] for row in recent} == {81: 0, 83: 0, 89: 0, 96: 1}
+    assert {row["bench_score"]: row["timeout_cases"] for row in recent} == {81: 0, 83: 0, 89: 0, 96: 1, 75: 0}
+    assert {row["bench_score"]: row["error_cases"] for row in recent} == {81: 0, 83: 0, 89: 0, 96: 0, 75: 1}
 
 @pytest.mark.asyncio
 async def test_init_db_handles_cross_thread_contention_retries_and_releases_locks(

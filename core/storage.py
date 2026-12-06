@@ -297,7 +297,7 @@ class StorageManager:
                     {model_filter} {effort_filter}
                     AND NOT EXISTS (
                         SELECT 1 FROM case_results WHERE case_results.run_id = diagnostic_runs.run_id
-                            AND case_results.status = 'timeout'
+                            AND case_results.status IN ('timeout', 'error')
                     )
                 ORDER BY COALESCE(completed_at, started_at) DESC, run_id DESC LIMIT ?
             """, (*params, max(0, limit)))
@@ -314,7 +314,10 @@ class StorageManager:
                 SELECT bench_score, ip_score, completed_at, (
                     SELECT COUNT(*) FROM case_results WHERE case_results.run_id = diagnostic_runs.run_id
                         AND case_results.status = 'timeout'
-                ) AS timeout_cases FROM diagnostic_runs
+                ) AS timeout_cases, (
+                    SELECT COUNT(*) FROM case_results WHERE case_results.run_id = diagnostic_runs.run_id
+                        AND case_results.status = 'error'
+                ) AS error_cases FROM diagnostic_runs
                 WHERE status = 'completed' AND agent_id = ? {model_filter}
                 ORDER BY COALESCE(completed_at, started_at) DESC, run_id DESC LIMIT ?
             """, (*params, max(0, limit)))

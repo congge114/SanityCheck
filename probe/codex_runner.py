@@ -645,9 +645,6 @@ async def run_cli_turn(
                     "text_delta", "delta", "tool_name", "usage", "error", "error_message", "error_details",
                 ))
             )
-            if not handshake:
-                last_activity = received_at
-                result.saw_stream_activity = True
             item = dispatched.get("item")
             if isinstance(item, dict) and item.get("type") == "reasoning":
                 item_id = item.get("id")
@@ -659,6 +656,16 @@ async def run_cli_turn(
                     result.reasoning_duration_ms += (received_at - began) * 1000
             previous_event_at = received_at
             consume(dispatched, result)
+            error_only_terminal = (
+                event_type in {"result", "error"}
+                and result.failed
+                and result.input_tokens == 0
+                and result.output_tokens == 0
+                and not result.agent_message.strip()
+            )
+            if not handshake and not error_only_terminal:
+                last_activity = received_at
+                result.saw_stream_activity = True
             if on_event is not None:
                 pending = on_event(dispatched)
                 if inspect.isawaitable(pending):

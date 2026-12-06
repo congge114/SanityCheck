@@ -437,6 +437,30 @@ async def test_antigravity_handshake_does_not_count_as_activity(
 
 
 @pytest.mark.asyncio
+async def test_antigravity_startup_error_result_does_not_count_as_activity(
+    agy_step_runner: GeminiCLIRunner, tmp_path: Path,
+) -> None:
+    eof = 'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+    events = [
+        {"event": "init", "conversation_id": "session"},
+        {"event": "result", "result": {"status": "error", "error": eof}},
+    ]
+    output = await agy_step_runner.execute_turn(json.dumps({"events": events}), tmp_path)
+    assert output.failed is True
+    assert output.saw_stream_activity is False
+    assert output.input_tokens == output.output_tokens == 0 and output.agent_message == ""
+
+    error_events = [
+        {"event": "init", "conversation_id": "session"},
+        {"event": "error", "error": {"message": eof}},
+    ]
+    error_output = await agy_step_runner.execute_turn(json.dumps({"events": error_events}), tmp_path)
+    assert error_output.failed is True
+    assert error_output.saw_stream_activity is False
+    assert error_output.agent_message == "" and eof in error_output.stderr
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("hang", [False, True], ids=["final-usage", "timeout"])
 async def test_antigravity_step_usage_and_errors_survive_streaming(
     agy_step_runner: GeminiCLIRunner, tmp_path: Path, hang: bool,

@@ -116,13 +116,30 @@ def _codex_event_preview(event: dict[str, Any]) -> tuple[str, str]:
     return item_type, item_type[:200]
 
 
+_TRANSIENT_EOF_RE = re.compile(r"(?:^|[^a-z0-9])(?:unexpected\s+)?eof(?:$|[^a-z0-9])")
+
+
+def _is_transient_transport_error(message: str | None) -> bool:
+    text = " ".join((message or "").lower().split())
+    if not text:
+        return False
+    return bool(_TRANSIENT_EOF_RE.search(text)) or any(marker in text for marker in (
+        "connection reset", "connection refused", "connection aborted", "broken pipe",
+        "tls handshake timeout", "i/o timeout", "context deadline exceeded",
+        "remote disconnected", "server closed idle connection", "ssl_error_syscall",
+        "forcibly closed by the remote host", "client connection lost", "dial tcp",
+    ))
+
+
 def _is_fatal_cli_error(message: str | None) -> bool:
     text = " ".join((message or "").lower().split())
-    return any(marker in text for marker in (
-        "eligibility check failed", "not eligible", "not currently available in your location",
+    if any(marker in text for marker in (
+        "not eligible", "not currently available in your location",
         "authentication required", "not logged in", "please log in", "login required",
         "invalid api key", "api key is not set", "unauthorized",
-    ))
+    )):
+        return True
+    return "eligibility check failed" in text and not _is_transient_transport_error(text)
 
 
 def _redact_captcha_codes(value: Any, pattern: re.Pattern[str]) -> Any:
@@ -370,6 +387,19 @@ class BenchmarkEngine:
                         return False
                     if output.exit_code != 0 or output.failed:
                         error = redact(output.stderr.strip() or event_error or output.agent_message.strip())
+                        if (attempt < retry_limit and turn == 1 and not output.cancelled
+                                and not output.saw_stream_activity and output.input_tokens == 0
+                                and output.output_tokens == 0 and not output.agent_message.strip()
+                                and _is_transient_transport_error(error)
+                                and (cancel_event is None or not cancel_event.is_set())):
+                            result.error_message = error[-1000:] or "Codex turn failed"
+                            summary = " ".join(error.split())[-240:]
+                            await self.event_bus.log(
+                                "warn", "benchmark",
+                                f"第 1 轮启动阶段网络瞬断（0 Token），正在清理沙盒并执行第 {attempt + 1} 次自动重试：{summary}",
+                                run_id,
+                            )
+                            return True
                         result.error_message = error[-1000:] or "Codex turn failed"
                         return False
 

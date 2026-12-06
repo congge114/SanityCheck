@@ -965,3 +965,78 @@ async def test_sandbox_cleanup_permission_error_preserves_passed_case_result(
         if env.event == "log.line" and env.payload.get("level") == "warn"
     ]
     assert any("临时沙盒清理失败" in message and "__pycache__" in message for message in warnings)
+
+
+@pytest.mark.asyncio
+async def test_transient_eligibility_eof_retries_and_does_not_abort_suite(
+    tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eof_error = 'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+    assert benchmark_module._is_transient_transport_error(eof_error)
+    assert not benchmark_module._is_fatal_cli_error(eof_error)
+    assert benchmark_module._is_fatal_cli_error("Eligibility check failed: account not eligible in your region")
+    assert benchmark_module._is_fatal_cli_error("Eligibility check failed")
+
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = suite.cases[:2]
+    for case in suite.cases:
+        case.timeout_sec = 30
+    runner = CodexRunner()
+    runner.agent_id = "gemini_cli"
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    calls: list[tuple[Path, str | None]] = []
+
+    async def execute(prompt, sandbox_dir, mode, *, on_event, thread_id=None, **kwargs):
+        calls.append((sandbox_dir, thread_id))
+        if len(calls) in (1, 2):
+            await on_event({"type": "result", "result": {"status": "error", "error": eof_error}})
+            return CodexTurnOutput(exit_code=1, failed=True, stderr=f"error: {eof_error}")
+        if len(calls) == 3:
+            await on_event({"type": "result", "result": {"status": "error", "error": eof_error}})
+            return CodexTurnOutput(exit_code=1, failed=True, stderr=f"error: {eof_error}")
+        return CodexTurnOutput(exit_code=0, agent_message="ok", output_tokens=12)
+
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    monkeypatch.setattr(benchmark_module, "evaluate_case_validators", AsyncMock(return_value=(100.0, True, [])))
+    engine = BenchmarkEngine(runner, loader, event_bus, idle_timeout_sec=0.001, case_cooldown_sec=0.0)
+    report = await engine.run_suite(suite, "eof-retry")
+
+    # Case 1 fails twice with EOF -> error (does NOT abort suite!); Case 2 fails once then recovers on retry -> passed.
+    assert len(calls) == 4
+    assert calls[0][0] != calls[1][0] and calls[2][0] != calls[3][0]
+    assert [c.status for c in report.case_results] == ["error", "passed"]
+    assert report.case_results[1].score == 100.0 and report.case_results[1].error_message is None
+    warnings = [
+        env.payload["message"]
+        for env in event_bus._run_events["eof-retry"]
+        if env.event == "log.line" and env.payload.get("level") == "warn"
+    ]
+    assert sum("启动阶段网络瞬断" in msg and "自动重试" in msg for msg in warnings) == 2
+    errors = [
+        env.payload["message"]
+        for env in event_bus._run_events["eof-retry"]
+        if env.event == "log.line" and env.payload.get("level") == "error"
+    ]
+    assert not any("已中止剩余" in msg for msg in errors)
+
+
+@pytest.mark.asyncio
+async def test_transient_eof_does_not_retry_after_stream_activity(
+    tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader = SuiteLoader()
+    suite = loader.get_suite("lite")
+    suite.cases = suite.cases[:1]
+    suite.cases[0].timeout_sec = 30
+    runner = CodexRunner()
+    runner.cli_info = CodexCLIInfo(binary=Path("mock"))
+    execute = AsyncMock(return_value=CodexTurnOutput(
+        exit_code=1, failed=True, saw_stream_activity=True,
+        stderr="stream reading error: unexpected EOF",
+    ))
+    monkeypatch.setattr(runner, "execute_turn", execute)
+    engine = BenchmarkEngine(runner, loader, event_bus, idle_timeout_sec=0.001, case_cooldown_sec=0.0)
+    report = await engine.run_suite(suite, "eof-after-activity")
+    execute.assert_awaited_once()
+    assert report.case_results[0].status == "error"
