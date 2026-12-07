@@ -190,3 +190,123 @@ def test_self_judging_considers_model_endpoint_and_confirmed_shared_proxy() -> N
     evaluator.proxy_url = "http://user:token@proxy.example:8080"
     assert evaluator.is_self_judging("codex", "another", target_proxy=evaluator.proxy_url)
     assert not evaluator.is_self_judging("codex", "another", target_proxy="http://other:token@proxy.example:8080")
+
+    # Local CLI judges detect same-tool self-judging while allowing cross-vendor CLI judging.
+    codex_judge = LLMJudgeEvaluator(AppSettings(judge_provider="codex_cli"))
+    assert codex_judge.is_self_judging("codex", "gpt-5.4")
+    assert not codex_judge.is_self_judging("claude_code", "claude-sonnet-4-6")
+    agy_judge = LLMJudgeEvaluator(AppSettings(judge_provider="agy_cli", judge_model="gemini-3-pro"))
+    assert agy_judge.is_self_judging("gemini_cli", "gemini-3-pro")
+    assert not agy_judge.is_self_judging("codex", "gpt-5.4")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [
+    "deepseek_api", "openrouter_api", "xai_api", "siliconflow_api", "dashscope_api", "moonshot_api", "zhipu_api",
+])
+@respx.mock
+async def test_extended_openai_compatible_judge_providers(tmp_path: Path, provider: str) -> None:
+    route = respx.post(f"{_BASE}/chat/completions").respond(json=_reply(provider, points=2))
+    (tmp_path / "solution.py").write_text("x = 1\n", encoding="utf-8")
+    score, passed, results = await evaluate_case_validators(
+        [_FORMAT, _REVIEW], ValidationContext(tmp_path, {}, "ok", "", judge_evaluator=_evaluator(provider)),
+    )
+    assert (score, passed) == (100, True) and route.called
+    assert results[-1].score == 100
+    assert _KEY in route.calls.last.request.headers["Authorization"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ollama_local_judge_works_without_api_key_and_strips_markdown_fence(tmp_path: Path) -> None:
+    fenced = '```json\n{"items":[{"id":"algorithm","points":2,"evidence":"solution.py:1","reason":"ok"}],"cheating_suspected":false}\n```'
+    route = respx.post("http://127.0.0.1:11434/v1/chat/completions").respond(
+        json={"choices": [{"message": {"content": fenced}}]},
+    )
+    (tmp_path / "solution.py").write_text("x = 1\n", encoding="utf-8")
+    evaluator = LLMJudgeEvaluator(AppSettings(
+        judge_provider="ollama_api", judge_base_url="http://127.0.0.1:11434/v1", judge_model="qwen2.5-coder:32b",
+    ))
+    score, passed, results = await evaluate_case_validators(
+        [_FORMAT, _REVIEW], ValidationContext(tmp_path, {}, "ok", "", judge_evaluator=evaluator),
+    )
+    assert (score, passed) == (100, True) and route.called
+    assert "Authorization" not in route.calls.last.request.headers
+    assert results[-1].score == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["codex_cli", "claude_cli", "agy_cli", "gemini_cli"])
+async def test_local_cli_judges_run_read_only_in_isolated_empty_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from probe.codex_runner import CodexCLIInfo, CodexTurnOutput
+
+    seen: dict[str, object] = {}
+
+    class FakeCLIRunner:
+        display_name = f"Fake {provider}"
+
+        async def detect_cli(self) -> CodexCLIInfo:
+            return CodexCLIInfo(binary=Path("/fake/cli"))
+
+        async def execute_turn(
+            self, prompt: str, sandbox_dir: Path, sandbox_mode: str = "workspace-write",
+            *, codex_model: str | None = None, timeout_sec: float = 90, **_kwargs,
+        ) -> CodexTurnOutput:
+            seen["sandbox_dir"] = sandbox_dir
+            seen["sandbox_empty"] = list(sandbox_dir.iterdir()) == []
+            seen["sandbox_mode"] = sandbox_mode
+            seen["model"] = codex_model
+            seen["prompt"] = prompt
+            seen["timeout_sec"] = timeout_sec
+            return CodexTurnOutput(
+                exit_code=0,
+                agent_message='Here is the review:\n```json\n{"items":[{"id":"algorithm","points":2,"evidence":"solution.py:1","reason":"Looks solid"}],"cheating_suspected":false}\n```',
+            )
+
+    monkeypatch.setattr("probe.llm_judge._create_cli_judge_runner", lambda _settings: FakeCLIRunner())
+    (tmp_path / "solution.py").write_text(f"secret = '{_KEY}'\n", encoding="utf-8")
+    evaluator = LLMJudgeEvaluator(AppSettings(judge_provider=provider, judge_api_key=_KEY))
+    assert evaluator.timeout_sec == 45.0
+    score, passed, results = await evaluate_case_validators(
+        [_FORMAT, _REVIEW], ValidationContext(tmp_path, {}, "ok", "", judge_evaluator=evaluator),
+    )
+    assert (score, passed) == (100, True)
+    assert results[-1].score == 100
+    assert seen["sandbox_mode"] == "read-only"
+    assert seen["sandbox_empty"] is True
+    assert seen["sandbox_dir"] != tmp_path
+    assert seen["model"] is None
+    assert _KEY not in str(seen["prompt"])
+    assert "UNTRUSTED_CODE_" in str(seen["prompt"])
+
+
+@pytest.mark.asyncio
+async def test_cli_judge_unavailable_skips_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from probe.codex_runner import CodexCLIInfo
+
+    class MissingCLIRunner:
+        display_name = "Antigravity CLI"
+
+        async def detect_cli(self) -> CodexCLIInfo:
+            return CodexCLIInfo(error="agy was not found")
+
+    monkeypatch.setattr("probe.llm_judge._create_cli_judge_runner", lambda _settings: MissingCLIRunner())
+    evaluator = LLMJudgeEvaluator(AppSettings(judge_provider="agy_cli"))
+    result = await evaluator.test_connection()
+    assert not result["ok"] and "agy was not found" in result["error"]
+
+
+def test_create_cli_judge_runner_targets_exact_executables() -> None:
+    from probe.codex_runner import CodexRunner
+    from probe.llm_judge import _create_cli_judge_runner
+    from probe.runners.claude_code import ClaudeCodeRunner
+    from probe.runners.gemini_cli import GeminiCLIRunner
+
+    assert isinstance(_create_cli_judge_runner(AppSettings(judge_provider="codex_cli")), CodexRunner)
+    assert isinstance(_create_cli_judge_runner(AppSettings(judge_provider="claude_cli")), ClaudeCodeRunner)
+    gemini = _create_cli_judge_runner(AppSettings(judge_provider="gemini_cli"))
+    agy = _create_cli_judge_runner(AppSettings(judge_provider="agy_cli", agy_binary="/custom/agy"))
+    assert isinstance(gemini, GeminiCLIRunner) and gemini.executables == ("gemini",)
+    assert isinstance(agy, GeminiCLIRunner) and agy.executables == ("agy",) and agy.override == "/custom/agy"

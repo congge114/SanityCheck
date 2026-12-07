@@ -17,7 +17,7 @@ def companion_dimensions(mode: str, size: str = "md", expanded_mode: str = "coll
     if mode == "floating":
         return 364, 428
     scale = max(PET_SIZE_SCALES.get(size, 1.0), 0.96)
-    return min(488, round(452 * scale)), min(472, round(446 * scale))
+    return min(520, round(476 * scale)), min(560, round(524 * scale))
 
 
 def companion_pet_box(size: str = "md") -> tuple[int, int]:
@@ -40,7 +40,10 @@ def _is_macos_cmd_q() -> bool:
         return False
 
 
-def _bottom_fix_point(webview_module: Any, anchor_side: Literal["left", "right"]) -> Any:
+def _bottom_fix_point(
+    webview_module: Any, anchor_side: Literal["left", "right"],
+    anchor_vertical: Literal["bottom", "top"] = "bottom",
+) -> Any:
     window_module = getattr(webview_module, "window", None)
     fix_point = getattr(window_module, "FixPoint", None)
     if fix_point is None:
@@ -48,9 +51,9 @@ def _bottom_fix_point(webview_module: Any, anchor_side: Literal["left", "right"]
             from webview.window import FixPoint as fix_point
         except ImportError:
             return None
-    south = getattr(fix_point, "SOUTH", None)
+    vertical = getattr(fix_point, "NORTH" if anchor_vertical == "top" else "SOUTH", None)
     side = getattr(fix_point, "WEST" if anchor_side == "left" else "EAST", None)
-    return south | side if south is not None and side is not None else None
+    return vertical | side if vertical is not None and side is not None else None
 
 
 def _safe_call(window: Any, method: str, *args: Any) -> None:
@@ -75,6 +78,8 @@ class DesktopShellController:
         self._quitting = False
         self._expanded_mode = "collapsed"
         self._anchor_side: Literal["left", "right"] = "right"
+        self._anchor_vertical: Literal["bottom", "top"] = "bottom"
+        self._work_top: int = 0
         self._drag_origin: tuple[int, int] | None = None
         self._bounds = [1200, 620, *companion_dimensions("pet")]
         self._screen_size = (1440, 900)
@@ -94,6 +99,7 @@ class DesktopShellController:
                 self._screen_size = int(screens[0].width), int(screens[0].height)
         except Exception:
             logger.debug("Could not read desktop screen size", exc_info=True)
+        self._work_top = self._read_macos_work_top()
         sw, sh = self._screen_size
         w, h = companion_dimensions(settings.companion_mode, settings.pet_size)
         self._companion_layout = (settings.companion_mode, settings.pet_size)
@@ -191,6 +197,7 @@ class DesktopShellController:
 
     def show_companion(self, hide_main: bool = True) -> dict[str, Any]:
         with self._lock:
+            self._work_top = self._read_macos_work_top()
             settings = self._config.load()
             if self._quitting or self.companion_window is None:
                 return {"ok": False, "reason": "companion_unavailable", **self.status()}
@@ -457,56 +464,106 @@ class DesktopShellController:
                 bounds[index] = round(value / scale)
         return bounds
 
+    def _read_macos_work_top(self) -> int:
+        if not is_macos() or getattr(getattr(self._webview, "guilib", None), "renderer", None) != "wkwebview":
+            return 0
+        try:
+            import AppKit
+
+            screen = AppKit.NSScreen.screens()[0]
+            sf, vf = screen.frame(), screen.visibleFrame()
+            return max(0, round(sf.size.height - (vf.origin.y + vf.size.height)))
+        except Exception:
+            logger.debug("Could not read macOS work area", exc_info=True)
+            return 0
+
     def _clamp_position(self, x: int, y: int, w: int, h: int) -> tuple[int, int]:
         sw, sh = self._screen_size
-        return max(8, min(x, sw - w - 8)), max(8, min(y, sh - h - 8))
+        return max(8, min(x, sw - w - 8)), max(8, self._work_top, min(y, sh - h - 8))
+
+    def _drag_clamp_position(self, x: int, y: int, w: int, h: int) -> tuple[int, int]:
+        if self._companion_layout[0] != "pet" or self._expanded_mode != "collapsed":
+            return self._clamp_position(x, y, w, h)
+        sw, sh = self._screen_size
+        pw, ph = companion_pet_box(self._companion_layout[1])
+        ox = 0 if self._anchor_side == "left" else max(0, w - pw)
+        oy = 0 if self._anchor_vertical == "top" else max(0, h - ph)
+        return max(-ox, min(x, sw - ox - pw)), max(self._work_top - oy, min(y, sh - oy - ph))
 
     def get_companion_bounds(self) -> dict[str, Any]:
         with self._lock:
+            self._work_top = self._read_macos_work_top()
             x, y, w, h = self._live_bounds(self._window_scale())
             sw, sh = self._screen_size
-            return {"ok": True, "x": x, "y": y, "width": w, "height": h, "screen_width": sw, "screen_height": sh}
+            return {
+                "ok": True, "x": x, "y": y, "width": w, "height": h,
+                "screen_width": sw, "screen_height": sh, "work_top": self._work_top,
+            }
 
-    def move_companion_to(self, x: float, y: float, allow_flush_edge: bool = True) -> dict[str, Any]:
+    def move_companion_to(
+        self, x: float, y: float, allow_flush_edge: bool = True,
+        anchor_side: Literal["left", "right"] | None = None,
+        anchor_vertical: Literal["bottom", "top"] | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if self._quitting or self.companion_window is None:
                 return {"ok": False}
             if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (x, y)):
                 return {"ok": False}
+            if anchor_side in ("left", "right"):
+                self._anchor_side = anchor_side
+            if anchor_vertical in ("bottom", "top"):
+                self._anchor_vertical = anchor_vertical
             live_x, live_y, w, h = self._live_bounds(self._window_scale())
             sw, sh = self._screen_size
             margin = 0 if allow_flush_edge else 8
+            min_y = self._work_top + margin
             nx = round(max(margin, min(x, sw - w - margin)))
-            ny = round(max(8, min(y, sh - h - 8)))
+            ny = round(max(min_y, min(y, sh - h - margin)))
             if (nx, ny) != (live_x, live_y):
                 self.companion_window.move(nx, ny)
             self._bounds = [nx, ny, w, h]
-            edge = "left" if nx <= 2 else ("right" if nx >= sw - w - 2 else None)
-            if allow_flush_edge and edge is not None:
-                self._anchor_side = edge
-            return {"ok": True, "x": nx, "y": ny, "edge": edge, "screen_width": sw, "screen_height": sh}
+            edge = None
+            if allow_flush_edge:
+                if nx <= 2:
+                    edge = self._anchor_side = "left"
+                elif nx >= sw - w - 2:
+                    edge = self._anchor_side = "right"
+                elif ny <= self._work_top + 2:
+                    edge = self._anchor_vertical = "top"
+                elif ny >= sh - h - 2:
+                    edge = self._anchor_vertical = "bottom"
+            return {
+                "ok": True, "x": nx, "y": ny, "edge": edge,
+                "screen_width": sw, "screen_height": sh, "work_top": self._work_top,
+            }
 
     def _resize(
         self, settings: AppSettings, mode: str, width: int | None, height: int | None,
         anchor_side: Literal["left", "right"] = "right",
+        anchor_vertical: Literal["bottom", "top"] = "bottom",
     ) -> dict[str, Any]:
         w, h = companion_dimensions(settings.companion_mode, settings.pet_size, mode)
         w = max(120, min(int(width), 520)) if width is not None else w
-        h = max(64, min(int(height), 540)) if height is not None else h
+        h = max(64, min(int(height), 580)) if height is not None else h
         scale = self._window_scale()
         x, y, old_w, old_h = self._live_bounds(scale)
         anchor_x = x if anchor_side == "left" else x + old_w - w
-        anchor_y = y + old_h - h
+        anchor_y = y if anchor_vertical == "top" else y + old_h - h
         nx, ny = self._clamp_position(anchor_x, anchor_y, w, h)
         if settings.companion_mode == "pet":
-            sw, _ = self._screen_size
+            sw, sh = self._screen_size
             if anchor_side == "left" and x == 0:
                 nx = 0
             elif anchor_side == "right" and x == max(0, sw - old_w):
                 nx = max(0, sw - w)
+            if y == self._work_top:
+                ny = self._work_top
+            elif y == max(self._work_top, sh - old_h):
+                ny = max(self._work_top, sh - h)
         window = self.companion_window
         if window is not None and (w, h) != (old_w, old_h):
-            fix_point = _bottom_fix_point(self._webview, anchor_side)
+            fix_point = _bottom_fix_point(self._webview, anchor_side, anchor_vertical)
             try:
                 inspect.signature(window.resize).bind(w, h, fix_point=fix_point)
             except (TypeError, ValueError):
@@ -518,7 +575,7 @@ class DesktopShellController:
                 window.resize(*args, fix_point=fix_point)
             renderer = getattr(getattr(self._webview, "guilib", None), "renderer", None)
             # Window managers may adjust GTK gravity independently. Use the computed position there.
-            if (nx, ny) != (anchor_x, anchor_y) or (
+            if (nx, ny) != (anchor_x, anchor_y) or (fix_point is None and anchor_vertical == "top") or (
                 (nx, ny) != (x, y) and (fix_point is None or renderer == "gtkwebkit2")
             ):
                 window.move(nx, ny)
@@ -527,32 +584,42 @@ class DesktopShellController:
         self._bounds = [nx, ny, w, h]
         self._expanded_mode = mode
         self._anchor_side = anchor_side
+        self._anchor_vertical = anchor_vertical
         return {"ok": True, "mode": mode, "width": w, "height": h, "x": nx, "y": ny}
 
     def set_companion_expanded(
         self, mode: str = "collapsed", width: int | None = None, height: int | None = None,
         anchor_side: Literal["left", "right"] = "right",
+        anchor_vertical: Literal["bottom", "top"] = "bottom",
     ) -> dict[str, Any]:
         mode = mode if mode in ("collapsed", "result", "chat") else "collapsed"
         with self._lock:
             if self._quitting:
                 return {"ok": False, **self.status()}
             if width is not None or height is not None:
-                return self._resize(self._config.load(), mode, width, height, anchor_side)
+                return self._resize(self._config.load(), mode, width, height, anchor_side, anchor_vertical)
             self._expanded_mode, self._anchor_side = mode, anchor_side
+            self._anchor_vertical = anchor_vertical
             x, y, w, h = self._live_bounds(self._window_scale())
             sw, sh = self._screen_size
             nx = min(max(0, x), max(0, sw - w))
-            ny = min(max(0, y), max(0, sh - h))
+            ny = max(self._work_top, min(y, sh - h))
             if self.companion_window is not None and (nx, ny) != (x, y):
                 self.companion_window.move(nx, ny)
             self._bounds = [nx, ny, w, h]
             return {"ok": True, "mode": mode, "width": w, "height": h, "x": nx, "y": ny}
 
-    def begin_drag(self) -> dict[str, Any]:
+    def begin_drag(
+        self, anchor_side: Literal["left", "right"] | None = None,
+        anchor_vertical: Literal["bottom", "top"] | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if self._quitting or not self._companion_visible:
                 return {"ok": False}
+            if anchor_side in ("left", "right"):
+                self._anchor_side = anchor_side
+            if anchor_vertical in ("bottom", "top"):
+                self._anchor_vertical = anchor_vertical
             self._bounds = self._live_bounds(self._window_scale())
             x, y = self._bounds[:2]
             self._drag_origin = (x, y)
@@ -565,7 +632,7 @@ class DesktopShellController:
             if not all(isinstance(offset, (int, float)) and math.isfinite(offset) for offset in (dx, dy)):
                 return {"ok": False}
             x, y = self._drag_origin
-            nx, ny = self._clamp_position(x + round(dx), y + round(dy), *self._bounds[2:])
+            nx, ny = self._drag_clamp_position(x + round(dx), y + round(dy), *self._bounds[2:])
             if [nx, ny] != self._bounds[:2]:
                 self.companion_window.move(nx, ny)
                 self._bounds[:2] = [nx, ny]
@@ -586,7 +653,7 @@ class DesktopShellController:
                     self.open_main_window(hide_companion=True)
             layout = (settings.companion_mode, settings.pet_size)
             if settings.companion_mode != "off" and layout != self._companion_layout and self.companion_window is not None:
-                self._resize(settings, self._expanded_mode, None, None, self._anchor_side)
+                self._resize(settings, self._expanded_mode, None, None, self._anchor_side, self._anchor_vertical)
                 self._companion_layout = layout
 
     def _wake_macos_app(self) -> None:
@@ -669,20 +736,28 @@ class CompanionWindowJsApi(MainWindowJsApi):
     def set_companion_expanded(
         self, mode: str = "collapsed", width: int | None = None, height: int | None = None,
         anchor_side: Literal["left", "right"] = "right",
+        anchor_vertical: Literal["bottom", "top"] = "bottom",
     ) -> dict[str, Any]:
         with self._controller._lock:
             if not self._controller.status()["companion_visible"]:
                 return {"ok": False, "reason": "companion_hidden"}
-            return self._controller.set_companion_expanded(mode, width, height, anchor_side)
+            return self._controller.set_companion_expanded(mode, width, height, anchor_side, anchor_vertical)
 
     def get_companion_bounds(self) -> dict[str, Any]:
         return self._controller.get_companion_bounds()
 
-    def move_companion_to(self, x: float, y: float, allow_flush_edge: bool = True) -> dict[str, Any]:
-        return self._controller.move_companion_to(x, y, allow_flush_edge)
+    def move_companion_to(
+        self, x: float, y: float, allow_flush_edge: bool = True,
+        anchor_side: Literal["left", "right"] | None = None,
+        anchor_vertical: Literal["bottom", "top"] | None = None,
+    ) -> dict[str, Any]:
+        return self._controller.move_companion_to(x, y, allow_flush_edge, anchor_side, anchor_vertical)
 
-    def begin_drag(self) -> dict[str, Any]:
-        return self._controller.begin_drag()
+    def begin_drag(
+        self, anchor_side: Literal["left", "right"] | None = None,
+        anchor_vertical: Literal["bottom", "top"] | None = None,
+    ) -> dict[str, Any]:
+        return self._controller.begin_drag(anchor_side, anchor_vertical)
 
     def drag_to_offset(self, dx: float, dy: float) -> dict[str, Any]:
         return self._controller.drag_to_offset(dx, dy)

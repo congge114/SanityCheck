@@ -15,6 +15,46 @@
     const randomDelay = (min, max) => min + Math.random() * (max - min);
     const nearestSide = ({ x, width, screen_width }) => x + width / 2 < screen_width / 2 ? "left" : "right";
     const wallX = (side, { screen_width, width }) => side === "left" ? 0 : Math.max(0, screen_width - width);
+    const wallY = (side, { screen_height, height, work_top = 0 }) =>
+        side === "top" ? work_top : Math.max(work_top, screen_height - height);
+    const isHorizontalEdge = (side) => side === "left" || side === "right";
+    const clampPosition = (value, min, max) => Math.max(min, Math.min(value, max));
+
+    function petDimensions(scale) {
+        return { width: Math.round(176 * scale), height: Math.round(198 * scale) };
+    }
+
+    function petOffset(side, vSide, bounds, scale) {
+        const pet = petDimensions(scale);
+        return {
+            x: side === "left" ? 0 : Math.max(0, bounds.width - pet.width),
+            y: vSide === "top" ? 0 : Math.max(0, bounds.height - pet.height),
+        };
+    }
+
+    function petScreenRect(bounds, side, vSide, scale) {
+        const offset = petOffset(side, vSide, bounds, scale);
+        return { x: bounds.x + offset.x, y: bounds.y + offset.y, ...petDimensions(scale) };
+    }
+
+    function desiredVSide(petY, { screen_height, work_top = 0 }, scale) {
+        return petY + petDimensions(scale).height / 2 < (work_top + screen_height) / 2 ? "top" : "bottom";
+    }
+
+    function edgeDistances(bounds, side, vSide, scale) {
+        const pet = petScreenRect(bounds, side, vSide, scale);
+        return {
+            left: pet.x,
+            right: bounds.screen_width - pet.x - pet.width,
+            top: pet.y - (bounds.work_top ?? 0),
+            bottom: bounds.screen_height - pet.y - pet.height,
+        };
+    }
+
+    function nearestEdge(bounds, side, vSide, scale) {
+        const distances = edgeDistances(bounds, side, vSide, scale);
+        return Object.keys(distances).reduce((nearest, edge) => distances[edge] < distances[nearest] ? edge : nearest);
+    }
     const petScales = { sm: .85, md: 1, lg: 1.18 };
     const cheerPoses = { codex: "codex_praise", gemini: "gemini_magic", claude: "claude_clawd_cheer" };
     const commonEfforts = ["low", "medium", "high", "xhigh"];
@@ -43,7 +83,7 @@
     function previewDimensions(mode, scale) {
         if (mode === "floating") return [364, 428];
         const canvasScale = Math.max(scale, .96);
-        return [Math.min(488, Math.round(452 * canvasScale)), Math.min(472, Math.round(446 * canvasScale))];
+        return [Math.min(520, Math.round(476 * canvasScale)), Math.min(560, Math.round(524 * canvasScale))];
     }
 
     document.addEventListener("alpine:init", () => {
@@ -83,7 +123,7 @@
                 patting: false, patCombo: 0, lastPatAt: -Infinity, interactIndex: 0,
                 interactPose: null, interactSpeech: "", chatterLine: "", outgoingChatterLine: "", speechSeed: 0,
                 edgeState: "none", edgeSide: null, edgePeeking: false, walkFacing: null,
-                bubbleSide: "right", lastActiveAt: Date.now(), waking: false,
+                bubbleSide: "right", bubbleVSide: "bottom", lastActiveAt: Date.now(), waking: false,
 
                 init() {
                     // These callbacks must use Alpine's reactive proxy.
@@ -220,10 +260,11 @@
                 },
                 get animationKey() {
                     return [this.characterId, this.mood, this.edgeSide, this.walkFacing, this.speaking,
-                        this.mode, this.desktopMode, this.companionVisible, this.bubbleSide, this.runPhase, this.patCombo].join(":");
+                        this.mode, this.desktopMode, this.companionVisible, this.bubbleSide, this.bubbleVSide,
+                        this.runPhase, this.patCombo, this.mood === "chat" ? this.speechSeed : 0].join(":");
                 },
                 get hitLayoutKey() {
-                    return [this.mode, this.view, this.edgeState, this.bubbleSide, this.petScale].join(":");
+                    return [this.mode, this.view, this.edgeState, this.bubbleSide, this.bubbleVSide, this.petScale].join(":");
                 },
                 get canPlayIdle() {
                     return this.mode === "pet" && this.view === "collapsed" && !this.busy && !this.dragging &&
@@ -276,7 +317,7 @@
                         characterId: this.characterId, pose: this.mood, motion: art.getPoseMotion(this.mood),
                         edgeSide: this.edgeState === "clinging" ? this.edgeSide : null,
                         walkFacing: this.walkFacing, speaking: this.speaking, runPhase: this.runPhase,
-                        bubbleSide: this.bubbleSide, patCombo: this.patCombo,
+                        bubbleSide: this.bubbleSide, patCombo: this.patCombo, chatVariant: this.speechSeed,
                     });
                 },
                 queueHitRects() {
@@ -546,7 +587,10 @@
                 applyConfig(settings, firstLoad = false) {
                     if (stopped) return;
                     const previous = this.config;
-                    if (settings.companion_mode && settings.companion_mode !== "pet") this.leaveEdgeCling();
+                    if (settings.companion_mode && settings.companion_mode !== "pet") {
+                        this.leaveEdgeCling();
+                        this.bubbleVSide = "bottom";
+                    }
                     if (settings.pet_edge_cling_enabled === false && this.edgeState !== "none") this.leaveEdgeCling();
                     this.config = { ...previous, ...settings };
                     this.applyTheme();
@@ -614,7 +658,15 @@
                         if (this.companionVisible) {
                             const bounds = await this.getCompanionBounds();
                             if (bounds?.ok && this.view === "collapsed" && this.edgeState === "none" && !pointer) {
-                                this.bubbleSide = nearestSide(bounds);
+                                const workTop = bounds.work_top ?? 0;
+                                const outOfBounds = bounds.x < 0 || bounds.y < workTop
+                                    || bounds.x + bounds.width > bounds.screen_width
+                                    || bounds.y + bounds.height > bounds.screen_height;
+                                if (this.mode === "pet" && !this.dragging && outOfBounds) {
+                                    await this.normalizePetAnchor(bounds);
+                                } else {
+                                    this.bubbleSide = nearestSide(bounds);
+                                }
                             }
                         }
                         this.syncWindowSize();
@@ -630,9 +682,13 @@
                         previewSize = [width, height];
                         const next = this.previewBounds();
                         const x = this.bubbleSide === "left" ? old.x : old.x + old.width - next.width;
+                        const y = this.bubbleVSide === "top" ? old.y : old.y + old.height - next.height;
                         const clinging = this.edgeState === "clinging";
-                        this.setPreviewPosition(clinging ? wallX(this.edgeSide, next) : x,
-                            old.y + old.height - next.height, clinging);
+                        this.setPreviewPosition(
+                            clinging && isHorizontalEdge(this.edgeSide) ? wallX(this.edgeSide, next) : x,
+                            clinging && !isHorizontalEdge(this.edgeSide) ? wallY(this.edgeSide, next) : y,
+                            this.mode === "pet",
+                        );
                     } else {
                         previewSize = [width, height];
                     }
@@ -644,6 +700,9 @@
                     resizeQueue = resizeQueue.then(async () => {
                         await transition.catch(() => {});
                         if (!stopped && epoch === resizeEpoch && this.companionVisible) {
+                            if (this.bubbleVSide === "top") {
+                                return nativeCall("set_companion_expanded", this.view, null, null, this.bubbleSide, "top");
+                            }
                             return nativeCall("set_companion_expanded", this.view, null, null, this.bubbleSide);
                         }
                     }).catch((error) => this.reportError("无法调整伴侣窗口", error));
@@ -741,25 +800,58 @@
                     const width = Math.min(previewSize[0], screen_width);
                     const height = Math.min(previewSize[1], screen_height);
                     const { x, y } = previewPosition ?? { x: (screen_width - width) / 2, y: (screen_height - height) / 2 };
-                    return { ok: true, x, y, width, height, screen_width, screen_height };
+                    return { ok: true, x, y, width, height, screen_width, screen_height, work_top: 0 };
                 },
-                setPreviewPosition(x, y, allowFlushEdge) {
-                    const { width, height, screen_width, screen_height } = this.previewBounds();
+                setPreviewPosition(x, y, allowFlushEdge, freeDrag = false) {
+                    const bounds = this.previewBounds();
+                    const { width, height, screen_width, screen_height, work_top } = bounds;
                     const margin = allowFlushEdge ? 0 : 8;
-                    const nx = Math.round(Math.max(margin, Math.min(x, screen_width - width - margin)));
-                    const ny = Math.round(Math.max(8, Math.min(y, screen_height - height - 8)));
+                    let minX = margin, maxX = screen_width - width - margin;
+                    let minY = work_top + margin, maxY = screen_height - height - margin;
+                    if (freeDrag && this.mode === "pet" && this.view === "collapsed") {
+                        const offset = petOffset(this.bubbleSide, this.bubbleVSide, bounds, this.petScale);
+                        const pet = petDimensions(this.petScale);
+                        minX = -offset.x;
+                        maxX = screen_width - offset.x - pet.width;
+                        minY = work_top - offset.y;
+                        maxY = screen_height - offset.y - pet.height;
+                    }
+                    const nx = Math.round(clampPosition(x, minX, maxX));
+                    const ny = Math.round(clampPosition(y, minY, maxY));
                     previewPosition = { x: nx, y: ny };
                     document.body.style.setProperty("--preview-x", `${nx}px`);
                     document.body.style.setProperty("--preview-y", `${ny}px`);
-                    const edge = nx <= 2 ? "left" : nx >= screen_width - width - 2 ? "right" : null;
-                    return { ok: true, x: nx, y: ny, edge, screen_width, screen_height };
+                    let edge = null;
+                    if (allowFlushEdge) {
+                        if (nx <= 2) edge = "left";
+                        else if (nx >= screen_width - width - 2) edge = "right";
+                        else if (ny <= work_top + 2) edge = "top";
+                        else if (ny >= screen_height - height - 2) edge = "bottom";
+                    }
+                    return { ok: true, x: nx, y: ny, edge, screen_width, screen_height, work_top };
                 },
                 getCompanionBounds() {
                     return this.desktopMode ? nativeCall("get_companion_bounds") : this.previewBounds();
                 },
-                async moveCompanion(x, y, allowFlushEdge) {
-                    return this.desktopMode ? nativeCall("move_companion_to", x, y, allowFlushEdge)
-                        : this.setPreviewPosition(x, y, allowFlushEdge);
+                async moveCompanion(x, y, allowFlushEdge, anchorSide, anchorVertical) {
+                    if (!this.desktopMode) return this.setPreviewPosition(x, y, allowFlushEdge);
+                    const args = [x, y, allowFlushEdge];
+                    if (anchorSide !== undefined || anchorVertical !== undefined) args.push(anchorSide ?? null);
+                    if (anchorVertical !== undefined) args.push(anchorVertical);
+                    return nativeCall("move_companion_to", ...args);
+                },
+                async normalizePetAnchor(bounds) {
+                    const pet = petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, this.petScale);
+                    const nextSide = nearestSide({ ...bounds, ...pet });
+                    const nextVSide = desiredVSide(pet.y, bounds, this.petScale);
+                    const offset = petOffset(nextSide, nextVSide, bounds, this.petScale);
+                    const x = clampPosition(pet.x - offset.x, 0, wallX("right", bounds));
+                    const y = clampPosition(pet.y - offset.y, wallY("top", bounds), wallY("bottom", bounds));
+                    if (this.bubbleSide === nextSide && this.bubbleVSide === nextVSide && bounds.x === x && bounds.y === y) return;
+                    this.bubbleSide = nextSide;
+                    this.bubbleVSide = nextVSide;
+                    const result = await this.moveCompanion(x, y, true, nextSide, nextVSide);
+                    if (!result?.ok) throw new Error("无法移动桌宠");
                 },
                 touchActivity() {
                     this.lastActiveAt = Date.now();
@@ -775,7 +867,7 @@
                         }
                     }, Math.max(0, this.lastActiveAt + delay - Date.now()));
                 },
-                async startEdgeWalk(preferredSide = null) {
+                async startEdgeWalk(preferredEdge = null) {
                     if (stopped || !this.canPlayIdle || pointer) return;
                     const epoch = ++walkEpoch;
                     const valid = () => !stopped && epoch === walkEpoch;
@@ -784,30 +876,42 @@
                         const bounds = await this.getCompanionBounds();
                         if (!valid() || !this.canPlayIdle || pointer) return;
                         if (!bounds?.ok) throw new Error("无法读取窗口位置");
-                        const side = preferredSide ?? nearestSide(bounds);
-                        const targetX = wallX(side, bounds);
-                        let x = bounds.x;
-                        let sentX = Math.round(x);
-                        let previousTime = performance.now();
+                        const pet = petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, this.petScale);
+                        const side = preferredEdge ?? nearestEdge(bounds, this.bubbleSide, this.bubbleVSide, this.petScale);
+                        const horizontal = isHorizontalEdge(side);
                         this.edgeState = "walking";
-                        this.edgeSide = this.walkFacing = this.bubbleSide = side;
+                        this.edgeSide = side;
+                        this.walkFacing = horizontal ? side : null;
+                        this.bubbleSide = horizontal ? side : nearestSide({ ...bounds, ...pet });
+                        this.bubbleVSide = horizontal ? desiredVSide(pet.y, bounds, this.petScale) : side;
+                        const offset = petOffset(this.bubbleSide, this.bubbleVSide, bounds, this.petScale);
+                        edgeMotion = this.moveCompanion(pet.x - offset.x, pet.y - offset.y, true,
+                            this.bubbleSide, this.bubbleVSide);
+                        const origin = await edgeMotion;
+                        if (!valid()) return;
+                        if (!origin?.ok) throw new Error("无法移动桌宠");
+                        const target = horizontal ? wallX(side, bounds) : wallY(side, bounds);
+                        let position = horizontal ? origin.x : origin.y;
+                        let sent = Math.round(position);
+                        let previousTime = performance.now();
                         const step = async (time) => {
                             if (!valid()) return;
-                            const remaining = Math.abs(targetX - x);
+                            const remaining = Math.abs(target - position);
                             if (remaining <= 1) {
-                                await this.enterEdgeCling(side, bounds.y);
+                                await this.enterEdgeCling(side, horizontal ? origin.y : origin.x);
                                 return;
                             }
                             const speed = WALK_SPEED_PX_PER_SEC * Math.max(.28, Math.min(1, remaining / 42));
                             const elapsed = Math.max(0, Math.min(time - previousTime, 64));
                             const distance = Math.min(remaining, speed * elapsed / 1000);
                             previousTime = time;
-                            x += Math.sign(targetX - x) * distance;
-                            const nextX = Math.round(x);
-                            if (nextX !== sentX) {
-                                sentX = nextX;
+                            position += Math.sign(target - position) * distance;
+                            const next = Math.round(position);
+                            if (next !== sent) {
+                                sent = next;
                                 try {
-                                    edgeMotion = this.moveCompanion(nextX, bounds.y, true);
+                                    edgeMotion = this.moveCompanion(horizontal ? next : origin.x, horizontal ? origin.y : next,
+                                        true, this.bubbleSide, this.bubbleVSide);
                                     if (!(await edgeMotion)?.ok) throw new Error("无法移动桌宠");
                                 } catch (error) {
                                     if (valid()) this.edgeMoveFailed(error);
@@ -821,18 +925,23 @@
                         if (valid()) this.edgeMoveFailed(error);
                     }
                 },
-                async enterEdgeCling(side, y) {
+                async enterEdgeCling(side, coord) {
                     const epoch = ++walkEpoch;
                     const valid = () => !stopped && epoch === walkEpoch;
                     cancelAnimationFrame(walkFrame);
                     clearTimeout(edgeTimer);
                     this.edgeState = "walking";
-                    this.edgeSide = this.bubbleSide = side;
+                    this.edgeSide = side;
+                    const horizontal = isHorizontalEdge(side);
+                    if (horizontal) this.bubbleSide = side;
+                    else this.bubbleVSide = side;
                     try {
                         const bounds = await this.getCompanionBounds();
                         if (!valid()) return;
                         if (!bounds?.ok) throw new Error("无法读取窗口位置");
-                        edgeMotion = this.moveCompanion(wallX(side, bounds), y, true);
+                        const x = horizontal ? wallX(side, bounds) : coord;
+                        const y = horizontal ? coord : wallY(side, bounds);
+                        edgeMotion = this.moveCompanion(x, y, true, this.bubbleSide, this.bubbleVSide);
                         const result = await edgeMotion;
                         if (!valid()) return;
                         if (!result?.ok) throw new Error("无法贴到屏幕边缘");
@@ -863,12 +972,15 @@
                         }, 2600);
                     }, randomDelay(9000, 15000));
                 },
-                async hopFromWall(side, { x, y, width, screen_width }) {
-                    const wall = wallX(side, { width, screen_width });
-                    const target = side === "left" ? wall + 28 : wall - 28;
+                async hopFromWall(side, bounds) {
+                    const { x, y } = bounds;
+                    const horizontal = isHorizontalEdge(side);
+                    const wall = horizontal ? wallX(side, bounds) : wallY(side, bounds);
+                    const origin = horizontal ? x : y;
+                    const target = wall + (side === "left" || side === "top" ? 28 : -28);
                     const start = performance.now();
                     const duration = reducedMotion.matches ? 0 : 180;
-                    let lastX = x;
+                    let last = origin;
                     let progress = 0;
                     do {
                         const time = duration === 0 ? start : await new Promise((resolve) => {
@@ -878,10 +990,11 @@
                         resolveWakeFrame = null;
                         if (stopped) return;
                         progress = duration === 0 ? 1 : Math.max(0, Math.min(1, (time - start) / duration));
-                        const next = Math.round(x + (target - x) * (1 - (1 - progress) ** 3));
-                        if (next !== lastX) {
-                            lastX = next;
-                            const result = await this.moveCompanion(next, y, false);
+                        const next = Math.round(origin + (target - origin) * (1 - (1 - progress) ** 3));
+                        if (next !== last) {
+                            last = next;
+                            const result = await this.moveCompanion(horizontal ? next : x, horizontal ? y : next,
+                                true, this.bubbleSide, this.bubbleVSide);
                             if (!result?.ok) throw new Error("无法离开屏幕边缘");
                         }
                     } while (progress < 1);
@@ -905,7 +1018,8 @@
                                 if (stopped) return;
                                 const bounds = await this.getCompanionBounds();
                                 if (!bounds?.ok || stopped) return;
-                                const atWall = Math.abs(bounds.x - wallX(side, bounds)) <= 2;
+                                const atWall = isHorizontalEdge(side) ? Math.abs(bounds.x - wallX(side, bounds)) <= 2
+                                    : Math.abs(bounds.y - wallY(side, bounds)) <= 2;
                                 if (wasClinging || atWall) {
                                     this.waking = true;
                                     await this.hopFromWall(side, bounds);
@@ -955,8 +1069,8 @@
                         lastClickAt = -Infinity;
                         this.dragging = true;
                         const wake = this.leaveEdgeCling();
-                        drag.ready = dragRelease.then(() => wake).then(() => this.desktopMode
-                            ? nativeCall("begin_drag") : this.previewBounds()).catch(() => {});
+                        drag.ready = dragRelease.then(() => wake).then(() => resizeQueue).then(() => this.desktopMode
+                            ? nativeCall("begin_drag", this.bubbleSide, this.bubbleVSide) : this.previewBounds()).catch(() => {});
                     }
                     animator?.setDragVelocity(vx, vy);
                     drag.version++;
@@ -965,7 +1079,7 @@
                 async moveDrag(drag, origin) {
                     if (stopped || !origin?.ok) return;
                     if (this.desktopMode) await nativeCall("drag_to_offset", drag.dx, drag.dy);
-                    else this.setPreviewPosition(origin.x + drag.dx, origin.y + drag.dy, false);
+                    else this.setPreviewPosition(origin.x + drag.dx, origin.y + drag.dy, false, true);
                 },
                 queueDrag(drag) {
                     if (drag.framePending || drag.motion) return;
@@ -1014,12 +1128,22 @@
                         this.dragging = false;
                         this.touchActivity();
                         if (pointer || snapEpoch !== walkEpoch) return;
-                        if (this.edgeClingEnabled && this.canPlayIdle) {
+                        if (this.mode === "pet" && this.view === "collapsed") {
                             const bounds = await this.getCompanionBounds();
                             if (stopped || pointer || snapEpoch !== walkEpoch) return;
-                            if (this.edgeClingEnabled && this.canPlayIdle && bounds?.ok) {
-                                if (bounds.x <= 20) return this.enterEdgeCling("left", bounds.y);
-                                if (bounds.x >= wallX("right", bounds) - 20) return this.enterEdgeCling("right", bounds.y);
+                            if (bounds?.ok && this.mode === "pet" && this.view === "collapsed") {
+                                const scale = this.petScale;
+                                const pet = petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, scale);
+                                const distances = edgeDistances(bounds, this.bubbleSide, this.bubbleVSide, scale);
+                                const edge = nearestEdge(bounds, this.bubbleSide, this.bubbleVSide, scale);
+                                if (this.edgeClingEnabled && this.canPlayIdle && distances[edge] <= 20) {
+                                    const horizontal = isHorizontalEdge(edge);
+                                    if (horizontal) this.bubbleVSide = desiredVSide(pet.y, bounds, scale);
+                                    else this.bubbleSide = nearestSide({ ...bounds, ...pet });
+                                    const offset = petOffset(this.bubbleSide, this.bubbleVSide, bounds, scale);
+                                    return this.enterEdgeCling(edge, horizontal ? pet.y - offset.y : pet.x - offset.x);
+                                }
+                                await this.normalizePetAnchor(bounds);
                             }
                         }
                         if (clicked && (drag.maxDistance >= 90 || drag.peakSpeed >= 650)) this.showChatter("drag_drop");

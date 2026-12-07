@@ -14,7 +14,7 @@
 <body>
 <main class="companion" x-data="sanityCompanion" x-cloak
       :data-mode="mode" :data-view="view" :data-mood="mood" :style="'--pet-scale:' + petScale"
-      :data-side="bubbleSide" :data-edge="edgeState" :data-edge-side="edgeSide || 'none'"
+      :data-side="bubbleSide" :data-vside="bubbleVSide" :data-edge="edgeState" :data-edge-side="edgeSide || 'none'"
       @keydown.escape.window="collapse(true)"
       @pointerdown.window="backdropPointerDown($event)">
     <div class="pet-chatter" x-show="mode === 'pet' && view === 'collapsed' && chatterLine && edgeState !== 'clinging'"

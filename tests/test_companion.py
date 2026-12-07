@@ -468,11 +468,11 @@ def test_macos_global_click_dispatches_outside_hit_rects(tmp_path, monkeypatch) 
 
 
 @pytest.mark.parametrize(("mode", "size", "canvas", "footprint"), [
-    ("pet", "sm", (434, 428), (150, 168)),
-    ("pet", "md", (452, 446), (176, 198)),
-    ("pet", "lg", (488, 472), (208, 234)),
+    ("pet", "sm", (457, 503), (150, 168)),
+    ("pet", "md", (476, 524), (176, 198)),
+    ("pet", "lg", (520, 560), (208, 234)),
     ("floating", "lg", (364, 428), (208, 234)),
-    ("off", "unknown", (452, 446), (176, 198)),
+    ("off", "unknown", (476, 524), (176, 198)),
 ])
 def test_companion_geometry(mode, size, canvas, footprint) -> None:
     for view in ("collapsed", "chat", "result"):
@@ -482,8 +482,8 @@ def test_companion_geometry(mode, size, canvas, footprint) -> None:
 
 def test_resize_anchor_clamp_and_legacy_signature(tmp_path) -> None:
     shell, _, _, companion = make_shell(tmp_path)
-    assert (companion.width, companion.height) == (452, 446)
-    original = {"ok": True, "width": 452, "height": 446, "x": 520, "y": 278}
+    assert (companion.width, companion.height) == (476, 524)
+    original = {"ok": True, "width": 476, "height": 524, "x": 496, "y": 200}
     for mode in ("chat", "result", "collapsed"):
         assert shell.set_companion_expanded(mode) == original | {"mode": mode}
     assert companion.resizes == []
@@ -500,19 +500,33 @@ def test_resize_anchor_clamp_and_legacy_signature(tmp_path) -> None:
     result = shell.set_companion_expanded("invalid", width=5000, height=10)
     assert result["mode"] == "collapsed" and (result["width"], result["height"]) == (520, 64)
     legacy_resize.assert_called_once_with(520, 64)
-    assert companion.moves[-1] == (8, 397)
+    assert companion.moves[-1] == (8, 475)
 
 
 def test_drag_clamp_and_live_config(tmp_path) -> None:
     shell, config, main, companion = make_shell(tmp_path)
     shell.show_companion()
     assert shell.drag_to_offset(20, 20) == {"ok": False}
-    assert shell.begin_drag() == {"ok": True, "x": 520, "y": 278}
-    assert shell.drag_to_offset(-900, -900) == {"ok": True, "x": 8, "y": 8}
-    assert shell.drag_to_offset(900, 900) == {"ok": True, "x": 540, "y": 346}
+    assert shell.begin_drag() == {"ok": True, "x": 496, "y": 200}
+    # Collapsed pet (right, bottom): pet box (176x198) reaches screen (0, 0) and (824, 602).
+    assert shell.drag_to_offset(-900, -900) == {"ok": True, "x": -300, "y": -326}
+    assert shell.drag_to_offset(900, 900) == {"ok": True, "x": 524, "y": 276}
     assert shell.drag_to_offset(float("nan"), 10) == {"ok": False}
     assert shell.end_drag()["ok"]
-    shell.set_companion_expanded("result")
+
+    # Collapsed pet (left, top) also drags freely across all four screen edges.
+    assert shell.begin_drag("left", "top")["ok"]
+    assert shell.drag_to_offset(-900, -900) == {"ok": True, "x": 0, "y": 0}
+    assert shell.drag_to_offset(900, 900) == {"ok": True, "x": 824, "y": 602}
+    assert shell.end_drag()["ok"]
+
+    # Expanded bubble keeps the full window inside screen bounds.
+    shell.set_companion_expanded("result", anchor_side="right", anchor_vertical="bottom")
+    assert shell.begin_drag()["ok"]
+    assert shell.drag_to_offset(-900, -900) == {"ok": True, "x": 8, "y": 8}
+    assert shell.drag_to_offset(900, 900) == {"ok": True, "x": 516, "y": 268}
+    assert shell.end_drag()["ok"]
+
     settings = config.update({"companion_mode": "floating", "companion_on_top": False})
     shell.on_config_updated(settings)
     assert not companion.on_top
@@ -528,27 +542,33 @@ def test_companion_flush_edge_movement_and_left_anchor(tmp_path) -> None:
     shell.show_companion()
     companion.move(320, 475)
     api = shell.companion_api
-    screen = {"ok": True, "screen_width": 1000, "screen_height": 800}
-    assert api.get_companion_bounds() == screen | {"x": 320, "y": 475, "width": 452, "height": 446}
-    assert api.move_companion_to(0, 0) == screen | {"x": 0, "y": 8, "edge": "left"}
-    assert api.move_companion_to(1000, 800) == screen | {"x": 548, "y": 346, "edge": "right"}
+    screen = {"ok": True, "screen_width": 1000, "screen_height": 800, "work_top": 0}
+    assert api.get_companion_bounds() == screen | {"x": 320, "y": 475, "width": 476, "height": 524}
+    assert api.move_companion_to(0, 0) == screen | {"x": 0, "y": 0, "edge": "left"}
+    assert api.move_companion_to(1000, 800) == screen | {"x": 524, "y": 276, "edge": "right"}
+    assert api.move_companion_to(300, 0) == screen | {"x": 300, "y": 0, "edge": "top"}
+    assert api.move_companion_to(300, 800) == screen | {"x": 300, "y": 276, "edge": "bottom"}
     assert api.move_companion_to(500, 100) == screen | {"x": 500, "y": 100, "edge": None}
-    assert api.move_companion_to(1000, 100, False) == screen | {"x": 540, "y": 100, "edge": None}
-    assert api.move_companion_to(-100, 500, False) == screen | {"x": 8, "y": 346, "edge": None}
+    assert api.move_companion_to(1000, 100, False) == screen | {"x": 516, "y": 100, "edge": None}
+    assert api.move_companion_to(-100, 500, False) == screen | {"x": 8, "y": 268, "edge": None}
     assert api.move_companion_to(float("inf"), 0) == {"ok": False}
     assert api.move_companion_to(0, float("nan")) == {"ok": False}
 
     api.move_companion_to(28, 500)
     assert api.set_companion_expanded("chat", anchor_side="left") == {
-        "ok": True, "mode": "chat", "width": 452, "height": 446, "x": 28, "y": 346,
+        "ok": True, "mode": "chat", "width": 476, "height": 524, "x": 28, "y": 276,
     }
     assert companion.resizes == []
     assert api.set_companion_expanded("collapsed", anchor_side="left")["x"] == 28
-    assert (companion.x, companion.y) == (28, 346)
+    assert (companion.x, companion.y) == (28, 276)
 
     api.move_companion_to(0, 500)
     shell.on_config_updated(config.update({"pet_size": "lg"}))
-    assert api.get_companion_bounds() == screen | {"x": 0, "y": 320, "width": 488, "height": 472}
+    assert api.get_companion_bounds() == screen | {"x": 0, "y": 240, "width": 520, "height": 560}
+
+    api.move_companion_to(200, 0, True, "left", "top")
+    shell.on_config_updated(config.update({"pet_size": "md"}))
+    assert api.get_companion_bounds() == screen | {"x": 200, "y": 0, "width": 476, "height": 524}
     shell.quit_app()
     assert api.move_companion_to(500, 100) == {"ok": False}
 
@@ -956,12 +976,10 @@ const api = require('./static/pet-animator.js');
         edgeSide: 'right', edgeWeight: 1, lean: .05, flying: false,
     };
     drawDeformedSprite(ctx, {}, mesh);
-    assert.equal(calls.length, 24);
-    for (const [, , , sourceWidth, sourceHeight, x, , width] of calls) {
-        assert.equal(sourceWidth, 384);
-        assert.ok(sourceHeight === 16 || sourceHeight === 18.4);
-        assert.ok(Math.abs(x + width - 100) < 1e-9);
-    }
+    assert.equal(calls.length, 1);
+    const [, sx, sy, sourceWidth, sourceHeight, x, , width] = calls[0];
+    assert.deepEqual([sx, sy, sourceWidth, sourceHeight], [0, 0, 384, 384]);
+    assert.ok(Math.abs(x + width - 100) < 1e-9);
 
     const offscreen = () => ({getContext: () => ctx});
     const canvas = {clientWidth: 176, clientHeight: 178, ownerDocument: {createElement: offscreen}, getContext: () => ctx};
@@ -1001,9 +1019,42 @@ const api = require('./static/pet-animator.js');
     animator.advance(.05);
     const anchor = animator.edgeAnchor();
     assert.ok(anchor < 0 && anchor > -1);
+    const tuckedSlide = animator.rig.edgeSlide.value;
     animator.setState({pose: 'edge_left_peek'});
     assert.equal(animator.edgeAnchor(), anchor);
-    animator.setState({pose: 'dragging', edgeSide: null, dragVelX: 1400, dragVelY: -200});
+    assert.match(animator.image.url, /edge_left_peek\.webp$/);
+    for (let i = 0; i < 30; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.match(animator.currentSprite().url, /edge_left_peek\.webp$/);
+    assert.ok(animator.rig.edgeSlide.value < tuckedSlide - 0.10);
+    animator.setState({pose: 'edge_top', edgeSide: 'top'});
+    for (let i = 0; i < 30; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.equal(animator.verticalEdgeAnchor(), -1);
+    assert.match(animator.currentSprite().url, /idle\.webp$/);
+    const restTopReveal = animator.rig.edgeReveal.value;
+    animator.setState({pose: 'edge_top_peek', edgeSide: 'top'});
+    for (let i = 0; i < 35; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.match(animator.currentSprite().url, /idle\.webp$/);
+    assert.ok(animator.rig.edgeReveal.value > restTopReveal + 0.14);
+    animator.setState({pose: 'edge_bottom', edgeSide: 'bottom'});
+    for (let i = 0; i < 35; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.equal(animator.verticalEdgeAnchor(), 1);
+    assert.match(animator.currentSprite().url, /idle\.webp$/);
+    const restBottomReveal = animator.rig.edgeReveal.value;
+    animator.setState({pose: 'edge_bottom_peek', edgeSide: 'bottom'});
+    for (let i = 0; i < 35; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.match(animator.currentSprite().url, /idle\.webp$/);
+    assert.ok(animator.rig.edgeReveal.value > restBottomReveal + 0.14);
+    animator.setState({characterId: 'gemini', pose: 'chat', edgeSide: null, bubbleSide: 'right', speaking: true, chatVariant: 1});
+    for (let i = 0; i < 25; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.match(animator.currentSprite().url, /full\.webp$/);
+    assert.ok(animator.rig.tilt.value > 0.01);
+    animator.setState({characterId: 'gemini', pose: 'chat', edgeSide: null, bubbleSide: 'right', speaking: true, chatVariant: 2});
+    for (let i = 0; i < 25; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.match(animator.currentSprite().url, /thinking\.webp$/);
+    animator.setState({characterId: 'gemini', pose: 'dragging', edgeSide: null});
+    for (let i = 0; i < 25; i++) { animator.advance(1 / 60); animator.draw(); }
+    assert.match(animator.currentSprite().url, /dragging\.webp$/);
+    animator.setState({characterId: 'codex', pose: 'dragging', edgeSide: null, dragVelX: 1400, dragVelY: -200});
     for (let i = 0; i < 5; i++) animator.advance(1 / 60);
     assert.ok(animator.rig.tilt.value < 0 && animator.rig.tilt.value > -.28);
 
@@ -1143,10 +1194,16 @@ global.window = Object.assign(new EventTarget(), {pywebview: {api: {
     set_companion_expanded: (...args) => { expanded.push(args); },
     set_hit_rects: async (rects) => { hitRects.push(rects); },
     open_main_window: async () => { mainOpened++; },
-    begin_drag: async () => (dragOrigin = {...bounds}),
+    begin_drag: async (anchorSide, anchorVertical) => (dragOrigin = {
+        ...bounds,
+        anchorSide: anchorSide ?? component.bubbleSide,
+        anchorVertical: anchorVertical ?? component.bubbleVSide,
+    }),
     drag_to_offset: async (dx, dy) => {
-        bounds.x = Math.max(8, Math.min(540, dragOrigin.x + dx));
-        bounds.y = dragOrigin.y + dy;
+        const ox = dragOrigin.anchorSide === 'left' ? 0 : 276;
+        const oy = dragOrigin.anchorVertical === 'top' ? 0 : 248;
+        bounds.x = Math.max(-ox, Math.min(bounds.screen_width - ox - 176, dragOrigin.x + dx));
+        bounds.y = Math.max(-oy, Math.min(bounds.screen_height - oy - 198, dragOrigin.y + dy));
         return {ok: true, x: bounds.x, y: bounds.y};
     },
     end_drag: async () => ({ok: true}),
@@ -1368,7 +1425,7 @@ const loseFocus = () => {
     assert.deepEqual(expanded.at(-1), ['chat', null, null, 'left']);
 
     component.collapse();
-    bounds.x = 500;
+    bounds.x = 780;
     component.pointerDown({...pointerEvent, timeStamp: tick});
     component.pointerMove({...pointerEvent, screenX: 550, timeStamp: tick + 40});
     assert.deepEqual(velocity, [1250, 0]);
@@ -1377,6 +1434,86 @@ const loseFocus = () => {
     await advance(160);
     assert.equal(component.edgeSide, 'right');
     assert.equal(component.edgeState, 'clinging');
+    assert.equal(bounds.x, 548);
+
+    // Drag all the way from right wall to left edge without invisible window margin blocking.
+    component.pointerDown({...pointerEvent, screenX: 900, screenY: 500, timeStamp: tick});
+    component.pointerMove({...pointerEvent, screenX: 20, screenY: 500, timeStamp: tick + 40});
+    component.pointerUp({...pointerEvent, screenX: 20, screenY: 500, timeStamp: tick + 50});
+    await settle();
+    await advance(260);
+    assert.equal(component.edgeSide, 'left');
+    assert.equal(component.edgeState, 'clinging');
+    assert.equal(component.bubbleSide, 'left');
+    assert.equal(bounds.x, 0);
+
+    // Drag up to the top edge -> snaps to top hanging mode, hover peeks, click hops down with top bubble anchor.
+    component.pointerDown({...pointerEvent, screenX: 80, screenY: 500, timeStamp: tick});
+    component.pointerMove({...pointerEvent, screenX: 460, screenY: -200, timeStamp: tick + 40});
+    component.pointerUp({...pointerEvent, screenX: 460, screenY: -200, timeStamp: tick + 50});
+    await settle();
+    await advance(260);
+    assert.equal(component.edgeSide, 'top');
+    assert.equal(component.edgeState, 'clinging');
+    assert.equal(component.bubbleVSide, 'top');
+    assert.equal(animationState.pose, 'edge_top');
+    assert.equal(bounds.y, 0);
+    component.petPointerEnter(pointerEvent);
+    await settle();
+    assert.equal(animationState.pose, 'edge_top_peek');
+    component.petPointerLeave();
+    const openedTop = component.toggleBubble();
+    assert.equal(component.view, 'chat');
+    await settle();
+    await advance(240);
+    await openedTop;
+    assert.equal(component.edgeState, 'none');
+    assert.equal(bounds.y, 28);
+    assert.equal(expanded.at(-1)[4], 'top');
+
+    // Drag down to bottom edge -> snaps to bottom peeking mode, hover peeks, click hops up.
+    component.collapse();
+    component.pointerDown({...pointerEvent, screenX: 460, screenY: 80, timeStamp: tick});
+    component.pointerMove({...pointerEvent, screenX: 460, screenY: 800, timeStamp: tick + 40});
+    component.pointerUp({...pointerEvent, screenX: 460, screenY: 800, timeStamp: tick + 50});
+    await settle();
+    await advance(260);
+    assert.equal(component.edgeSide, 'bottom');
+    assert.equal(component.edgeState, 'clinging');
+    assert.equal(component.bubbleVSide, 'bottom');
+    assert.equal(animationState.pose, 'edge_bottom');
+    assert.equal(bounds.y, 354);
+    component.petPointerEnter(pointerEvent);
+    await settle();
+    assert.equal(animationState.pose, 'edge_bottom_peek');
+    component.petPointerLeave();
+    const leftBottom = component.leaveEdgeCling();
+    await settle();
+    await advance(240);
+    await leftBottom;
+    assert.equal(bounds.y, 326);
+
+    // Idle auto-walk moves vertically to top when nearest to top edge.
+    bounds.x = 360;
+    bounds.y = 40;
+    component.bubbleSide = 'left';
+    component.bubbleVSide = 'top';
+    await component.startEdgeWalk();
+    await advance(500);
+    assert.equal(component.edgeSide, 'top');
+    assert.equal(component.edgeState, 'clinging');
+    assert.equal(bounds.y, 0);
+    const leftTop = component.leaveEdgeCling();
+    await settle();
+    await advance(240);
+    await leftTop;
+
+    // Return to right wall before checking run wake-up.
+    component.bubbleVSide = 'bottom';
+    bounds.y = 250;
+    await component.enterEdgeCling('right', bounds.y);
+    await advance(160);
+    assert.equal(component.edgeSide, 'right');
     assert.equal(bounds.x, 548);
 
     component.trackRun('r1', undefined, {agent_id: 'codex', codex_model: 'test'});

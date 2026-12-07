@@ -10,9 +10,9 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.4.2`（修复桌宠悬停头部波浪扭曲与 24 切片旋转横条纹 + 自更新免 API 限流回退 + 双平台自动构建发布）
+  - 最新 Tag：`v3.4.2`（桌宠四边自由拖拽、顶部倒吊/底部探头、单次连续绘制无横纹与神态优化 + 15 种云端/本地 API 与免 Key 本机 CLI 裁判）
 - **验证基线**：
-  - `pytest -q`：**687 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过；Windows CI 云端全量 689/689 通过）
+  - `pytest -q`：**701 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -63,12 +63,21 @@
 
 ## 3. 版本更新记录（Changelog）
 
-### `v3.4.2` — 2026-12-07（修复桌宠悬停头部波浪扭曲与切片横条纹）
-- **修复桌宠悬停头部波浪抖动与横条纹**（`static/pet-animator.js`、`tests/test_companion.py`）：
-  - 移除悬停时施加在整个头部的高频正弦波 `hairFlutter` 与 `lean` 突变，保留平滑自然的阻尼弹簧微关注（轻微挺身 + 顺鼠标轻歪头 + 视差跟看 + 420ms 摸头）。
-  - 将 24 切片渲染的垂直重叠从 `0.6` 源像素扩展至 `2.4` 源像素（约 `0.95 CSS px` / `1.9` Retina 物理像素），彻底消除 WebKit HiDPI Canvas 旋转歪头时的抗锯齿接缝横线。
+### `v3.4.2` — 2026-12-07（桌宠四边自由拖拽与顶/底待机、单次连续绘制无横纹、15 种云端/本地与 CLI 裁判）
+- **解除隐形窗口拖拽阻挡 & 四角无滚轮气泡**（`core/desktop_shell.py`、`static/companion.js`、`static/companion.html`、`static/companion.css`）：
+  - 收起态桌宠拖拽改为按可见本体区域裁剪，四边均可自由拖至屏幕尽头（macOS 自动避让菜单栏高度 `work_top`）；拖拽松手自动归位并按位置自适应四角锚点（上半区支持 `data-vside="top"` 气泡向下展开）。
+  - 桌宠透明画布调整为 `476×524`（md），气泡抬升至头部外侧且尖角直指头部，常规对话、结果说明与运行进度条一次完整展示、无需滚轮。
+- **新增顶部倒吊 & 底部探头待机模式**（`static/companion.js`、`static/pet-art.js`、`static/pet-animator.js`、`static/index.html`）：
+  - 在左/右扒墙之外新增 `edge_top`（顶部倒吊轻摆/探头）与 `edge_bottom`（底边藏身/探头），支持拖至四边 `20px` 内立即吸附及闲置自动走向最近边缘，悬停（含非聚焦态）或定时平滑滑出探头，点击向内跳离 `28px`。
+- **动画与视觉彻底去横纹、更连贯、同画风**（`static/pet-animator.js`、`static/pet-art.js`、`static/pets/gemini/dragging.webp`）：
+  - 移除悬停头部高频 `hairFlutter` 扭曲并将 24 切片绘制重构为单次连续仿射整图绘制，彻底消除悬停/旋转/趴边探头时的所有横纹。
+  - 左/右/上/下探头统一改用同一立绘通过 60fps 弹性弹簧（`edgeSlide` / `edgeReveal`）真物理滑出与缩回，消除重影淡入淡出和纵向跳动。
+  - 点击展开气泡轮换 4 种同画风神态并加入倾听歪头/说话弹动；按原二头身画风重绘 `static/pets/gemini/dragging.webp`，统一 Gemini 反重力漂浮/转圈/拖拽立绘风格。
+- **混合模型裁判扩展至 15 种提供商（含本机免 Key CLI）**（`core/config.py`、`probe/llm_judge.py`、`static/index.html`、`static/app.js`、`tests/test_profiles_and_judge.py`）：
+  - HTTP API 裁判由 3 种扩展至 11 种：新增 DeepSeek、OpenRouter、xAI Grok、硅基流动、阿里云百炼 DashScope、Moonshot/Kimi、智谱 BigModel 及本地 Ollama（免 Key 直连），支持自动填充默认地址与剥离 Markdown JSON 代码块。
+  - 新增 4 种本机 CLI 裁判：`codex_cli`、`claude_cli`、`agy_cli`（Antigravity CLI）与 `gemini_cli`，直接复用本机登录态免 API Key，在空临时目录以 `read-only` 沙盒执行评审并保留同源防自评检测。
 - **CI 稳定性微调**（`tests/test_benchmark_engine.py`）：放宽 `test_cli_watchdog_resets_on_active_output` 看门狗单测间隔避免 CI 虚拟机偶发调度抖动。
-- **测试验证**：宿主机全量 `pytest -q` **687 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**。
+- **测试验证**：宿主机全量 `pytest -q` **701 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**。
 
 ---
 

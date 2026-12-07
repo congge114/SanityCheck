@@ -79,6 +79,32 @@ const JUDGE_URLS = {
     openai_api: "https://api.openai.com/v1",
     anthropic_api: "https://api.anthropic.com/v1",
     gemini_api: "https://generativelanguage.googleapis.com/v1beta",
+    deepseek_api: "https://api.deepseek.com/v1",
+    openrouter_api: "https://openrouter.ai/api/v1",
+    xai_api: "https://api.x.ai/v1",
+    siliconflow_api: "https://api.siliconflow.cn/v1",
+    dashscope_api: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    moonshot_api: "https://api.moonshot.cn/v1",
+    zhipu_api: "https://open.bigmodel.cn/api/paas/v4",
+    ollama_api: "http://127.0.0.1:11434/v1",
+};
+const CLI_JUDGE_PROVIDERS = new Set(["codex_cli", "claude_cli", "agy_cli", "gemini_cli"]);
+const JUDGE_MODEL_PLACEHOLDERS = {
+    openai_api: "例如 gpt-4o / o3-mini",
+    anthropic_api: "例如 claude-sonnet-4-6",
+    gemini_api: "例如 gemini-2.5-pro",
+    deepseek_api: "例如 deepseek-chat / deepseek-reasoner",
+    openrouter_api: "例如 anthropic/claude-sonnet-4",
+    xai_api: "例如 grok-4 / grok-3",
+    siliconflow_api: "例如 Qwen/Qwen3-Coder-480B-A35B-Instruct",
+    dashscope_api: "例如 qwen-max / qwen3-coder-plus",
+    moonshot_api: "例如 kimi-k2-0711-preview",
+    zhipu_api: "例如 glm-4-plus",
+    ollama_api: "例如 qwen2.5-coder:32b",
+    codex_cli: "留空使用本机 Codex 默认模型（也可指定模型 ID）",
+    claude_cli: "留空使用本机 Claude Code 默认模型（也可指定模型 ID）",
+    agy_cli: "留空使用本机 Antigravity (agy) 默认模型（也可指定模型 ID）",
+    gemini_cli: "留空使用本机 Gemini CLI 默认模型（也可指定模型 ID）",
 };
 const COMPARISON_METRICS = [
     ["sanity_score", "满血指数"], ["deterministic_score", "客观确定性分"], ["judge_score", "模型裁判分"],
@@ -98,7 +124,7 @@ const writeStoredTheme = mode => {
 const DEFAULT_SETTINGS = {
     proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true, theme: "light", case_timeout_multiplier: 1,
     sniffer_upstream_url: "https://api.openai.com/v1", sniffer_port: 18921,
-    default_agent: "codex", claude_binary: null, gemini_binary: null,
+    default_agent: "codex", claude_binary: null, gemini_binary: null, agy_binary: null,
     openai_api_base_url: "https://api.openai.com/v1", openai_api_key_env: "OPENAI_API_KEY", openai_api_key_set: false,
     judge_enabled: false, judge_provider: "openai_api", judge_base_url: JUDGE_URLS.openai_api,
     judge_model: null, judge_api_key_env: "SANITYCHECK_JUDGE_API_KEY", judge_api_key_set: false,
@@ -145,7 +171,7 @@ const SETTINGS_FIELD_TABS = {
     openai_api_base_url: "agents", openai_api_key_env: "agents", openai_api_key: "agents",
     proxy_override: "network", sniffer_upstream_url: "network", sniffer_port: "network",
     judge_enabled: "judge", judge_provider: "judge", judge_base_url: "judge", judge_model: "judge",
-    judge_api_key_env: "judge", judge_api_key: "judge",
+    judge_api_key_env: "judge", judge_api_key: "judge", agy_binary: "judge",
 };
 const HISTORY_SIZE = 30;
 const BACKOFF = [1000, 2000, 4000, 10000];
@@ -1040,11 +1066,20 @@ window.sanityDashboard = function () {
                 this.reportError(error, "无法切换桌面伴侣");
             }
         },
+        isCliJudgeProvider(provider) {
+            return CLI_JUDGE_PROVIDERS.has(provider);
+        },
+        get judgeModelPlaceholder() {
+            return JUDGE_MODEL_PLACEHOLDERS[this.settingsDraft.judge_provider] || "输入独立的裁判模型 ID";
+        },
         setJudgeProvider(provider) {
-            if (Object.values(JUDGE_URLS).includes(this.settingsDraft.judge_base_url)) {
-                this.settingsDraft.judge_base_url = JUDGE_URLS[provider];
+            const nextUrl = JUDGE_URLS[provider];
+            if (nextUrl && (!this.settingsDraft.judge_base_url
+                    || Object.values(JUDGE_URLS).includes(this.settingsDraft.judge_base_url))) {
+                this.settingsDraft.judge_base_url = nextUrl;
             }
             this.settingsDraft.judge_provider = provider;
+            this.judgeTest = null;
         },
         async testJudge() {
             if (this.testingJudge) return;
@@ -1105,7 +1140,7 @@ window.sanityDashboard = function () {
             this.settingsError = "";
             try {
                 const draft = { ...this.settingsDraft };
-                for (const name of ["proxy_override", "codex_binary", "codex_model", "claude_binary", "gemini_binary"]) {
+                for (const name of ["proxy_override", "codex_binary", "codex_model", "claude_binary", "gemini_binary", "agy_binary"]) {
                     draft[name] = String(draft[name] ?? "").trim() || null;
                 }
                 draft.sniffer_upstream_url = String(draft.sniffer_upstream_url ?? "").trim();
@@ -1127,15 +1162,16 @@ window.sanityDashboard = function () {
                 delete draft.openai_api_key_set;
                 delete draft.judge_api_key_set;
 
+                const cliJudge = this.isCliJudgeProvider(draft.judge_provider);
                 const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
                 const checks = [
                     ["openai_api_base_url", validSettingsUrl(draft.openai_api_base_url),
                         "请输入有效的 OpenAI 兼容 HTTP(S) Base URL，不能含凭据、查询参数或片段。"],
                     ["openai_api_key_env", envName.test(draft.openai_api_key_env),
                         "API Key 环境变量名须以字母或下划线开头，且仅含字母、数字或下划线。"],
-                    ["judge_base_url", validSettingsUrl(draft.judge_base_url),
+                    ["judge_base_url", cliJudge || validSettingsUrl(draft.judge_base_url),
                         "请输入有效的裁判 HTTP(S) Base URL，不能含凭据、查询参数或片段。"],
-                    ["judge_api_key_env", envName.test(draft.judge_api_key_env),
+                    ["judge_api_key_env", cliJudge || envName.test(draft.judge_api_key_env),
                         "裁判 API Key 环境变量名须以字母或下划线开头，且仅含字母、数字或下划线。"],
                     ["sniffer_upstream_url", validSettingsUrl(draft.sniffer_upstream_url),
                         "请输入有效的嗅探代理 HTTP(S) 上游地址，不能含凭据、查询参数或片段。"],

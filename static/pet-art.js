@@ -348,6 +348,7 @@
         full: "proud", pass: "jump-twice", degraded: "derp", error: "shake",
         stretch: "squish", yawn: "slow", hum: "sway", pat: "pat", walk: "walk",
         edge_left: "edge", edge_left_peek: "peek", edge_right: "edge", edge_right_peek: "peek",
+        edge_top: "edge", edge_top_peek: "peek", edge_bottom: "edge", edge_bottom_peek: "peek",
         ...Object.fromEntries(Object.entries(PET_SIGNATURE_ACTIONS).map(([id, def]) => [id, def.motion])),
     };
     const AGENT_PETS = { codex: "codex", gemini_cli: "gemini", claude_code: "claude" };
@@ -370,7 +371,8 @@
 
     function resolveSpritePose(pose) {
         if (pose === "blink") return "blink";
-        if (pose === "walk") return "idle";
+        if (pose === "walk" || pose === "edge_top" || pose === "edge_top_peek"
+            || pose === "edge_bottom" || pose === "edge_bottom_peek") return "idle";
         if (hasOwn(PET_SIGNATURE_ACTIONS, pose)) return PET_SIGNATURE_ACTIONS[pose].sprite;
         return PET_SPRITE_POSES.includes(pose) ? pose : "idle";
     }
@@ -490,6 +492,11 @@
 
     function renderEffects(mood, c, fill) {
         switch (mood) {
+            case "edge_top":
+            case "edge_top_peek":
+            case "edge_bottom":
+            case "edge_bottom_peek":
+                return "";
             case "full":
                 return `<g class="pet-fist-group">
                     <g fill="#FFF1A3" stroke="#DAA64C" stroke-width=".36">
@@ -600,7 +607,7 @@
                     <stop offset="1" stop-color="${fxColor}" stop-opacity="${pose === "degraded" ? ".64" : "1"}"/>
                 </linearGradient>
             </defs>
-            ${renderEffects(pose, c, `url(#${gradientId})`)}
+            ${renderEffects(typeof mood === "string" && mood.startsWith("edge_") ? mood : pose, c, `url(#${gradientId})`)}
         </svg>`;
     }
 
@@ -616,13 +623,13 @@
             <div class="pet-body">
                 <img class="pet-img pet-img-main" src="${getPetSpriteUrl(id, pose)}" alt="${c.name}" draggable="false" decoding="async">
                 ${pose === "idle" && c.hasBlink ? `<img class="pet-img pet-img-blink" src="${getPetSpriteUrl(id, "blink")}" alt="" aria-hidden="true" draggable="false" decoding="async">` : ""}
-                ${renderPetFxSvg(id, pose, { idPrefix: prefix })}
+                ${renderPetFxSvg(id, mood, { idPrefix: prefix })}
             </div>
         </div>`;
     }
 
     const art = {
-        PET_CHARACTERS, PET_SPRITE_POSES, PET_SIGNATURE_ACTIONS, resolvePetCharacter, resolveSpritePose,
+        PET_CHARACTERS, PET_SPRITE_POSES, PET_MOTIONS, PET_SIGNATURE_ACTIONS, resolvePetCharacter, resolveSpritePose,
         classifyRunVerdict, buildSpeechLine, getPoseMotion, getCharacterPreloadUrls, renderPetFxSvg, renderPetSvg,
     };
     if (typeof window !== "undefined") window.SanityPetArt = art;

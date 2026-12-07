@@ -71,8 +71,8 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
 .browser-preview { background: radial-gradient(ellipse at 52% 45%, #E9EFF4, #CDD8E4); }
 :root[data-theme="dark"] .browser-preview { background: radial-gradient(ellipse at 52% 45%, #394455, #20242E); }
 .browser-preview .companion {
-    --width: min(var(--preview-width, 452px), 100vw);
-    --height: min(var(--preview-height, 446px), 100vh);
+    --width: min(var(--preview-width, 476px), 100vw);
+    --height: min(var(--preview-height, 524px), 100vh);
     --panel-height: var(--height);
     position: absolute;
     top: 0;
@@ -101,7 +101,10 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
     -webkit-user-select: none;
 }
 .companion[data-side="left"] .pet-stage { left: 0; right: auto; }
+.companion[data-vside="top"] .pet-stage { top: 0; bottom: auto; }
 .companion[data-edge="clinging"] .pet-status { visibility: hidden; }
+.companion[data-edge="clinging"][data-edge-side="bottom"] .pet-stage { padding-bottom: 0; }
+.companion[data-edge="clinging"][data-edge-side="bottom"] .pet-status { display: none; }
 .pet-stage:active, .floating-grip:active { cursor: grabbing; }
 .pet-stage:focus-visible { outline-offset: -3px; }
 .pet-figure { display: block; width: 100%; flex: 1; min-height: 0; }
@@ -131,6 +134,7 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
 .chatter-enter { animation: chatter-pop 180ms cubic-bezier(.22, 1.24, .36, 1) both; }
 .chatter-leave { animation: chatter-pop 130ms ease-in reverse both; }
 .companion[data-side="left"] .pet-chatter { left: 8px; right: auto; }
+.companion[data-vside="top"] .pet-chatter { top: calc(var(--pet-scale, 1) * 196px + 6px); bottom: auto; }
 .panel .interact-btn {
     padding: 2px 8px;
     border-radius: 999px;
@@ -227,12 +231,26 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
 .companion[data-side="left"] .pet-bubble.is-closing { animation-name: companion-pop-out-left; }
 .panel.floating-card.is-closing { animation-name: floating-pop-out; }
 .pet-bubble {
-    --bubble-bottom: calc(103px * var(--pet-scale));
-    right: calc(98px * var(--pet-scale));
+    --bubble-bottom: calc(154px * var(--pet-scale));
+    right: calc(128px * var(--pet-scale));
     bottom: var(--bubble-bottom);
-    --panel-max-height: calc(var(--panel-height, 100vh) - var(--bubble-bottom) - 9px);
+    --panel-max-height: calc(var(--panel-height, 100vh) - var(--bubble-bottom) - 8px);
 }
-.companion[data-side="left"] .pet-bubble { left: calc(98px * var(--pet-scale)); right: 8px; }
+.companion[data-side="left"] .pet-bubble { left: calc(128px * var(--pet-scale)); right: 8px; }
+.companion[data-vside="top"] .pet-bubble {
+    --bubble-top: calc(154px * var(--pet-scale));
+    top: var(--bubble-top);
+    bottom: auto;
+    --panel-max-height: calc(var(--panel-height, 100vh) - var(--bubble-top) - 8px);
+    transform-origin: right top;
+    animation-name: companion-pop-in-top;
+}
+.companion[data-side="left"][data-vside="top"] .pet-bubble {
+    transform-origin: left top;
+    animation-name: companion-pop-in-top-left;
+}
+.companion[data-vside="top"] .pet-bubble.is-closing { animation-name: companion-pop-out-top; }
+.companion[data-side="left"][data-vside="top"] .pet-bubble.is-closing { animation-name: companion-pop-out-top-left; }
 .speech-tail {
     position: absolute;
     right: -5px;
@@ -246,6 +264,8 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
     pointer-events: none;
 }
 .companion[data-side="left"] .speech-tail { right: auto; left: -5px; transform: scaleX(-1); }
+.companion[data-vside="top"] .speech-tail { top: auto; bottom: calc(100% - .5px); transform: scaleY(-1); }
+.companion[data-side="left"][data-vside="top"] .speech-tail { right: auto; left: -5px; transform: scale(-1, -1); }
 .floating-card {
     right: 8px;
     bottom: 74px;
@@ -254,12 +274,12 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
 .panel-content {
     max-height: var(--panel-max-height);
     display: grid;
-    gap: 12px;
+    gap: 9px;
     overflow: auto;
     overscroll-behavior: contain;
     scrollbar-width: thin;
     border-radius: inherit;
-    padding: 14px 16px;
+    padding: 12px 14px;
 }
 .panel-header, .panel-footer, .window-actions, .identity, .model-row,
 .result-actions, .launch-actions, .progress-caption, .verdict-metrics {
@@ -336,7 +356,7 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
 .score { font-size: 30px; line-height: 1; font-weight: 650; }
 .grade, .verdict-chip { color: var(--quiet-ink); font-size: 12px; font-weight: 600; }
 .attribution { font-size: 13px; }
-.verdict-detail { margin: 0; color: var(--quiet-ink); line-height: 1.45; overflow: auto; max-height: 4.35em; }
+.verdict-detail { margin: 0; color: var(--quiet-ink); line-height: 1.45; }
 .result-actions { flex-wrap: wrap; }
 .progress { color: var(--quiet-ink); font-size: 11px; }
 .progress-caption span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -371,6 +391,16 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
     65% { opacity: 1; transform: translate3d(1px, -2px, 0) scale(1.018); }
     to { opacity: 1; transform: none; }
 }
+@keyframes companion-pop-in-top {
+    from { opacity: 0; transform: translate3d(14px, -18px, 0) scale(.66); }
+    65% { opacity: 1; transform: translate3d(-1px, 2px, 0) scale(1.018); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes companion-pop-in-top-left {
+    from { opacity: 0; transform: translate3d(-14px, -18px, 0) scale(.66); }
+    65% { opacity: 1; transform: translate3d(1px, 2px, 0) scale(1.018); }
+    to { opacity: 1; transform: none; }
+}
 @keyframes floating-pop-in {
     from { opacity: 0; transform: translate3d(0, 14px, 0) scale(.86); }
     65% { opacity: 1; transform: translate3d(0, -2px, 0) scale(1.018); }
@@ -383,6 +413,14 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
 @keyframes companion-pop-out-left {
     from { opacity: 1; transform: none; }
     to { opacity: 0; transform: translate3d(-14px, 18px, 0) scale(.68); }
+}
+@keyframes companion-pop-out-top {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translate3d(14px, -18px, 0) scale(.68); }
+}
+@keyframes companion-pop-out-top-left {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translate3d(-14px, -18px, 0) scale(.68); }
 }
 @keyframes floating-pop-out {
     from { opacity: 1; transform: none; }

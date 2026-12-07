@@ -4,7 +4,6 @@
     const root = typeof window === "undefined" ? globalThis : window;
     const art = root.SanityPetArt ?? (typeof module !== "undefined" ? require("./pet-art.js") : null);
     const SIZE = 384;
-    const STRIPS = 24;
     const FRAME_MS = 1000 / 60;
     const TRANSITION_SECONDS = .34;
     const JUMP_SECONDS = 2.6;
@@ -20,7 +19,7 @@
     const normalize = (value) => clamp(Number(value) || 0, -1, 1);
     const channelDefaults = {
         scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0, tilt: 0, flipX: 1,
-        headLag: 0, pointerX: 0, pointerY: 0, auraAlpha: 0, shadowScale: 1,
+        headLag: 0, pointerX: 0, pointerY: 0, auraAlpha: 0, shadowScale: 1, edgeReveal: 0.54, edgeSlide: 0.16,
     };
 
     // Integrate the damped oscillator analytically. The result remains stable after a skipped frame.
@@ -113,40 +112,56 @@
         return Promise.all(art.getCharacterPreloadUrls(id).map((url) => loadImage(url).ready));
     }
 
-    function spriteFor(characterId, pose) {
-        const resolved = art.resolveSpritePose ? art.resolveSpritePose(pose) : (pose === "walk" ? "idle" : pose);
+    const CHAT_VARIANTS = {
+        codex: ["chat", "hum", "thinking", "pat"],
+        gemini: ["full", "thinking", "hum", "pat"],
+        claude: ["thinking", "hum", "pat", "chat"],
+    };
+
+    function spriteFor(characterId, pose, chatVariant = 0) {
+        // Keep wall/edge peek on a single silhouette for continuous spring sliding,
+        // vary expressive style-matched sprites when opening the chat bubble, and
+        // avoid Gemini's off-proportion dragging/chat outlier sprites.
+        let resolved;
+        if (pose === "chat") {
+            const list = CHAT_VARIANTS[characterId] ?? CHAT_VARIANTS.codex;
+            const idx = Math.abs(Math.trunc((chatVariant || 1) - 1)) % list.length;
+            resolved = list[idx];
+        } else if (pose === "edge_left") resolved = "edge_left_peek";
+        else if (pose === "edge_right") resolved = "edge_right_peek";
+        else resolved = art.resolveSpritePose ? art.resolveSpritePose(pose) : (pose === "walk" ? "idle" : pose);
         return loadImage(`/static/pets/${characterId}/${resolved}.webp`);
     }
 
-    // Rows share vertical boundaries. Their horizontal transforms vary by region,
-    // with the clinging hand/body constrained to the edge for every row.
-    function meshRow(v, { size, scaleX, time, pointerX, pointerY, headLag, wave, edgeSide, edgeWeight = 0, lean, flying }) {
-        const head = 1 - smooth(v / .54);
-        const chest = Math.sin(Math.PI * clamp((v - .40) / .38, 0, 1));
-        const hem = smooth((v - .64) / .36);
+    function spriteLayout({
+        size, scaleX = 1, scaleY = 1, time = 0, pointerX = 0, pointerY = 0,
+        headLag = 0, wave = 1, edgeSide = "right", edgeWeight = 0, lean = 0,
+    }) {
         const breath = Math.sin(time * 2.1);
-        const loose = flying ? hem : hem * (1 - v) * 5;
-        const width = size * scaleX * (1 + .012 * breath * wave * chest + lean * head);
-        const shift = head * (3.5 * pointerX + headLag * 18) + Math.sin(time * 2.1 - v * 4.2) * loose * wave * 2.8;
-        const lift = head * (pointerY * 1.8 + breath * wave * 1.3);
+        const width = size * scaleX * (1 + .008 * breath * wave + lean * .65);
+        const height = size * scaleY;
+        const shift = (3.0 * pointerX + headLag * 12) * (1 - edgeWeight);
+        const lift = (pointerY * 1.4 + breath * wave * 1.1) * (1 - edgeWeight);
         const left = lerp((size - width) * .5 + shift, edgeSide === "left" ? 0 : size - width, edgeWeight);
-        return { left, width, lift };
+        const skewX = clamp(-(pointerX * .022 + headLag * .12) * (1 - edgeWeight), -.075, .075);
+        return { left, top: lift, width, height, skewX };
     }
 
+    // Draw the full sprite in a single continuous affine pass (no horizontal strip slicing),
+    // eliminating WebKit HiDPI seams and horizontal striping while keeping wall edges flush.
     function drawDeformedSprite(ctx, img, params) {
-        const step = SIZE / STRIPS;
-        const height = params.size * params.scaleY;
-        let previous = meshRow(0, params);
-        for (let i = 0; i < STRIPS; i++) {
-            const v = i / STRIPS;
-            const next = meshRow((i + 1) / STRIPS, params);
-            const y = v * height + previous.lift;
-            // Overlap each horizontal strip by 2.4 source px (~0.95 CSS px) to prevent
-            // rotated/sub-pixel anti-aliasing seams on WebKit HiDPI canvases.
-            const sourceHeight = i === STRIPS - 1 ? step : step + 2.4;
-            ctx.drawImage(img, 0, i * step, SIZE, sourceHeight, (previous.left + next.left) * .5,
-                y, (previous.width + next.width) * .5, (height / STRIPS + next.lift - previous.lift) * sourceHeight / step);
-            previous = next;
+        const { left, top, width, height, skewX } = spriteLayout(params);
+        if (Math.abs(skewX) > 1e-5) {
+            const anchorX = left + width * .5;
+            const anchorY = top + height;
+            ctx.save();
+            ctx.translate(anchorX, anchorY);
+            ctx.transform(1, 0, skewX, 1, 0, 0);
+            ctx.translate(-anchorX, -anchorY);
+            ctx.drawImage(img, 0, 0, SIZE, SIZE, left, top, width, height);
+            ctx.restore();
+        } else {
+            ctx.drawImage(img, 0, 0, SIZE, SIZE, left, top, width, height);
         }
     }
 
@@ -551,8 +566,7 @@
             if (!this.ctx) return;
             const next = { ...this.requested, ...update };
             if (!Object.hasOwn(art.PET_CHARACTERS, next.characterId)) next.characterId = "codex";
-            const isKnownPose = next.pose === "walk" || art.PET_SPRITE_POSES.includes(next.pose)
-                || Boolean(art.PET_SIGNATURE_ACTIONS && Object.hasOwn(art.PET_SIGNATURE_ACTIONS, next.pose));
+            const isKnownPose = Object.hasOwn(art.PET_MOTIONS, next.pose);
             if (!isKnownPose) next.pose = "idle";
             next.motion = update.motion ?? (update.pose && update.pose !== this.requested.pose
                 ? art.getPoseMotion(next.pose) : next.motion ?? art.getPoseMotion(next.pose));
@@ -561,7 +575,7 @@
                 this.setDragVelocity(update.dragVelX ?? this.dragVelocity.x, update.dragVelY ?? this.dragVelocity.y);
             }
             const token = ++this.latestToken;
-            const sprite = spriteFor(next.characterId, next.pose);
+            const sprite = spriteFor(next.characterId, next.pose, next.chatVariant);
             if (sprite.image) this.commitState(next, sprite.image, update.restart);
             else sprite.ready.then((image) => {
                 if (token === this.latestToken && image) this.commitState(next, image, update.restart);
@@ -571,14 +585,19 @@
         commitState(next, image, restart) {
             const previous = this.state;
             const changed = !previous || previous.pose !== next.pose || previous.characterId !== next.characterId ||
-                previous.motion !== next.motion || restart;
-            if (changed) {
+                previous.motion !== next.motion || (next.pose === "chat" && previous.chatVariant !== next.chatVariant) || restart;
+            const sameEdgePeek = Boolean(
+                previous && previous.characterId === next.characterId
+                && previous.edgeSide && previous.edgeSide === next.edgeSide && !restart,
+            );
+            if (changed && !sameEdgePeek) {
                 this.dust.length = 0;
                 if (previous && !this.reducedMotion) {
                     const from = this.transition ? this.captureSprite() : this.image;
                     const fromAnchor = this.edgeAnchor();
+                    const fromVAnchor = this.verticalEdgeAnchor();
                     this.transition = {
-                        from, fromState: previous, fromAnchor, elapsed: 0,
+                        from, fromState: previous, fromAnchor, fromVAnchor, elapsed: 0,
                         fromPose: previous.pose, fromMotion: previous.motion, toPose: next.pose, toMotion: next.motion,
                     };
                     if (previous.pose === "dragging" && next.pose !== "dragging") {
@@ -644,6 +663,12 @@
             return lerp(this.transition.fromAnchor, target, smooth(this.transition.elapsed / TRANSITION_SECONDS));
         }
 
+        verticalEdgeAnchor() {
+            const target = this.state?.edgeSide === "top" ? -1 : this.state?.edgeSide === "bottom" ? 1 : 0;
+            if (!this.transition) return target;
+            return lerp(this.transition.fromVAnchor, target, smooth(this.transition.elapsed / TRANSITION_SECONDS));
+        }
+
         advance(dt) {
             dt = clamp(dt, 0, .05);
             this.effectDt = dt;
@@ -656,7 +681,7 @@
             }
             if (!this.state || this.reducedMotion) return;
 
-            const { motion, pose, walkFacing, speaking } = this.state;
+            const { motion, pose, walkFacing, speaking, edgeSide } = this.state;
             const t = this.poseTime;
             let squashWidth = 0;
             const sampled = this.getPointer?.();
@@ -666,6 +691,14 @@
                 pointerY: normalize(sampled?.y ?? this.pointer.y),
                 auraAlpha: pose === "full" ? .85 : ["running", "thinking"].includes(pose) ? .4 : .08,
             };
+            if (edgeSide === "top" || edgeSide === "bottom") {
+                targets.edgeReveal = motion === "peek" ? .78 : .54;
+            }
+            if (edgeSide === "left" || edgeSide === "right") {
+                targets.edgeSlide = motion === "peek" ? 0 : .16;
+            } else {
+                targets.edgeSlide = .16;
+            }
             this.dragVelocity.x *= Math.exp(-8 * dt);
             this.dragVelocity.y *= Math.exp(-8 * dt);
             targets.tilt = -clamp(this.dragVelocity.x * .025, -16, 16) * Math.PI / 180;
@@ -682,6 +715,10 @@
                     if (before < end && t >= end) this.spawnDust(.5);
                     targets.scaleY -= .085 * Math.max(0, 1 - Math.abs(t - end) / .12);
                 }
+            } else if (motion === "listen") {
+                const sideDir = this.state.bubbleSide === "left" ? -1 : 1;
+                targets.tilt += sideDir * .042 + Math.sin(t * 2.2) * .018;
+                targets.offsetY = -.016 + Math.sin(t * 2.2) * .007 - (speaking ? .014 * Math.abs(Math.sin(t * 9.5)) : 0);
             } else if (motion === "float") {
                 targets.offsetY = -.045 + clamp(this.dragVelocity.y / 12500, -.06, .06);
                 targets.offsetX = -this.dragVelocity.x / 24000;
@@ -772,11 +809,20 @@
                     if (toPose === "chat") targets.tilt += (this.state.bubbleSide === "left" ? -1 : 1) * .068 * rebound;
                 }
                 const previousEdge = this.transition.fromState.edgeSide;
-                if (previousEdge && !this.state.edgeSide) {
-                    targets.offsetX += (previousEdge === "left" ? 1 : -1) * .11 * rebound;
-                    targets.offsetY -= .07 * rebound;
-                } else if (this.state.edgeSide && !previousEdge) {
-                    targets.offsetX += (this.state.edgeSide === "left" ? 1 : -1) * .08 * (1 - smooth(progress));
+                if (previousEdge && !edgeSide) {
+                    if (previousEdge === "top" || previousEdge === "bottom") {
+                        targets.offsetY += (previousEdge === "top" ? 1 : -1) * .11 * rebound;
+                    } else {
+                        targets.offsetX += (previousEdge === "left" ? 1 : -1) * .11 * rebound;
+                        targets.offsetY -= .07 * rebound;
+                    }
+                } else if (edgeSide && !previousEdge) {
+                    const approach = .08 * (1 - smooth(progress));
+                    if (edgeSide === "top" || edgeSide === "bottom") {
+                        targets.offsetY += (edgeSide === "top" ? 1 : -1) * approach;
+                    } else {
+                        targets.offsetX += (edgeSide === "left" ? 1 : -1) * approach;
+                    }
                 }
             }
 
@@ -791,8 +837,10 @@
             targets.shadowScale = clamp(1 + 2.3 * targets.offsetY, .48, 1.15);
             for (const key of Object.keys(channelDefaults)) {
                 const lag = ["headLag", "tilt", "pointerX", "pointerY"].includes(key);
-                const stiffness = key === "offsetY" && motion === "jump-twice" ? 1700 : lag ? 175 : 760;
-                this.rig[key] = springStep(this.rig[key], targets[key], stiffness, Math.sqrt(stiffness) * (lag ? 1.55 : 2), dt);
+                const peekSpring = key === "edgeReveal" || key === "edgeSlide";
+                const stiffness = key === "offsetY" && motion === "jump-twice" ? 1700 : peekSpring ? 240 : lag ? 175 : 760;
+                const dampingFactor = peekSpring ? 1.52 : lag ? 1.55 : 2;
+                this.rig[key] = springStep(this.rig[key], targets[key], stiffness, Math.sqrt(stiffness) * dampingFactor, dt);
             }
             for (const puff of this.dust) puff.age += dt;
             this.dust = this.dust.filter(({ age }) => age < .42);
@@ -817,8 +865,10 @@
         }
 
         blinkAlpha() {
-            if (this.reducedMotion || this.transition || this.state.pose !== "idle" || this.time < this.blinkAt ||
-                !art.PET_CHARACTERS[this.state.characterId].hasBlink) return 0;
+            if (this.reducedMotion || this.transition
+                || !["idle", "edge_bottom", "edge_bottom_peek", "edge_top", "edge_top_peek"].includes(this.state.pose)
+                || this.time < this.blinkAt
+                || !art.PET_CHARACTERS[this.state.characterId].hasBlink) return 0;
             let phase = this.time - this.blinkAt;
             if (this.blinkDouble && phase >= .25) phase -= .25;
             if (phase >= .145) {
@@ -847,12 +897,17 @@
             const anchor = this.edgeAnchor();
             const edgeSide = anchor < 0 ? "left" : "right";
             const edgeWeight = Math.abs(anchor);
+            const vAnchor = this.verticalEdgeAnchor();
+            const vWeight = Math.abs(vAnchor);
+            const anyEdgeWeight = Math.max(edgeWeight, vWeight);
             const size = Math.min(w, h * lerp(.81, .93, edgeWeight));
             const time = this.reducedMotion ? 0 : this.time;
             const channel = (key) => this.reducedMotion ? channelDefaults[key] : this.rig[key].value;
             const scaleX = channel("scaleX"), scaleY = channel("scaleY");
             const floor = h * .94;
-            const edgeCenter = edgeSide === "left" ? size * .5 : w - size * .5;
+            const slideFrac = this.reducedMotion ? (this.state.motion === "peek" ? 0 : .16) : channel("edgeSlide");
+            const edgeShiftX = edgeWeight * slideFrac * size * (edgeSide === "left" ? -1 : 1);
+            const edgeCenter = (edgeSide === "left" ? size * .5 : w - size * .5) + edgeShiftX;
             const center = lerp(w * .5 + channel("offsetX") * w, edgeCenter, edgeWeight);
             const base = floor + channel("offsetY") * h;
             const standY = size * scaleY * (372 / SIZE);
@@ -861,30 +916,59 @@
             const params = {
                 size, scaleX, scaleY, time, pointerX: channel("pointerX"), pointerY: channel("pointerY"),
                 headLag: channel("headLag"), edgeSide, edgeWeight, wave: this.reducedMotion ? 0 : 1,
-                lean: !this.reducedMotion && this.state.motion === "peek" ? .05 + Math.sin(time * 2.3) * .025 : 0,
+                lean: 0,
                 flying: ["float", "jump-twice", "levitate", "spin", "magic"].includes(this.state.motion),
             };
 
             const aura = channel("auraAlpha");
-            if (edgeWeight < 1 && aura > .01) {
+            if (anyEdgeWeight < 1 && aura > .01) {
                 const halo = ctx.createRadialGradient(center, base - size * .52, 4, center, base - size * .52, size * .55);
                 halo.addColorStop(0, this.state.pose === "full" ? "#FFD76FBA" : "#ABAEF47A");
                 halo.addColorStop(1, "#D6D8F700");
-                ctx.globalAlpha = aura * (1 - edgeWeight);
+                ctx.globalAlpha = aura * (1 - anyEdgeWeight);
                 ctx.fillStyle = halo;
                 ctx.fillRect(0, 0, w, h);
                 ctx.globalAlpha = 1;
             }
-            ctx.globalAlpha = 1 - edgeWeight;
+            ctx.globalAlpha = 1 - anyEdgeWeight;
             ellipse(ctx, center, floor, size * .27 * channel("shadowScale"), size * .027, "#14162336");
             ctx.globalAlpha = 1;
 
-            // Keep edge poses pinned even while the rest of the rig is still settling.
+            let pivotX = center, pivotY = base, rotation = tilt, localY = -standY, spriteFlip = flip;
+            if (vWeight > .001) {
+                const top = vAnchor < 0;
+                const peek = this.state.motion === "peek";
+                const vSize = Math.min(w, h * .92);
+                const reveal = vSize * (this.reducedMotion ? (peek ? .78 : .54) : channel("edgeReveal"));
+                const bob = Math.sin(time * (top ? 2.5 : 2.1)) * vSize * (top ? .012 : .018);
+                const cursorTilt = this.hovering ? params.pointerX * .045 : 0;
+                const sway = Math.sin(time * 1.85) * .045 - cursorTilt;
+                const peekTilt = cursorTilt + (peek && !this.reducedMotion ? .035 * Math.sin(time * 2.3) : 0);
+                pivotX = lerp(center, w * .5, vWeight);
+                pivotY = lerp(base, top ? 0 : h, vWeight);
+                rotation = lerp(tilt, top ? Math.PI + sway : peekTilt, vWeight);
+                localY = lerp(-standY, -(reveal + bob), vWeight);
+                spriteFlip = lerp(flip, 1, vWeight);
+                params.size = lerp(size, vSize, vWeight);
+                params.edgeWeight = 0;
+                if (top) {
+                    params.pointerX *= 1 - 2 * vWeight;
+                    params.pointerY *= 1 - 2 * vWeight;
+                }
+                const shadow = ctx.createLinearGradient(0, top ? 0 : h, 0, top ? 7 : h - 7);
+                shadow.addColorStop(0, "rgba(18,22,36,0.16)");
+                shadow.addColorStop(1, "rgba(18,22,36,0)");
+                ctx.globalAlpha = vWeight;
+                ctx.fillStyle = shadow;
+                ctx.fillRect(w * .2, top ? 0 : h - 7, w * .6, 7);
+                ctx.globalAlpha = 1;
+            }
+
             ctx.save();
-            ctx.translate(center, base);
-            ctx.rotate(tilt);
-            ctx.scale(flip, 1);
-            ctx.translate(-size * .5, -standY);
+            ctx.translate(pivotX, pivotY);
+            ctx.rotate(rotation);
+            ctx.scale(spriteFlip, 1);
+            ctx.translate(-params.size * .5, localY);
             drawDeformedSprite(ctx, this.currentSprite(), params);
             const blink = this.blinkAlpha();
             const blinkImage = blink && spriteFor(this.state.characterId, "blink").image;
@@ -895,14 +979,17 @@
             ctx.restore();
 
             const character = art.PET_CHARACTERS[this.state.characterId];
+            const layout = spriteLayout(params);
             const projectPoint = (px, py) => {
-                const row = meshRow(py / 100, params);
-                const lx = (row.left + row.width * px / 100 - size * .5) * flip;
-                const ly = (py / 100) * size * scaleY + row.lift - standY;
+                const rawX = layout.left + layout.width * px / 100;
+                const rawY = layout.top + layout.height * py / 100;
+                const skewedX = rawX + layout.skewX * (rawY - (layout.top + layout.height));
+                const lx = (skewedX - params.size * .5) * spriteFlip;
+                const ly = rawY + localY;
                 return {
-                    x: center + Math.cos(tilt) * lx - Math.sin(tilt) * ly,
-                    y: base + Math.sin(tilt) * lx + Math.cos(tilt) * ly,
-                    angle: tilt,
+                    x: pivotX + Math.cos(rotation) * lx - Math.sin(rotation) * ly,
+                    y: pivotY + Math.sin(rotation) * lx + Math.cos(rotation) * ly,
+                    angle: rotation,
                 };
             };
             const mouthSpec = this.state.pose === "degraded" && character.degradedMouth ? character.degradedMouth : character.mouth;

@@ -14,6 +14,25 @@ from core.models import AgentId
 from core.paths import get_settings_path
 
 
+JudgeProvider = Literal[
+    "openai_api",
+    "anthropic_api",
+    "gemini_api",
+    "deepseek_api",
+    "openrouter_api",
+    "xai_api",
+    "siliconflow_api",
+    "dashscope_api",
+    "moonshot_api",
+    "zhipu_api",
+    "ollama_api",
+    "codex_cli",
+    "claude_cli",
+    "agy_cli",
+    "gemini_cli",
+]
+
+
 class AppSettings(BaseModel):
     proxy_override: str | None = None
     codex_binary: str | None = None
@@ -35,11 +54,12 @@ class AppSettings(BaseModel):
     default_agent: AgentId = "codex"
     claude_binary: str | None = None
     gemini_binary: str | None = None
+    agy_binary: str | None = None
     openai_api_base_url: str = "https://api.openai.com/v1"
     openai_api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     openai_api_key: str | None = Field(default=None, repr=False)
     judge_enabled: bool = False
-    judge_provider: Literal["openai_api", "anthropic_api", "gemini_api"] = "openai_api"
+    judge_provider: JudgeProvider = "openai_api"
     judge_base_url: str = "https://api.openai.com/v1"
     judge_model: str | None = None
     judge_api_key_env: str = Field(default="SANITYCHECK_JUDGE_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")

@@ -98,7 +98,7 @@ def test_desktop_window_starts_on_main_thread_and_joins_server(
     assert webview.create_window.call_args_list == [
         call("SanityCheck", base_url, width=1380, height=880, min_size=(1024, 680), js_api=ANY),
         call(
-            "SanityCheck Companion", f"{base_url}/companion", width=452, height=446, x=960, y=378,
+            "SanityCheck Companion", f"{base_url}/companion", width=476, height=524, x=936, y=300,
             min_size=(120, 64), resizable=False, hidden=True, frameless=True, easy_drag=False, shadow=False,
             on_top=True, transparent=True, background_color="#000000", js_api=ANY,
         ),

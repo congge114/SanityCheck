@@ -230,7 +230,7 @@
                         <p class="bad" x-show="!gradientValid" role="status">高低强度须不同</p>
                     </div>
                     <button class="btn btn-xs btn-ghost judge-settings-link" type="button"
-                            x-show="judgeOn && !config.judge_model" @click="openSettings('judge')">前往设置配置裁判模型</button>
+                            x-show="judgeOn && !isCliJudgeProvider(config.judge_provider) && !config.judge_model" @click="openSettings('judge')">前往设置配置裁判模型</button>
                     <div class="standard-preview" x-show="standardPreview || standardPending || standardUnavailable"
                          role="status" aria-label="当前标准预览">
                         <template x-if="standardPreview">
@@ -1148,7 +1148,7 @@
                                         闲置自动走墙趴边
                                     </label>
                                     <small x-text="settingsDraft.pet_edge_cling_enabled
-                                        ? '超过设定时长未互动后，桌宠会自己走到最近一侧屏幕边缘扒墙露出半身。'
+                                        ? '超过设定时长未互动后，桌宠会自己移到最近的屏幕边缘（左/右扒墙、顶部倒吊、底部探头）。'
                                         : '关闭后桌宠留在桌面原地，轮播专属待机动画并主动与你轻互动（右键桌宠也可随时逗她）。'"></small>
                                     <fieldset class="settings-group" x-show="settingsDraft.pet_edge_cling_enabled">
                                         <legend>闲置多久后走墙</legend>
@@ -1207,17 +1207,49 @@
                             <label class="check-inline"><input type="checkbox" x-model="settingsDraft.judge_enabled">默认开启混合模型裁判</label>
                             <label>裁判提供商
                                 <select class="control select-control" :value="settingsDraft.judge_provider" @change="setJudgeProvider($event.target.value)">
-                                    <option value="openai_api">OpenAI 兼容 API</option>
-                                    <option value="anthropic_api">Anthropic API</option>
-                                    <option value="gemini_api">Gemini API</option>
+                                    <optgroup label="云端 / 本地 HTTP API">
+                                        <option value="openai_api">OpenAI / 兼容 API</option>
+                                        <option value="anthropic_api">Anthropic Claude API</option>
+                                        <option value="gemini_api">Google Gemini API</option>
+                                        <option value="deepseek_api">DeepSeek API</option>
+                                        <option value="openrouter_api">OpenRouter API</option>
+                                        <option value="xai_api">xAI Grok API</option>
+                                        <option value="siliconflow_api">硅基流动 SiliconFlow</option>
+                                        <option value="dashscope_api">阿里云百炼 DashScope / Qwen</option>
+                                        <option value="moonshot_api">Moonshot / Kimi API</option>
+                                        <option value="zhipu_api">智谱 BigModel / GLM</option>
+                                        <option value="ollama_api">本地 Ollama API（免 Key）</option>
+                                    </optgroup>
+                                    <optgroup label="本机已安装 CLI（复用登录态，免 Key）">
+                                        <option value="codex_cli">本机 Codex CLI</option>
+                                        <option value="claude_cli">本机 Claude Code CLI</option>
+                                        <option value="agy_cli">本机 Antigravity CLI (agy)</option>
+                                        <option value="gemini_cli">本机 Gemini CLI</option>
+                                    </optgroup>
                                 </select>
                             </label>
-                            <label>裁判 Base URL<input class="control" type="url" required x-model="settingsDraft.judge_base_url"></label>
-                            <label>裁判模型<input class="control" x-model="settingsDraft.judge_model" placeholder="输入独立的裁判模型 ID"></label>
-                            <label>裁判 API Key 环境变量<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.judge_api_key_env"></label>
-                            <label>裁判 API Key<input class="control" type="password" x-model="settingsDraft.judge_api_key" :disabled="clearJudgeKey" placeholder="留空保持不变" autocomplete="new-password"></label>
-                            <label class="check-inline" x-show="config.judge_api_key_set"><input type="checkbox" x-model="clearJudgeKey">清除本地保存的裁判 Key</label>
-                            <small>开启后，题目指定的沙盒代码及配置允许的模型回复会发送给裁判提供商。</small>
+                            <label x-show="!isCliJudgeProvider(settingsDraft.judge_provider)">裁判 Base URL
+                                <input class="control" type="url" :required="!isCliJudgeProvider(settingsDraft.judge_provider)" x-model="settingsDraft.judge_base_url">
+                            </label>
+                            <label>裁判模型
+                                <input class="control" x-model="settingsDraft.judge_model" :placeholder="judgeModelPlaceholder">
+                            </label>
+                            <label x-show="settingsDraft.judge_provider === 'agy_cli'">Antigravity CLI (agy) 路径
+                                <input class="control mono" x-model="settingsDraft.agy_binary" placeholder="留空自动查找 agy" spellcheck="false" autocomplete="off">
+                            </label>
+                            <label x-show="!isCliJudgeProvider(settingsDraft.judge_provider)">裁判 API Key 环境变量
+                                <input class="control mono" :required="!isCliJudgeProvider(settingsDraft.judge_provider)" pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.judge_api_key_env">
+                            </label>
+                            <label x-show="!isCliJudgeProvider(settingsDraft.judge_provider)">裁判 API Key
+                                <input class="control" type="password" x-model="settingsDraft.judge_api_key" :disabled="clearJudgeKey"
+                                       :placeholder="settingsDraft.judge_provider === 'ollama_api' ? '本地 Ollama 可留空' : '留空保持不变'" autocomplete="new-password">
+                            </label>
+                            <label class="check-inline" x-show="!isCliJudgeProvider(settingsDraft.judge_provider) && config.judge_api_key_set">
+                                <input type="checkbox" x-model="clearJudgeKey">清除本地保存的裁判 Key
+                            </label>
+                            <small x-text="isCliJudgeProvider(settingsDraft.judge_provider)
+                                ? '使用本机已登录的 CLI 在空临时目录以只读模式执行评审，无需 API Key；留空模型则使用该 CLI 默认模型。建议与被测工具交叉搭配以减少自评偏差。'
+                                : '开启后，题目指定的沙盒代码及配置允许的模型回复会发送给裁判提供商。'"></small>
                             <div class="auth-cache-actions">
                                 <button class="btn btn-xs btn-ghost" type="button" @click="testJudge()" :disabled="testingJudge || saving"
                                         x-text="testingJudge ? '测试中…' : '测试裁判连通性'"></button>

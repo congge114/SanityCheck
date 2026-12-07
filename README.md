@@ -15,7 +15,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-687%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-701%20Passed-10B981"/>
 </p>
 
 ---
@@ -76,7 +76,7 @@
 - 支持 **Codex CLI**、**Claude Code**、**Gemini / Antigravity CLI（原生兼容 `gemini` 与 `agy` 双协议，含多轮与 `--effort`）** 与 **OpenAI 兼容 API**；内置跨平台增强路径自动探测，设置栏支持直接粘贴带引号路径、目录或 macOS `.app`（如 `ChatGPT.app`、`Antigravity.app`、`Gemini.app`）。
 - 只读解析 `$CODEX_HOME/config.toml`、`models_cache.json` 与自定义 `model_catalog_json`（兼容 LiteLLM、`cc-switch` 接入的 Claude Opus / Sonnet / DeepSeek 等），评测时保留用户 `model_provider` 配置，严格阻断读取 `auth.json` 或任何密钥。
 - **本地认证缓存体检与原子备份重置**：仅读取认证文件元数据（绝不读取 Token 内容），连续同模型低分自动提示 `SESSION_POISONING_SUSPECTED`，支持 `O_NOFOLLOW | O_EXCL` + `0o600` + `fsync` 一键安全备份并清理。
-- **可选混合模型裁判 & 横向对比 & 本地嗅探代理**：支持配置独立裁判模型（OpenAI / Anthropic / Gemini）、勾选 2–4 次历史记录横向矩阵对比，以及可选的 `127.0.0.1` 无根证书本地 SSE 延迟嗅探代理（默认关闭）。
+- **可选混合模型裁判 & 横向对比 & 本地嗅探代理**：支持 11 种云端/本地 API（OpenAI / Anthropic / Gemini / DeepSeek / OpenRouter / xAI / 硅基流动 / 阿里云百炼 / Moonshot / 智谱 / Ollama）及 4 种免 Key 本机 CLI（Codex / Claude Code / Antigravity `agy` / Gemini CLI）裁判、勾选 2–4 次历史记录横向矩阵对比，以及可选的 `127.0.0.1` 无根证书本地 SSE 延迟嗅探代理（默认关闭）。
 
 ### 7. 二次元桌面伴侣（Codex 酱 / Gemini 酱 / Claude 酱）与 Apple HIG 液态玻璃界面
 - **原生双窗桌面伴侣模式**：关闭主窗口后自动驻留桌面桌宠或精简液态玻璃悬浮窗，单击 0ms 瞬开嘴边气泡快捷开测（支持切换软件 / 模型 / 档位与直达主面板），采用零白闪固定透明无边框画布与 macOS 原生 30Hz 点击穿透。
