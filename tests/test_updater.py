@@ -375,8 +375,11 @@ def test_platform_helpers(tmp_path, monkeypatch):
     assert "User''s App" in powershell
     assert "Wait-Process" in powershell and "Start-Sleep -Milliseconds 800" in powershell
     assert "robocopy.exe" in powershell and "$LASTEXITCODE -ge 8" in powershell
+    assert "Write-Step" in powershell and "for ($attempt = 1; $attempt -le 5; $attempt++)" in powershell
     assert 'Move-Item -LiteralPath $backup -Destination $target' in powershell
     assert calls[-1][0][:3] == ["powershell.exe", "-NoProfile", "-NonInteractive"]
+    assert calls[-1][1]["creationflags"] == (0x200 | 0x08000000)
+    assert not (calls[-1][1]["creationflags"] & 0x8)
 
     macos = InstallTarget(True, "macos_app", tmp_path / "User's App.app", None, True, None)
     sh = updater.launch_update_helper(macos, prepared, staging)

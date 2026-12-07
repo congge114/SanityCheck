@@ -10,7 +10,7 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.5.0`（前置 Tokenizer 家族指纹闸门、Windows 桌宠与悬浮窗原生 Win32 拖拽与双屏修复、默认高推理强度与 AGY 满血归因修复）
+  - 最新 Tag：`v3.5.1`（修复 Windows 应用内自更新静默失败：移除 `DETACHED_PROCESS` 互斥标志 + 替换阶段日志与重试加固）
 - **验证基线**：
   - `pytest -q`：**831 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
@@ -62,6 +62,15 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.1` — 2026-12-07（修复 Windows 应用内自更新静默失败与 PowerShell 替换加固）
+- **修复 Windows 应用内自更新关闭后不替换/不重启**（`core/updater.py`、`tests/test_updater.py`）：
+  - 移除 Windows 启动 `powershell.exe` 替换脚本时与 `CREATE_NO_WINDOW` 互斥的 `subprocess.DETACHED_PROCESS` 标志（改为 `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`），彻底解决 CUI 子进程在执行首行前以 `0x0` 静默退出、`updater.log` 为 0 字节的问题。
+  - 为生成的 Windows PowerShell 更新脚本补充 `Write-Step` 阶段时间戳日志、目录切换最多 5 次 × 600ms 抗 WebView2 短暂锁目录重试，以及启动新版后的无害清理容错。
+  - **升级提示**：因拉起逻辑位于旧版进程内，`v3.4.x` / `v3.5.0` 的 Windows 用户本次需手动下载 `SanityCheck-Windows-x64.zip` 覆盖一次；升级至 `v3.5.1` 后，后续所有 Windows 应用内自动更新即可一键无缝完成。
+- **测试验证**：`tests/test_updater.py` **42 passed**（新增 `creationflags` 不含 `DETACHED_PROCESS` 及阶段日志/重试循环断言），`scripts/build_app.py --check` **PASS**。
+
+---
 
 ### `v3.5.0` — 2026-12-07（Stage 1 前置 Tokenizer 家族指纹闸门、Windows 桌宠/悬浮窗原生拖拽修复与默认高推理强度）
 - **Stage 1 · 前置 Tokenizer 家族指纹闸门**（`probe/tokenizer_fingerprint.py`、`core/models.py`、`core/config.py`、`core/scorer.py`、`core/storage.py`、`api/routes.py`、`static/index.html`、`static/app.js`、`static/styles.css`、`static/companion.js`、`static/pet-art.js`）：

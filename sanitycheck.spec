@@ -66,7 +66,7 @@ exe = EXE(
 )
 bundle = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='SanityCheck')
 
-_app_version = '3.5.0'
+_app_version = '3.5.1'
 try:
     _version_ns = {}
     with open('core/version.py', 'r', encoding='utf-8') as _version_file:

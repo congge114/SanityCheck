@@ -307,15 +307,20 @@ $source = {source}
 $staging = {staging}
 $oldPid = {int(pid)}
 $backup = "$target.sanitycheck-backup-$PID"
+function Write-Step([string]$msg) {{
+    Write-Output ("[updater " + (Get-Date -Format 'o') + "] " + $msg)
+}}
 function Copy-App([string]$from, [string]$to) {{
     & robocopy.exe $from $to /E /XJ /R:1 /W:1 | Out-Host
     if ($LASTEXITCODE -ge 8) {{ throw "robocopy failed: $LASTEXITCODE" }}
 }}
 try {{
+    Write-Step "started pid=$PID waiting oldPid=$oldPid target=$target"
     if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {{
         Wait-Process -Id $oldPid -Timeout 30 -ErrorAction SilentlyContinue
         if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {{ throw 'Application did not exit' }}
     }}
+    Write-Step "oldPid=$oldPid exited"
     Start-Sleep -Milliseconds 800
     Set-Location -LiteralPath $staging
     if (Test-Path -LiteralPath $backup) {{ throw 'An update backup already exists' }}
@@ -323,24 +328,38 @@ try {{
     try {{
         $directoryMoved = $false
         try {{
+            Write-Step "copying extracted files to $prepared"
             Copy-App $source $prepared
-            Move-Item -LiteralPath $target -Destination $backup
-            $directoryMoved = $true
+            for ($attempt = 1; $attempt -le 5; $attempt++) {{
+                try {{
+                    Move-Item -LiteralPath $target -Destination $backup
+                    $directoryMoved = $true
+                    Write-Step "moved target to backup on attempt $attempt"
+                    break
+                }} catch {{
+                    if ($attempt -eq 5 -or (Test-Path -LiteralPath $backup)) {{ throw }}
+                    Write-Step "target busy on attempt $attempt, retrying..."
+                    Start-Sleep -Milliseconds 600
+                }}
+            }}
         }} catch {{
+            Write-Step "directory swap unavailable, falling back to in-place replace: $($_.Exception.Message)"
             if (Test-Path -LiteralPath $backup) {{ throw }}
         }}
         if ($directoryMoved) {{
             try {{
                 Move-Item -LiteralPath $prepared -Destination $target
+                Write-Step "launching updated SanityCheck.exe"
                 Start-Process -FilePath (Join-Path $target 'SanityCheck.exe') -WorkingDirectory $target
             }} catch {{
+                Write-Step "swap failed, rolling back backup: $($_.Exception.Message)"
                 if (Test-Path -LiteralPath $target) {{
                     Remove-Item -LiteralPath $target -Recurse -Force
                 }}
                 Move-Item -LiteralPath $backup -Destination $target
                 throw
             }}
-            Remove-Item -LiteralPath $backup -Recurse -Force
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
         }} else {{
             $innerBackup = Join-Path $target ('.sanitycheck-backup-' + [guid]::NewGuid())
             New-Item -ItemType Directory -Path $innerBackup | Out-Null
@@ -354,8 +373,10 @@ try {{
                 }}
                 $replacing = $true
                 Copy-App $source $target
+                Write-Step "launching updated SanityCheck.exe (in-place)"
                 Start-Process -FilePath (Join-Path $target 'SanityCheck.exe') -WorkingDirectory $target
             }} catch {{
+                Write-Step "in-place replace failed, rolling back: $($_.Exception.Message)"
                 if ($replacing) {{
                     Get-ChildItem -LiteralPath $target -Force |
                         Where-Object {{ $_.FullName -ne $innerBackup }} |
@@ -367,10 +388,11 @@ try {{
                 Remove-Item -LiteralPath $innerBackup -Force
                 throw
             }}
-            Remove-Item -LiteralPath $innerBackup -Recurse -Force
+            Remove-Item -LiteralPath $innerBackup -Recurse -Force -ErrorAction SilentlyContinue
         }}
+        Write-Step "update completed"
     }} finally {{
-        if (Test-Path -LiteralPath $prepared) {{ Remove-Item -LiteralPath $prepared -Recurse -Force }}
+        if (Test-Path -LiteralPath $prepared) {{ Remove-Item -LiteralPath $prepared -Recurse -Force -ErrorAction SilentlyContinue }}
     }}
 }} finally {{
     Set-Location -LiteralPath (Split-Path -Parent $staging)
@@ -393,9 +415,9 @@ def launch_update_helper(target: InstallTarget, extracted_path: Path, staging_di
             "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-WindowStyle", "Hidden", "-File", str(script),
         ]
-        options["creationflags"] = (
-            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
-        )
+        # Do not combine DETACHED_PROCESS with CREATE_NO_WINDOW: on Windows CUI powershell.exe
+        # exits immediately with code 0 before executing line 1 when DETACHED_PROCESS is set.
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     elif target.kind == "macos_app":
         script = staging_dir.parent / f"apply-{staging_dir.name}.sh"
         content = build_macos_updater_script(target.target_path, extracted_path, staging_dir, os.getpid())
