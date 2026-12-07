@@ -1134,7 +1134,7 @@
                     drag.lastY = event.screenY;
                     drag.lastTime = event.timeStamp;
                     if (drag.nativeDrag || drag.winPending) {
-                        if (this.dragging) animator?.setDragVelocity(vx, vy);
+                        if (this.dragging || Math.hypot(drag.dx, drag.dy) >= 5) animator?.setDragVelocity(vx, vy);
                         return;
                     }
                     this.updatePointerDrag(drag, vx, vy);

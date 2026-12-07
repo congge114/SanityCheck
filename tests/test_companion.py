@@ -1280,7 +1280,7 @@ const rectangles = {
     '.disabled-mode': {x: 255, y: 380, width: 180, height: 42},
 };
 global.window = Object.assign(new EventTarget(), {pywebview: {api: {
-    get_desktop_status: async () => ({companion_visible: true}),
+    get_desktop_status: async () => ({companion_visible: true, platform: 'macos'}),
     get_companion_bounds: async () => ({...bounds}),
     move_companion_to: async (x, y, flush) => {
         moves.push({x, y, flush});

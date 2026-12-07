@@ -561,7 +561,7 @@ class DesktopShellController:
             return 0
 
     def _desktop_bounds(self, scale: float) -> tuple[int, int, int, int]:
-        if is_windows():
+        if is_windows() and getattr(getattr(self.companion_window, "native", None), "Handle", None) is not None:
             primary_size = _win32_primary_screen_size(scale)
             if primary_size is not None:
                 self._screen_size = primary_size
