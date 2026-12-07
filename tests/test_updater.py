@@ -33,7 +33,7 @@ def test_semver():
     assert is_newer_version("3.5.0", "3.5.0-rc.10")
     assert is_newer_version("3.5.0-rc.10", "3.5.0-rc.9")
     assert is_newer_version("3.5.0-rc.alpha", "3.5.0-rc.10")
-    assert not is_newer_version("3.4.1+new-build")
+    assert not is_newer_version("3.4.2+new-build")
     for value in ("", "3.4", "03.4.0", "3.4.0-01", "3.4.0+", "3.4.0-rc..2"):
         assert parse_version(value) is None
         assert not is_newer_version(value)

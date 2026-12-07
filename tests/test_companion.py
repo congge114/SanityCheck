@@ -959,7 +959,7 @@ const api = require('./static/pet-animator.js');
     assert.equal(calls.length, 24);
     for (const [, , , sourceWidth, sourceHeight, x, , width] of calls) {
         assert.equal(sourceWidth, 384);
-        assert.ok(sourceHeight === 16 || sourceHeight === 16.6);
+        assert.ok(sourceHeight === 16 || sourceHeight === 18.4);
         assert.ok(Math.abs(x + width - 100) < 1e-9);
     }
 

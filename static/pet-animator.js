@@ -120,14 +120,14 @@
 
     // Rows share vertical boundaries. Their horizontal transforms vary by region,
     // with the clinging hand/body constrained to the edge for every row.
-    function meshRow(v, { size, scaleX, time, pointerX, pointerY, headLag, wave, edgeSide, edgeWeight = 0, lean, flying, hairFlutter = 0 }) {
+    function meshRow(v, { size, scaleX, time, pointerX, pointerY, headLag, wave, edgeSide, edgeWeight = 0, lean, flying }) {
         const head = 1 - smooth(v / .54);
         const chest = Math.sin(Math.PI * clamp((v - .40) / .38, 0, 1));
         const hem = smooth((v - .64) / .36);
         const breath = Math.sin(time * 2.1);
         const loose = flying ? hem : hem * (1 - v) * 5;
         const width = size * scaleX * (1 + .012 * breath * wave * chest + lean * head);
-        const shift = head * (3.5 * pointerX + headLag * 18 + hairFlutter * Math.sin(time * 18 - v * 13)) + Math.sin(time * 2.1 - v * 4.2) * loose * wave * 2.8;
+        const shift = head * (3.5 * pointerX + headLag * 18) + Math.sin(time * 2.1 - v * 4.2) * loose * wave * 2.8;
         const lift = head * (pointerY * 1.8 + breath * wave * 1.3);
         const left = lerp((size - width) * .5 + shift, edgeSide === "left" ? 0 : size - width, edgeWeight);
         return { left, width, lift };
@@ -141,7 +141,9 @@
             const v = i / STRIPS;
             const next = meshRow((i + 1) / STRIPS, params);
             const y = v * height + previous.lift;
-            const sourceHeight = i === STRIPS - 1 ? step : step + .6;
+            // Overlap each horizontal strip by 2.4 source px (~0.95 CSS px) to prevent
+            // rotated/sub-pixel anti-aliasing seams on WebKit HiDPI canvases.
+            const sourceHeight = i === STRIPS - 1 ? step : step + 2.4;
             ctx.drawImage(img, 0, i * step, SIZE, sourceHeight, (previous.left + next.left) * .5,
                 y, (previous.width + next.width) * .5, (height / STRIPS + next.lift - previous.lift) * sourceHeight / step);
             previous = next;
@@ -856,12 +858,10 @@
             const standY = size * scaleY * (372 / SIZE);
             const tilt = channel("tilt") * (1 - edgeWeight);
             const flip = lerp(channel("flipX"), 1, edgeWeight);
-            const hover = this.hovering && !this.reducedMotion && this.state.pose !== "dragging";
             const params = {
                 size, scaleX, scaleY, time, pointerX: channel("pointerX"), pointerY: channel("pointerY"),
                 headLag: channel("headLag"), edgeSide, edgeWeight, wave: this.reducedMotion ? 0 : 1,
-                lean: !this.reducedMotion && this.state.motion === "peek" ? .05 + Math.sin(time * 2.3) * .025 : hover ? .016 : 0,
-                hairFlutter: hover ? .62 : 0,
+                lean: !this.reducedMotion && this.state.motion === "peek" ? .05 + Math.sin(time * 2.3) * .025 : 0,
                 flying: ["float", "jump-twice", "levitate", "spin", "magic"].includes(this.state.motion),
             };
 

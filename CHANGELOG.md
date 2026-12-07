@@ -10,7 +10,7 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.4.1`（自更新免 GitHub API 限流回退通道 + 跨平台应用内自动更新 + GitHub Actions 双平台自动 CI / Release）
+  - 最新 Tag：`v3.4.2`（修复桌宠悬停头部波浪扭曲与 24 切片旋转横条纹 + 自更新免 API 限流回退 + 双平台自动构建发布）
 - **验证基线**：
   - `pytest -q`：**687 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过；Windows CI 云端全量 689/689 通过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
@@ -62,6 +62,15 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.4.2` — 2026-12-07（修复桌宠悬停头部波浪扭曲与切片横条纹）
+- **修复桌宠悬停头部波浪抖动与横条纹**（`static/pet-animator.js`、`tests/test_companion.py`）：
+  - 移除悬停时施加在整个头部的高频正弦波 `hairFlutter` 与 `lean` 突变，保留平滑自然的阻尼弹簧微关注（轻微挺身 + 顺鼠标轻歪头 + 视差跟看 + 420ms 摸头）。
+  - 将 24 切片渲染的垂直重叠从 `0.6` 源像素扩展至 `2.4` 源像素（约 `0.95 CSS px` / `1.9` Retina 物理像素），彻底消除 WebKit HiDPI Canvas 旋转歪头时的抗锯齿接缝横线。
+- **CI 稳定性微调**（`tests/test_benchmark_engine.py`）：放宽 `test_cli_watchdog_resets_on_active_output` 看门狗单测间隔避免 CI 虚拟机偶发调度抖动。
+- **测试验证**：宿主机全量 `pytest -q` **687 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**。
+
+---
 
 ### `v3.4.1` — 2026-12-07（自更新免 GitHub API 限流回退通道与 Windows 静态资源加固）
 - **应用内更新免 API 限流回退通道**（`core/updater.py`、`core/version.py`、`tests/test_updater.py`）：

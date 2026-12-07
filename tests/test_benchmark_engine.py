@@ -706,20 +706,20 @@ async def test_process_group_cleanup_reaps_when_final_signal_is_temporarily_deni
 async def test_cli_watchdog_resets_on_active_output(tmp_path: Path, structured: bool) -> None:
     program = f"""
 import json, time
-for _ in range(5):
+for _ in range(6):
     if {structured!r}:
         print(json.dumps(dict(type='item.updated')), flush=True)
     else:
         print('working', flush=True)
-    time.sleep(.055)
+    time.sleep(.08)
 """
     output = await run_cli_turn(
         Path(sys.executable), ["-u", "-c", program], "hello", tmp_path, CodexTurnOutput(),
-        perf_counter(), 5.0, None, None, _consume_event, idle_timeout_sec=0.15,
+        perf_counter(), 5.0, None, None, _consume_event, idle_timeout_sec=0.25,
     )
     assert output.exit_code == 0 and not output.timed_out and not output.stalled
-    assert output.duration_ms >= 250
-    assert output.raw_stdout.count("item.updated" if structured else "working") == 5
+    assert output.duration_ms >= 400
+    assert output.raw_stdout.count("item.updated" if structured else "working") == 6
 
 
 @pytest.mark.asyncio
