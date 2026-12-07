@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import mimetypes
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -13,6 +14,11 @@ from api.ws import router as ws_router
 from core.paths import get_data_dir, get_static_dir
 from probe.codex_runner import CodexRunner
 from probe.network import NetworkProbe
+
+# Windows registries may omit .webp or corrupt .js/.css MIME mappings for StaticFiles.
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
 
 
 def create_app(
