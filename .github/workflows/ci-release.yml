@@ -46,6 +46,10 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
 
+      - name: Install Pillow for Windows WebP pixel tests
+        if: runner.os == 'Windows'
+        run: python -m pip install pillow
+
       - name: Run offline asset & spec preflight
         run: python scripts/build_app.py --check
 

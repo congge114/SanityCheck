@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import stat
 from pathlib import Path
 from threading import Event
@@ -348,7 +349,8 @@ def test_platform_helpers(tmp_path, monkeypatch):
     macos = InstallTarget(True, "macos_app", tmp_path / "User's App.app", None, True, None)
     sh = updater.launch_update_helper(macos, prepared, staging)
     script = sh.read_text()
-    assert sh.stat().st_mode & 0o777 == 0o700
+    if os.name != "nt":
+        assert sh.stat().st_mode & 0o777 == 0o700
     assert "User'\"'\"'s App.app" in script
     assert 'mv -- "$BACKUP" "$TARGET_APP"' in script
     assert "/usr/bin/ditto" in script and "/usr/bin/xattr" in script

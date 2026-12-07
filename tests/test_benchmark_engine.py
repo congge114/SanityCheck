@@ -740,14 +740,14 @@ while True:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["finishes", "silent", "hard-cap"])
 async def test_cli_active_grace_requires_stream_activity_and_has_a_hard_cap(tmp_path: Path, mode: str) -> None:
-    timeout, grace = 0.5, 2.0
+    timeout, grace = 1.5, 2.0
     program = f"""
 import json, time
 mode = {mode!r}
 if mode == 'silent':
-    time.sleep(5)
+    time.sleep(6)
 else:
-    deadline = time.monotonic() + (0.85 if mode == 'finishes' else 5.0)
+    deadline = time.monotonic() + (2.0 if mode == 'finishes' else 6.0)
     while time.monotonic() < deadline:
         print(json.dumps(dict(type='item.updated')), flush=True)
         time.sleep(.04)
