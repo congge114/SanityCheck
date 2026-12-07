@@ -847,7 +847,8 @@ window.sanityDashboard = function () {
         get settingsPetPreviewLine() {
             const id = this.settingsDraft.pet_character || "codex";
             if (this.petPreviewMood === "signature") {
-                return window.SanityPetArt?.buildSpeechLine(id, "chatter", null, this.petPreviewTick) ?? "";
+                const pose = this.resolvePreviewPose(id, "signature", this.petPreviewTick);
+                return window.SanityPetArt?.PET_SIGNATURE_ACTIONS[pose]?.label ?? "";
             }
             const mood = this.petPreviewMood === "idle" ? "greeting" : this.petPreviewMood;
             return window.SanityPetArt?.buildSpeechLine(id, mood, {

@@ -537,6 +537,7 @@ class CodexRunner(BaseAgentRunner):
         reasoning_effort: str | None = None,
         image_paths: list[Path] | None = None,
         idle_timeout_sec: float | None = None,
+        active_grace_sec: float = 0.0,
     ) -> CodexTurnOutput:
         started = perf_counter()
         result = CodexTurnOutput(thread_id=thread_id)
@@ -557,7 +558,7 @@ class CodexRunner(BaseAgentRunner):
         return await run_cli_turn(
             cli.binary, args, prompt, root, result, started, timeout_sec,
             cancel_event, on_event, _consume_event,
-            secrets=cli_secrets(), idle_timeout_sec=idle_timeout_sec,
+            secrets=cli_secrets(), idle_timeout_sec=idle_timeout_sec, active_grace_sec=active_grace_sec,
             proxy_override=self.proxy_override,
         )
 
@@ -567,7 +568,7 @@ async def run_cli_turn(
     started: float, timeout_sec: float, cancel_event: asyncio.Event | None,
     on_event: EventCallback | None, consume: Callable[[dict[str, Any], CodexTurnOutput], None],
     *, secrets: tuple[str, ...] = (), idle_timeout_sec: float | None = None,
-    proxy_override: str | None = None,
+    active_grace_sec: float = 0.0, proxy_override: str | None = None,
     normalize_event: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> CodexTurnOutput:
     if cancel_event is not None and cancel_event.is_set():
@@ -692,12 +693,16 @@ async def run_cli_turn(
         if cancel_event is not None:
             cancel = asyncio.create_task(cancel_event.wait())
         watched = {task, cancel} if cancel is not None else {task}
-        deadline = started + timeout_sec
+        deadline = base_deadline = started + timeout_sec
+        hard_deadline = base_deadline + max(0.0, active_grace_sec)
         while True:
+            in_grace = deadline > base_deadline
             idle_deadline = last_activity + idle_interval if (
                 idle_interval is not None and proc.returncode is None
             ) else deadline
             wait_until = min(deadline, idle_deadline)
+            if in_grace:
+                wait_until = min(wait_until, last_activity + 20.0)
             done, _ = await asyncio.wait(
                 watched, timeout=max(0, wait_until - perf_counter()), return_when=asyncio.FIRST_COMPLETED,
             )
@@ -709,9 +714,18 @@ async def run_cli_turn(
                 result.cancelled = True
                 break
             now = perf_counter()
-            stalled = (idle_interval is not None and proc.returncode is None
-                       and last_activity + idle_interval <= now and last_activity + idle_interval < deadline)
-            if stalled or now >= deadline:
+            quiet_for = now - last_activity
+            stalled = (
+                idle_interval is not None and proc.returncode is None and last_activity + idle_interval <= now
+                and (last_activity + idle_interval < deadline or active_grace_sec > 0)
+            )
+            if not stalled and now >= deadline and active_grace_sec > 0 and (
+                result.saw_stream_activity and quiet_for <= 20.0 and now < hard_deadline
+            ):
+                deadline = min(hard_deadline, last_activity + 25.0)
+                continue
+            grace_expired = in_grace and quiet_for >= 20.0
+            if stalled or now >= deadline or grace_expired:
                 result.timed_out = True
                 result.stalled = stalled
                 break

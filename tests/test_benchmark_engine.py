@@ -49,8 +49,10 @@ def test_effective_case_budgets(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("second_times_out", [False, True])
+@pytest.mark.parametrize("first_elapsed", [95, 125], ids=["nominal", "extended"])
 async def test_follow_up_receives_remaining_independent_turn_budget(
     tmp_data_dir: Path, event_bus: EventBus, monkeypatch: pytest.MonkeyPatch, second_times_out: bool,
+    first_elapsed: int,
 ) -> None:
     loader = SuiteLoader()
     suite = loader.get_suite("lite")
@@ -65,10 +67,11 @@ async def test_follow_up_receives_remaining_independent_turn_budget(
         nonlocal clock
         limits.append(timeout_sec)
         if len(limits) == 1:
-            clock += 95
+            clock += first_elapsed
+        assert kwargs["active_grace_sec"] == 50
         return CodexTurnOutput(
             exit_code=0, thread_id="thread", input_tokens=12, reasoning_tokens=21,
-            reasoning_duration_ms=200, timed_out=len(limits) == 2 and second_times_out,
+            reasoning_duration_ms=200, timed_out=len(limits) == 2 and second_times_out, saw_stream_activity=True,
         )
 
     monkeypatch.setattr(benchmark_module, "perf_counter", lambda: clock)
@@ -79,10 +82,11 @@ async def test_follow_up_receives_remaining_independent_turn_budget(
     monkeypatch.setattr(benchmark_module, "evaluate_case_validators", evaluate)
     report = await BenchmarkEngine(runner, loader, event_bus).run_suite(suite, "multiturn", reasoning_effort="low")
     result, = report.case_results
-    assert limits == [100, 80] and result.turns_count == 2
+    remaining = 175 - min(100, first_elapsed)
+    assert limits == [100, remaining] and result.turns_count == 2
     assert (result.input_tokens, result.reasoning_tokens, result.reasoning_duration_ms) == (24, 42, 400)
     if second_times_out:
-        assert result.status == "timeout" and "第 2/2 轮模型响应超时（上限 80s" in result.error_message
+        assert result.status == "timeout" and f"第 2/2 轮模型响应超时（上限 {remaining}s" in result.error_message
         evaluate.assert_not_awaited()
     else:
         assert result.status == "passed"
@@ -144,6 +148,12 @@ def test_builtin_suites_and_template(tmp_data_dir: Path) -> None:
         ("codex_suite", 4, 0.98), ("claude_suite", 4, 0.98),
         ("gemini_suite", 4, 0.98), ("openai_api_suite", 4, 0.96),
     ]
+    gemini_cases = {case.id: case for case in loader.get_suite("gemini_suite").cases}
+    assert gemini_cases["gemini-iterative-dag-engine"].timeout_sec == 150
+    last_case = gemini_cases["gemini-two-turn-query-patch"]
+    assert last_case.timeout_sec == 180
+    assert last_case.prompt.endswith("直接编辑 expr_eval.py，无需运行命令行自测或做冗长重复检查。")
+    assert last_case.follow_up_turns[0].endswith("直接增量修改 expr_eval.py，无需运行命令行测试。")
     for suite in suites[:3]:
         case, = (case for case in suite.cases if case.id == "state-aliasing-micro")
         assert (case.category, case.sandbox_mode, case.weight) == ("reasoning", "read-only", 0.8)
@@ -727,6 +737,35 @@ while True:
     assert output.timed_out and not output.stalled and "working" in output.raw_stdout
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["finishes", "silent", "hard-cap"])
+async def test_cli_active_grace_requires_stream_activity_and_has_a_hard_cap(tmp_path: Path, mode: str) -> None:
+    timeout, grace = 0.5, 1.5
+    program = f"""
+import json, time
+mode = {mode!r}
+if mode == 'silent':
+    time.sleep(5)
+else:
+    for _ in range(28 if mode == 'finishes' else 125):
+        print(json.dumps(dict(type='item.updated')), flush=True)
+        time.sleep(.04)
+"""
+    output = await run_cli_turn(
+        Path(sys.executable), ["-u", "-c", program], "hello", tmp_path, CodexTurnOutput(),
+        perf_counter(), timeout, None, None, _consume_event, active_grace_sec=grace,
+    )
+    if mode == "silent":
+        assert output.timed_out and not output.saw_stream_activity
+        assert timeout <= output.duration_ms / 1000 < timeout + grace
+    elif mode == "finishes":
+        assert output.exit_code == 0 and output.saw_stream_activity and not output.timed_out
+        assert output.duration_ms / 1000 > timeout
+    else:
+        assert output.timed_out and output.saw_stream_activity and not output.stalled
+        assert timeout + grace <= output.duration_ms / 1000 < timeout + grace + 1.5
+
+
 @pytest.mark.parametrize(("per_turn", "effort", "expected"), [
     (59.9, "xhigh", None), (60, "low", 36), (100, None, 60), (150, "medium", 75),
     (100, "high", 65), (190, "max", 105),
@@ -903,6 +942,7 @@ async def test_slug_effort_sets_case_budget_and_idle_timeout(
     await BenchmarkEngine(runner, loader, event_bus)._run_case(case, 'slug-budget', 'gemini-4-neon-xhigh', None)
     assert captured['timeout_sec'] == pytest.approx(200, abs=0.1)
     assert captured['idle_timeout_sec'] == 105
+    assert captured['active_grace_sec'] == 100
     assert 'reasoning_effort' not in captured
 
 

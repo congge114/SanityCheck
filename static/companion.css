@@ -127,8 +127,9 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
     font-size: 12px;
     line-height: 1.42;
     pointer-events: none;
-    animation: companion-pop-in 170ms cubic-bezier(.22, 1.12, .36, 1) both;
 }
+.chatter-enter { animation: chatter-pop 180ms cubic-bezier(.22, 1.24, .36, 1) both; }
+.chatter-leave { animation: chatter-pop 130ms ease-in reverse both; }
 .companion[data-side="left"] .pet-chatter { left: 8px; right: auto; }
 .panel .interact-btn {
     padding: 2px 8px;
@@ -212,9 +213,19 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
     left: 8px;
     border-radius: 20px;
     transform-origin: right bottom;
-    animation: companion-pop-in 170ms cubic-bezier(.22, 1.12, .36, 1) both;
+    animation: companion-pop-in 230ms cubic-bezier(.22, 1.24, .36, 1) both;
 }
-.companion[data-side="left"] .panel { transform-origin: left bottom; }
+.companion[data-side="left"] .pet-bubble {
+    transform-origin: left bottom;
+    animation-name: companion-pop-in-left;
+}
+.floating-card.panel { transform-origin: center bottom; animation-name: floating-pop-in; }
+.panel.is-closing {
+    pointer-events: none;
+    animation: companion-pop-out 180ms cubic-bezier(.4, 0, .85, .35) forwards;
+}
+.companion[data-side="left"] .pet-bubble.is-closing { animation-name: companion-pop-out-left; }
+.panel.floating-card.is-closing { animation-name: floating-pop-out; }
 .pet-bubble {
     --bubble-bottom: calc(103px * var(--pet-scale));
     right: calc(98px * var(--pet-scale));
@@ -351,7 +362,34 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
 
 @keyframes companion-spin { to { transform: rotate(1turn); } }
 @keyframes companion-pop-in {
-    from { opacity: 0; transform: translate3d(0, 5px, 0) scale(.97); }
+    from { opacity: 0; transform: translate3d(14px, 18px, 0) scale(.66); }
+    65% { opacity: 1; transform: translate3d(-1px, -2px, 0) scale(1.018); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes companion-pop-in-left {
+    from { opacity: 0; transform: translate3d(-14px, 18px, 0) scale(.66); }
+    65% { opacity: 1; transform: translate3d(1px, -2px, 0) scale(1.018); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes floating-pop-in {
+    from { opacity: 0; transform: translate3d(0, 14px, 0) scale(.86); }
+    65% { opacity: 1; transform: translate3d(0, -2px, 0) scale(1.018); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes companion-pop-out {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translate3d(14px, 18px, 0) scale(.68); }
+}
+@keyframes companion-pop-out-left {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translate3d(-14px, 18px, 0) scale(.68); }
+}
+@keyframes floating-pop-out {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translate3d(0, 14px, 0) scale(.86); }
+}
+@keyframes chatter-pop {
+    from { opacity: 0; transform: translate3d(0, 5px, 0) scale(.94); }
     to { opacity: 1; transform: none; }
 }
 
@@ -387,5 +425,5 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .panel, .pet-chatter, .status-dot[data-state="running"] { animation: none; transition: none; }
+    .panel, .pet-chatter, .status-dot[data-state="running"] { animation: none !important; transition: none !important; }
 }

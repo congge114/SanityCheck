@@ -211,6 +211,14 @@ require('./static/app.js');
     assert.equal(dashboard.companionBadgeText, '悬浮窗');
     assert.equal(dashboard.settingsDraft.pet_character, 'gemini');
 
+    const signatureLabels = [];
+    for (let i = 0; i < 6; i++) {
+        dashboard.setPetPreviewMood('signature');
+        signatureLabels.push(dashboard.settingsPetPreviewLine);
+    }
+    assert.equal(new Set(signatureLabels.slice(0, 5)).size, 5);
+    assert.equal(signatureLabels[5], signatureLabels[0]);
+
     await dashboard.openSettings('judge');
     assert.equal(dashboard.settingsTab, 'judge');
     assert.equal(dashboard.settingsHeading, '设置 · 模型裁判');
@@ -434,6 +442,31 @@ def test_cmd_q_and_non_macos_guard(tmp_path, monkeypatch) -> None:
     assert not desktop_shell._is_macos_cmd_q()
 
 
+def test_macos_global_click_dispatches_outside_hit_rects(tmp_path, monkeypatch) -> None:
+    shell, _, _, companion = make_shell(tmp_path)
+    shell._companion_visible = True
+    shell.set_companion_expanded("chat")
+    shell.set_hit_rects([[20, 30, 100, 70]])
+    frame = SimpleNamespace(origin=SimpleNamespace(x=200, y=100), size=SimpleNamespace(height=400))
+    shell._click_window = SimpleNamespace(frame=lambda: frame)
+    mouse_location = Mock()
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSEvent=SimpleNamespace(mouseLocation=mouse_location)))
+    monkeypatch.setattr(desktop_shell, "is_macos", lambda: True)
+
+    # Five pixels beyond the right edge is still inside the click tolerance.
+    mouse_location.return_value = SimpleNamespace(x=325, y=450)
+    shell._on_macos_global_click()
+    companion.evaluate_js.assert_not_called()
+
+    mouse_location.return_value = SimpleNamespace(x=327, y=450)
+    shell._on_macos_global_click()
+    companion.evaluate_js.assert_called_once_with('window.dispatchEvent(new CustomEvent("sanity:outside-click"))')
+
+    shell.set_companion_expanded("collapsed")
+    shell._on_macos_global_click()
+    companion.evaluate_js.assert_called_once()
+
+
 @pytest.mark.parametrize(("mode", "size", "canvas", "footprint"), [
     ("pet", "sm", (434, 428), (150, 168)),
     ("pet", "md", (452, 446), (176, 198)),
@@ -546,6 +579,11 @@ def test_hit_rect_validation_and_cocoa_timer_lifecycle(tmp_path, monkeypatch) ->
         NSRunLoopCommonModes="common",
     )
     appkit = SimpleNamespace(NSEvent=event, NSColor=SimpleNamespace(clearColor=lambda: "clear"))
+    native.windowNumber.return_value = 10
+    appkit.NSWindow = SimpleNamespace(
+        windowNumberAtPoint_belowWindowWithWindowNumber_=Mock(return_value=10),
+        windowNumbersWithOptions_=Mock(return_value=[10, 20]),
+    )
     appkit.NSWorkspace = SimpleNamespace(sharedWorkspace=lambda: SimpleNamespace(
         accessibilityDisplayShouldReduceTransparency=lambda: True,
     ))
@@ -565,6 +603,7 @@ def test_hit_rect_validation_and_cocoa_timer_lifecycle(tmp_path, monkeypatch) ->
     native.setAnimationBehavior_.assert_called_once_with(2)
     native.setOpaque_.assert_called_once_with(False)
     native.setHasShadow_.assert_called_once_with(False)
+    native.setAcceptsMouseMovedEvents_.assert_called_once_with(True)
     native.setBackgroundColor_.assert_called_once_with("clear")
     assert [call.args for call in browser.webview.setValue_forKey_.call_args_list] == [
         (False, "drawsBackground"), (True, "drawsTransparentBackground"),
@@ -577,6 +616,17 @@ def test_hit_rect_validation_and_cocoa_timer_lifecycle(tmp_path, monkeypatch) ->
     mouse.x, mouse.y = 5, 446 - 25  # Inside the 6px hover padding.
     callback(timer)
     native.setIgnoresMouseEvents_.assert_called_with(False)
+    evaluate = browser.webview.evaluateJavaScript_completionHandler_
+    assert 'sanity:native-hover",{detail:{active:true,x:5.0,y:25.0}' in evaluate.call_args.args[0]
+    assert evaluate.call_args.args[1] is None
+    hover_calls = evaluate.call_count
+    mouse.x = 5.5
+    callback(timer)
+    assert evaluate.call_count == hover_calls
+    mouse.x = 5.75
+    callback(timer)
+    assert evaluate.call_count == hover_calls + 1
+    assert "active:true,x:5.8,y:25.0" in evaluate.call_args.args[0]
     changes = native.setIgnoresMouseEvents_.call_count
     event.pressedMouseButtons.return_value = 1
     mouse.x = 450
@@ -587,7 +637,18 @@ def test_hit_rect_validation_and_cocoa_timer_lifecycle(tmp_path, monkeypatch) ->
     assert native.setIgnoresMouseEvents_.call_count == changes
     assert api.set_hit_rects(None) == {"ok": True, "count": 0}
     native.setIgnoresMouseEvents_.assert_called_with(True)
+    assert "active:false" in evaluate.call_args.args[0]
+    hover_calls = evaluate.call_count
+    appkit.NSWindow.windowNumberAtPoint_belowWindowWithWindowNumber_.return_value = 20
+    appkit.NSWindow.windowNumbersWithOptions_.return_value = [20, 10]
+    assert api.set_hit_rects([[430, 15, 20, 25]]) == {"ok": True, "count": 1}
+    assert evaluate.call_count == hover_calls
+    appkit.NSWindow.windowNumbersWithOptions_.return_value = [10, 20]
+    callback(timer)
+    assert "active:true" in evaluate.call_args.args[0]
     shell.open_main_window()
+    assert "active:false" in evaluate.call_args.args[0]
+    assert shell._hover_state is None and shell._click_webview is None
     timer.invalidate.assert_called_once()
     shell.show_companion()
     shell.quit_app()
@@ -604,7 +665,7 @@ def test_qt_defers_topmost_change_until_show(tmp_path) -> None:
     assert not companion.hidden and not companion.on_top
 
 
-def test_companion_close_and_idempotent_quit(tmp_path) -> None:
+def test_companion_close_and_idempotent_quit(tmp_path, monkeypatch) -> None:
     shell, _, main, companion = make_shell(tmp_path)
     assert shell.on_companion_closing() is True
     main.destroy.assert_called_once()
@@ -621,6 +682,7 @@ def test_companion_close_and_idempotent_quit(tmp_path) -> None:
     # pywebview js_bridge_call evaluate_js finishes before WKWebView tears down.
     shell, _, main, companion = make_shell(tmp_path)
     shell._webview.guilib = SimpleNamespace(renderer="wkwebview")
+    monkeypatch.setattr(shell, "_start_macos_click_through", Mock())
     shell.show_companion()
     scheduled: list[tuple[float, object]] = []
     original_timer = desktop_shell.threading.Timer
@@ -759,6 +821,11 @@ assert.doesNotMatch(pet.buildSpeechLine('claude', 'degraded', {score: null}), /\
 assert.notEqual(pet.buildSpeechLine('codex', 'greeting', null, 0), pet.buildSpeechLine('codex', 'greeting', null, 1));
 assert.notEqual(pet.buildSpeechLine('gemini', 'chatter', null, 0), pet.buildSpeechLine('gemini', 'chatter', null, 1));
 assert.notEqual(pet.buildSpeechLine('claude', 'interact', null, 0), pet.buildSpeechLine('claude', 'interact', null, 1));
+for (const id of Object.keys(pet.PET_CHARACTERS)) {
+    const line = pet.buildSpeechLine(id, 'running_case', null, 0, {index: 2, total: 4, title: '查询'});
+    assert.match(line, /2\/4.*查询/);
+    assert.doesNotMatch(pet.buildSpeechLine(id, 'running_case', null), /[{}]/);
+}
 assert.equal(pet.PET_CHARACTERS.gemini.derpEyes.left.iris, '#D24491');
 assert.equal(pet.PET_CHARACTERS.gemini.derpEyes.right.iris, '#E09628');
 assert.notEqual(pet.PET_CHARACTERS.gemini.derpEyes.left.iris, pet.PET_CHARACTERS.gemini.derpEyes.right.iris);
@@ -850,10 +917,14 @@ const api = require('./static/pet-animator.js');
         spring = next;
     }
     assert.ok(spring.value > .999);
-    assert.equal(computeTransitionBlend(.22 * .30), 0);
-    assert.ok(Math.abs(computeTransitionBlend(.22 * .525) - .5) < .001);
-    assert.equal(computeTransitionBlend(.22 * .75), 1);
-    assert.ok(computeTransitionBlend(.04, .22, true) > 0);
+    assert.equal(computeTransitionBlend(-.01), 0);
+    assert.equal(computeTransitionBlend(0), 0);
+    assert.ok(Math.abs(computeTransitionBlend(.34 * .525) - .5) < .001);
+    assert.equal(computeTransitionBlend(.34), 1);
+    assert.equal(computeTransitionBlend(0, .34, true), 1);
+    for (let i = 1; i <= 34; i++) {
+        assert.ok(computeTransitionBlend(i / 100) >= computeTransitionBlend((i - 1) / 100));
+    }
     assert.ok(Math.abs(computeDoubleJumpArc(.525, 100) + 14) < 1e-9);
     assert.ok(Math.abs(computeDoubleJumpArc(1.565, 100) + 18) < 1e-9);
     for (const t of [0, .90, 1.00, 2.05, 2.60]) assert.equal(computeDoubleJumpArc(t), 0);
@@ -909,6 +980,7 @@ const api = require('./static/pet-animator.js');
     assert.match(animator.currentSprite().url, /idle\.webp$/);
     assert.ok(animator.rig.scaleY.value < 1);
     animator.advance(.05);
+    animator.advance(.02);
     assert.equal(animator.currentSprite(), animator.blendCanvas);
     const interrupted = animator.rig.scaleY.value;
     animator.setState({pose: 'pass'});
@@ -936,17 +1008,43 @@ const api = require('./static/pet-animator.js');
     assert.ok(animator.rig.tilt.value < 0 && animator.rig.tilt.value > -.28);
 
     animator.setState({pose: 'degraded'});
+    assert.equal(animator.transition.fromPose, 'dragging');
+    assert.equal(animator.transition.toPose, 'degraded');
+    assert.ok(animator.dust.some(({x}) => x < .5) && animator.dust.some(({x}) => x > .5));
     for (let i = 0; i < 65; i++) { animator.advance(1 / 60); animator.draw(); }
     assert.ok(animator.drool.drops.length || animator.drool.ripples.length);
     animator.setState({characterId: 'gemini', pose: 'gemini_levitate'});
     for (let i = 0; i < 35; i++) { animator.advance(1 / 60); animator.draw(); }
     assert.ok(animator.rig.offsetY.value < -0.05);
     assert.ok(animator.rig.shadowScale.value < 0.9);
-    for (const [charId, pose] of [['codex', 'codex_outline'], ['codex', 'codex_slacking'], ['claude', 'claude_clawd'], ['gemini', 'gemini_banana']]) {
+    const art = require('./static/pet-art.js');
+    const actions = Object.values(art.PET_CHARACTERS).flatMap(({id, signatureActions}) =>
+        signatureActions.map(pose => [id, pose]));
+    assert.equal(actions.length, 15);
+    assert.equal(Object.keys(art.PET_SIGNATURE_ACTIONS).length, 15);
+    for (const [charId, pose] of actions) {
+        const action = art.PET_SIGNATURE_ACTIONS[pose];
+        assert.equal(art.resolveSpritePose(pose), action.sprite);
+        assert.equal(art.getPoseMotion(pose), action.motion);
         animator.setState({characterId: charId, pose});
-        animator.advance(1 / 60);
-        animator.draw();
+        assert.equal(animator.transition.toMotion, action.motion);
+        assert.ok(animator.sparks.length > 0 && animator.sparks.length <= 12);
+        for (let i = 0; i < 30; i++) {
+            animator.advance(1 / 60);
+            animator.draw();
+        }
     }
+    animator.setState({pose: 'running', runPhase: 'network'});
+    animator.advance(.05);
+    animator.draw();
+    animator.setState({pose: 'thinking', runPhase: 'case'});
+    animator.setHover(true);
+    animator.advance(.05);
+    animator.draw();
+    assert.equal(animator.hovering, true);
+    animator.setHover(false);
+    for (let i = 0; i < 60; i++) animator.advance(1 / 60);
+    assert.equal(animator.sparks.length, 0);
     animator.setReducedMotion(true);
     animator.advance(.05);
     animator.draw();
@@ -1028,6 +1126,7 @@ let mainOpened = 0, dragOrigin;
 let animationState, animatorStopped, velocity;
 const rectangles = {
     '.pet-stage': {x: 0, y: 248, width: 176, height: 198},
+    '.pet-figure': {x: 0, left: 0, y: 248, top: 248, width: 176, height: 198},
     '.floating-pill': {x: 88, y: 364, width: 268, height: 56},
     '.panel': {x: 106, y: 15, width: 338, height: 326},
     '.disabled-mode': {x: 255, y: 380, width: 180, height: 42},
@@ -1058,10 +1157,12 @@ global.document = Object.assign(new EventTarget(), {
     documentElement: {dataset: {}},
     body: {classList: {toggle() {}}, style: {setProperty() {}}},
 });
+let hover, hoverPointer;
 window.SanityPetAnimator = { PetCanvasAnimator: class {
     setActive() {}
     setState(state) { animationState = state; }
-    setPointer() {}
+    setHover(value) { hover = value; }
+    setPointer(x, y) { hoverPointer = [x, y]; }
     setDragVelocity(x, y) { velocity = [x, y]; }
     destroy() { animatorStopped = true; }
 }};
@@ -1077,8 +1178,8 @@ component.$watch = (key, fn) => watchers.push({key, fn, value: component[key]});
 component.$nextTick = (fn) => queueMicrotask(fn);
 component.$refs = {petCanvas: {}};
 component.$root = {querySelector: (name) => ({
-    getBoundingClientRect: () => name === '.pet-stage' && component.bubbleSide === 'right'
-        ? {...rectangles[name], x: 276} : rectangles[name],
+    getBoundingClientRect: () => component.bubbleSide === 'right' && ['.pet-stage', '.pet-figure'].includes(name)
+        ? {...rectangles[name], x: 276, left: 276} : rectangles[name],
 })};
 component.loadInitialState = () => {};
 const panel = {closest: () => true};
@@ -1143,12 +1244,44 @@ const loseFocus = () => {
     await settle();
     loseFocus();
     await advance(150);
-    assert.equal(component.view, 'chat');
-    await advance(4650);
+    assert.equal(component.view, 'collapsed');
+    assert.equal(component.panelClosing, true);
+    assert.equal(component.busy, true);
+    assert.equal(component.panelView, 'chat');
+    assert.equal(hitRects.at(-1).length, 1);
+    component.setView('chat');
+    assert.equal(component.panelClosing, false);
+    await advance(200);
+    assert.equal(component.panelView, 'chat');
+    assert.equal(component.panelClosing, false);
+    window.dispatchEvent(new Event('sanity:outside-click'));
+    assert.equal(component.view, 'collapsed');
+    assert.equal(component.panelClosing, true);
+    assert.equal(component.busy, true);
+    await advance(4450);
+    assert.equal(component.panelClosing, false);
     assert.equal(component.runPoseAlt, true);
-    await advance(32);
     assert.equal(animationState.pose, 'thinking');
+    component.activeRunId = 'pace';
+    component.handleEvent({event: 'network.progress', run_id: 'pace', payload: {stage: 'compare_exits'}});
+    assert.equal(component.runPhase, 'network');
+    component.handleEvent({event: 'benchmark.case_started', run_id: 'pace', payload: {
+        index: 2, total: 4, title: '多轮查询',
+    }});
+    assert.equal(component.runPhase, 'case');
+    assert.match(component.chatterLine, /2\/4/);
+    assert.match(component.speechLine, /多轮查询|2\/4/);
+    await advance(4800);
+    assert.equal(animationState.pose, 'codex_outline');
+    await advance(11200);
+    assert.ok(component.character.linePools.running_wait.includes(component.chatterLine));
+    component.triggerSignatureInteract();
+    assert.equal(component.mood, 'codex_praise');
+    assert.ok(component.character.linePools.running_wait.includes(component.chatterLine));
+    assert.equal(component.busy, true);
+    component.activeRunId = null;
     component.pending = '';
+    component.setView('chat');
     loseFocus();
     focused = true;
     await advance(150);
@@ -1162,6 +1295,12 @@ const loseFocus = () => {
     loseFocus();
     await advance(150);
     assert.equal(component.view, 'result');
+    window.dispatchEvent(new Event('sanity:outside-click'));
+    assert.equal(component.view, 'result');
+    await advance(350);
+    window.dispatchEvent(new Event('sanity:outside-click'));
+    assert.equal(component.view, 'collapsed');
+    component.showVerdict({ip_composite_score: 92}, 'codex', null);
     await advance(4000);
     loseFocus();
     await advance(150);
@@ -1273,9 +1412,54 @@ const loseFocus = () => {
     component.triggerSignatureInteract();
     await settle();
     assert.ok(component.interactPose && component.chatterLine);
+    const firstInteraction = component.interactPose;
+    component.triggerSignatureInteract();
+    const secondInteraction = component.interactPose;
+    component.triggerSignatureInteract();
+    assert.equal(new Set([firstInteraction, secondInteraction, component.interactPose]).size, 3);
+    assert.equal(component.interactAction.id, firstInteraction);
     await advance(4300);
     assert.equal(component.interactPose, null);
     assert.equal(component.chatterLine, '');
+
+    focused = false;
+    const nativeHover = (detail) => window.dispatchEvent(Object.assign(new Event('sanity:native-hover'), {detail}));
+    const hoverX = (component.bubbleSide === 'right' ? 276 : 0) + 44;
+    const head = {active: true, x: hoverX, y: 297.5};
+    nativeHover(head);
+    assert.equal(component.lastActiveAt, Date.now());
+    assert.equal(hover, true);
+    assert.deepEqual(hoverPointer, [-0.5, -0.5]);
+    await advance(420);
+    assert.equal(component.patCombo, 1);
+    nativeHover({...head, y: 247});
+    assert.equal(hover, false);
+    assert.deepEqual(hoverPointer, [0, 0]);
+    await advance(1600);
+    nativeHover(head);
+    await advance(420);
+    assert.equal(component.patCombo, 2);
+    assert.ok(component.character.linePools.pat_combo.includes(component.chatterLine));
+    nativeHover({active: false});
+    await advance(12000);
+    assert.equal(component.patCombo, 0);
+
+    component.edgeState = 'clinging';
+    nativeHover(head);
+    assert.equal(component.edgePeeking, true);
+    nativeHover({active: false});
+    assert.equal(component.edgePeeking, false);
+    component.edgeState = 'none';
+
+    bounds.x = 200;
+    component.pointerDown({...pointerEvent, timeStamp: tick});
+    component.pointerMove({...pointerEvent, screenX: 600, timeStamp: tick + 300});
+    nativeHover(head);
+    assert.equal(hover, false);
+    component.pointerUp(pointerEvent);
+    await settle();
+    assert.equal(component.dragging, false);
+    assert.ok(component.character.linePools.drag_drop.includes(component.chatterLine));
     component.setView('result');
     await settle();
     component.applyConfig({companion_mode: 'floating'});

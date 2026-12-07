@@ -154,6 +154,7 @@ class JSONLCLIRunner(BaseAgentRunner):
         cancel_event: asyncio.Event | None = None, on_event: EventCallback | None = None,
         image_paths: list[Path] | None = None,
         idle_timeout_sec: float | None = None,
+        active_grace_sec: float = 0.0,
     ) -> CodexTurnOutput:
         from probe.codex_models import MODEL_ID_PATTERN, REASONING_EFFORT_PATTERN
         from probe.codex_runner import CodexTurnOutput, SandboxContext, run_cli_turn
@@ -193,6 +194,7 @@ class JSONLCLIRunner(BaseAgentRunner):
                 cli.binary, args, wire_prompt, sandbox_dir.resolve(strict=True), result,
                 started, timeout_sec, cancel_event, on_event, self.consume_event, secrets=self._secrets(),
                 idle_timeout_sec=None if custom_stream else idle_timeout_sec,
+                active_grace_sec=active_grace_sec,
                 proxy_override=self.proxy_override, normalize_event=self.normalize_event,
             )
         await self.complete_output(cli.supported_flags, output, on_event)

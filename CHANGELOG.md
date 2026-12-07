@@ -10,9 +10,9 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.3.1`（桌宠降智立绘萌系螺旋眼 `@_@` + Codex 坐地瘫坐姿 + 纤细水晶口水精修）
+  - 最新 Tag：`v3.3.2`（桌面伴侣双向弹出/回收动画、评测中外部点击关闭、macOS 失焦原生悬停响应、15 套专属待机/测评待机模式与 AGY 活跃流式宽限续期）
 - **验证基线**：
-  - `pytest -q`：**639 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**645 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -62,7 +62,28 @@
 
 ## 3. 版本更新记录（Changelog）
 
-### `v3.3.1` — 2026-12-07（桌宠降智原画与口水特效精修）
+### `v3.3.2` — 2026-12-07（桌面伴侣失焦悬停、双向动效、测评待机与 AGY 活跃流式续期）
+- **修复桌宠评测中点击外部无法关闭对话框**（`static/companion.js`、`core/desktop_shell.py`）：
+  - 移除 `onWindowBlur()` 中的 `!this.busy` 阻断；并在 macOS 无边框穿透伴侣窗注册原生 `NSEvent.addGlobalMonitorForEventsMatchingMask_handler_` 全局外部点击监听（`sanity:outside-click`，退出或隐藏时自动注销），在评测运行中点击桌面或其他应用即可立即收回气泡，评测继续在后台执行。
+- **修复 macOS 非焦点 / 后台应用状态鼠标移至桌宠无反应**（`core/desktop_shell.py`、`static/companion.js`、`tests/test_companion.py`）：
+  - 在 `_start_macos_click_through()` 开启 `setAcceptsMouseMovedEvents_(True)` 并缓存 `browser.webview`；复用 30Hz 原生 `NSTimer` 以纯 `AppKit`（`NSWindow.windowNumberAtPoint_belowWindowWithWindowNumber_` + `windowNumbersWithOptions_`，零 `Quartz` 新依赖）排除上层窗口遮挡，通过去重（`<0.75px` 节流）且非阻塞的 `WKWebView.evaluateJavaScript_completionHandler_` 派发 `sanity:native-hover`（隐藏或离开自动清态）。
+  - 前端抽取共享 `updatePetHover()` 统一接入 `sanity:native-hover`，使失焦状态下移入桌宠同样流畅触发微关注、头部视差跟随、420ms 摸头与连击 `pat_combo` 及趴墙探头，并在拖拽期间自动忽略。
+- **对话框双向弹出 / 回收动画**（`static/companion.html`、`static/companion.css`、`static/companion.js`）：
+  - 新增 `panelView` + `panelClosing` 状态与左右镜像弹簧弹出（`230ms`）及平滑缩回嘴边动画（`180ms`，收起瞬间释放点击热区并设 `:inert`，零误拦截；自动兼容 `prefers-reduced-motion`）；同步为 `.pet-chatter` 迷你气泡加入进退场过渡。
+- **更连贯的形态切换物理过渡与悬停微关注**（`static/pet-animator.js`）：
+  - 形态过渡时长升级至 `0.34s`，新增姿态感知的蓄力/回弹/落地尘土与轻量过渡粒子桥接（`sparks`），以及鼠标悬停靠近的微前倾与发丝微颤效果。
+- **15 套专属待机动画、更多互动方式与全新「测评待机模式」**（`static/pet-art.js`、`static/pet-animator.js`、`static/companion.js`、`static/app.js`）：
+  - 三角色专属动作扩展至 15 套（新增 Codex 端咖啡续命 / 一本正经讲 PPT、Gemini 魔术星辰烟花 / 反重力转圈、Claude 优雅品茶静心 / 举起 Clawd 助威，均配手绘 Canvas 道具与律动）。
+  - 新增连击摸头（`pat_combo`）、拖拽甩动落地吐槽（`drag_drop`）、气泡底栏多彩蛋轮换与评测中右键/按钮「打气加油」。
+  - 新增分阶段「测评待机模式」：评测中按网络探测（青蓝雷达扫描弧）与逐题演算动态轮换角色专属工作动作，并在气泡收起时自动弹出题目进度与长耗时鼓励碎碎念。
+- **修复 AGY（`gemini-4-neon`）末题反复超时**（`suites/builtin/gemini_suite.yaml`、`probe/codex_runner.py`、`probe/runners/base.py`、`probe/benchmark.py`）：
+  - 提升 `gemini-iterative-dag-engine`（`110s -> 150s`）与 `gemini-two-turn-query-patch`（`110s -> 180s`）基础预算并精简多余命令行自测提示；
+  - 新增 `run_cli_turn(..., active_grace_sec)` 活跃流式输出宽限续期（`min(120s, per_turn * 0.5)`，并免扣续期耗时对后续轮次预算的挤占）：高速流式生成的健康模型不再被中途截断，静默假死仍按原阈值及时超时。
+- **测试验证**：全量 `pytest -q` **645 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**。
+
+---
+
+### `v3.3.1` — 2026-12-07（commit `3a00d91` · 桌宠降智原画与口水特效精修）
 - **原生萌系螺旋眼 `@_@` 立绘**：移除覆盖在刘海上的夸张矢量白眼叠加，改为在三张 `degraded.webp` 眼眶内部绘制与 CrossPet 原画同款的柔和发光白螺旋彩瞳（完整保留刘海与睫毛自然压盖，Gemini 保留左粉＋右金异色瞳螺旋眼，全像素 384×384 RGBA 且零 `#FF0000`）。
 - **Codex 酱「瘫坐在地上」姿态重塑**：去掉行李箱与二郎腿，基于原画无接缝重塑为八字小靴子摊坐地上、白发与龙尾摊地、螺旋眼配发呆小张嘴 `"o"` 姿态，并新增 `degradedMouth: { x: 42.4, y: 56.8 }` 精准对齐坐姿口水与眩晕星芒高度（不影响站立打哈欠）。
 - **纤细水晶口水与柔和灵魂特效**：收敛过粗过实的亮蓝口水为纤细半透明水晶细丝、高光小水滴与轻柔水洼（Canvas 与 SVG 降级同步精修）。
@@ -370,10 +391,10 @@
 ```bash
 PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3
 
-# 1. 全量单元测试（当前基线：468 passed）
+# 1. 全量单元测试（当前基线：645 passed）
 $PY -m pytest -q
 
-# 2. 打包前检查（当前基线：6/6 PASS）
+# 2. 打包前检查（当前基线：11/11 PASS）
 $PY scripts/build_app.py --check
 
 # 3. 重打 macOS App、安装到 /Applications 并生成发布 ZIP

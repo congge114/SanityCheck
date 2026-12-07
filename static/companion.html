@@ -18,7 +18,8 @@
       @keydown.escape.window="collapse(true)"
       @pointerdown.window="backdropPointerDown($event)">
     <div class="pet-chatter" x-show="mode === 'pet' && view === 'collapsed' && chatterLine && edgeState !== 'clinging'"
-         aria-live="polite" x-text="chatterLine"></div>
+         x-transition:enter="chatter-enter" x-transition:leave="chatter-leave"
+         aria-live="polite" x-text="chatterLine || outgoingChatterLine"></div>
 
     <button type="button" class="pet-stage" x-show="mode === 'pet'" aria-label="桌宠快捷面板"
             :style="{ '--pet-width': Math.round(176 * petScale) + 'px', '--pet-height': Math.round(198 * petScale) + 'px' }"
@@ -55,8 +56,9 @@
         </div>
     </template>
 
-    <section class="panel" id="companion-panel" x-show="view !== 'collapsed' && mode !== 'off'"
-             :class="mode === 'pet' ? 'pet-bubble' : 'floating-card'"
+    <section class="panel" id="companion-panel" x-show="(view !== 'collapsed' || panelClosing) && mode !== 'off'"
+             :class="[mode === 'pet' ? 'pet-bubble' : 'floating-card', { 'is-closing': panelClosing }]"
+             :aria-hidden="panelClosing ? 'true' : null" :inert="panelClosing"
              :aria-label="mode === 'pet' ? '桌宠对话' : '悬浮窗控制'" aria-keyshortcuts="Escape"
              @animationend="queueHitRects()"
              @pointerdown="panelActivity()" @input="panelActivity()"
@@ -79,7 +81,7 @@
 
             <p class="speech" x-show="mode === 'pet'" x-text="speechLine" aria-live="polite"></p>
 
-            <section class="verdict" x-show="view === 'result' && lastVerdict" :data-result="lastVerdict?.mood">
+            <section class="verdict" x-show="panelView === 'result' && lastVerdict" :data-result="lastVerdict?.mood">
                 <div class="verdict-metrics">
                     <strong class="score" x-text="formatScore(lastVerdict?.score)"></strong>
                     <span class="grade" x-show="lastVerdict?.grade" x-text="lastVerdict?.grade"></span>
@@ -94,7 +96,7 @@
                 </div>
             </section>
 
-            <form class="launch-form" x-show="view === 'chat'" @submit.prevent="startRun()">
+            <form class="launch-form" x-show="panelView === 'chat'" @submit.prevent="startRun()">
                 <fieldset class="agent-field" :disabled="busy" aria-label="评测软件">
                     <div class="segmented-row agent-options">
                         <template x-for="option in agents" :key="option.id">
@@ -158,9 +160,9 @@
                                 @click="choosePet(id)"></button>
                     </template>
                 </div>
-                <button type="button" class="compact interact-btn" x-show="mode === 'pet' && !busy && character.interactAction"
+                <button type="button" class="compact interact-btn" x-show="mode === 'pet' && interactAction"
                         @click="triggerSignatureInteract()"
-                        x-text="(character.interactAction?.icon ?? '✨') + ' ' + (character.interactAction?.label ?? '互动')"></button>
+                        x-text="busy ? '✨ 打气加油' : interactAction.icon + ' ' + interactAction.label"></button>
                 <button type="button" class="quit compact" x-show="desktopMode" @click="quitApp()"
                         x-text="confirmQuit ? '确认退出？' : '退出'"></button>
             </footer>

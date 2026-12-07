@@ -233,7 +233,7 @@ cases:
   title: 无递归增量计算图
   category: algorithm
   sandbox_mode: workspace-write
-  timeout_sec: 110
+  timeout_sec: 150
   generator:
     kind: dag_params_v1
   prompt: '在 dag_engine.py 实现 ReactiveGraph 和 CycleError。接口：
@@ -325,12 +325,12 @@ cases:
   title: 两轮查询引擎演化
   category: multi_turn
   sandbox_mode: workspace-write
-  timeout_sec: 110
+  timeout_sec: 180
   prompt: 只修改 expr_eval.py，按 CONTRACT.txt 实现 filter_records(records, expr)。使用纯迭代解析并真实短路，禁止 eval、exec、递归、global、nonlocal。不得修改
-    CONTRACT.txt。输入记录均为合法 dict，按 Python 原生 ==、!=、<、> 比较已解析的 JSON 字面量即可；字面量直接用 json.loads 解析，无需手写 RFC 8259 校验；保持实现简洁并尽快完成修改。
+    CONTRACT.txt。输入记录均为合法 dict，按 Python 原生 ==、!=、<、> 比较已解析的 JSON 字面量即可；字面量直接用 json.loads 解析，无需手写 RFC 8259 校验；保持实现简洁并尽快完成修改。直接编辑 expr_eval.py，无需运行命令行自测或做冗长重复检查。
   follow_up_turns:
   - 增量支持前缀 NOT（优先于 AND，可链式）和 字段 IN [JSON 字面量, ...]（支持空集合）；保持真实短路、至少支持 600 层括号嵌套，兼容第一轮全部约束，只修改 expr_eval.py。最终只回复
-    JSON {"status":"verified"}。字面量与数组元素继续复用 json.loads 解析，保持实现简洁。
+    JSON {"status":"verified"}。字面量与数组元素继续复用 json.loads 解析，保持实现简洁。直接增量修改 expr_eval.py，无需运行命令行测试。
   fixtures:
   - path: CONTRACT.txt
     content: filter_records(records, expr) 返回匹配记录列表，保持输入顺序。原子条件是 ASCII 字段名 + ==、!=、<、> + JSON 字面量（数字、双引号字符串、布尔、null）；支持大写

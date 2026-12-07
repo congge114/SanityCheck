@@ -171,15 +171,15 @@ class BenchmarkEngine:
         self.idle_timeout_sec = idle_timeout_sec
         try:
             parameters = inspect.signature(codex_runner.execute_turn).parameters.values()
-            self._supports_idle_timeout = any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                or (param.name == "idle_timeout_sec" and param.kind in {
-                    inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                })
-                for param in parameters
-            )
+            accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters)
+            keyword_parameters = {
+                param.name for param in parameters
+                if param.kind in {inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+            }
+            self._supports_idle_timeout = accepts_kwargs or "idle_timeout_sec" in keyword_parameters
+            self._supports_active_grace = accepts_kwargs or "active_grace_sec" in keyword_parameters
         except (TypeError, ValueError):
-            self._supports_idle_timeout = False
+            self._supports_idle_timeout = self._supports_active_grace = False
 
     async def run_suite(
         self, suite: BenchmarkSuite, run_id: str, codex_model: str | None = None,
@@ -270,6 +270,10 @@ class BenchmarkEngine:
             idle_timeout = _automatic_idle_timeout(per_turn, budget_effort)
         if self._supports_idle_timeout and idle_timeout is not None and idle_timeout > 0:
             options["idle_timeout_sec"] = idle_timeout
+        active_grace = 0.0
+        if self._supports_active_grace and per_turn >= 60.0:
+            active_grace = min(120.0, per_turn * 0.5)
+            options["active_grace_sec"] = active_grace
         retry_limit = self.max_stall_retries if case.timeout_sec >= 30 or self.idle_timeout_sec is not None else 0
         retry_backoff = 3.0 if self.idle_timeout_sec is None else min(3.0, max(0.0, self.idle_timeout_sec))
         secret_pattern: re.Pattern[str] | None = None
@@ -324,7 +328,8 @@ class BenchmarkEngine:
                     if turn > 1 and not result.codex_thread_id:
                         result.error_message = "Codex did not report a thread ID for follow-up"
                         return False
-                    turn_budget = min(per_turn, llm_deadline - perf_counter())
+                    turn_started = perf_counter()
+                    turn_budget = min(per_turn, llm_deadline - turn_started)
                     if turn_budget <= 0:
                         await mark_model_timeout()
                         return False
@@ -359,6 +364,10 @@ class BenchmarkEngine:
                     except TimeoutError:
                         await mark_model_timeout()
                         return False
+                    if active_grace and output.saw_stream_activity:
+                        # Only spent grace is exempt from the shared budget for subsequent turns.
+                        overrun = perf_counter() - turn_started - turn_budget
+                        llm_deadline += min(active_grace, max(0.0, overrun))
                     result.codex_thread_id = output.thread_id or result.codex_thread_id
                     if (attempt < retry_limit and turn == 1 and output.timed_out and not output.cancelled
                             and not output.saw_stream_activity and output.input_tokens == 0
@@ -447,7 +456,8 @@ class BenchmarkEngine:
         try:
             done, _ = await asyncio.wait(
                 {task, cancel} if cancel is not None else {task},
-                timeout=llm_budget + validation_grace + retry_limit * (per_turn + retry_backoff),
+                timeout=llm_budget + active_grace * total_turns + validation_grace
+                + retry_limit * (per_turn + retry_backoff),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if task in done:

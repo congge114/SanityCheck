@@ -16,6 +16,7 @@
     const nearestSide = ({ x, width, screen_width }) => x + width / 2 < screen_width / 2 ? "left" : "right";
     const wallX = (side, { screen_width, width }) => side === "left" ? 0 : Math.max(0, screen_width - width);
     const petScales = { sm: .85, md: 1, lg: 1.18 };
+    const cheerPoses = { codex: "codex_praise", gemini: "gemini_magic", claude: "claude_clawd_cheer" };
     const commonEfforts = ["low", "medium", "high", "xhigh"];
     const stages = {
         detect_routing: "正在检测网络路由…", probe_ip_and_gateways: "正在探测 IP 和网关…",
@@ -49,12 +50,13 @@
         Alpine.data("sanityCompanion", () => {
             let socket, reconnectTimer, clock, speakTimer, quitTimer, dragFrame;
             let idleActionTimer, runPoseTimer, patHoverTimer, patTimer, chatterTimer, interactTimer;
+            let panelCloseTimer, runChatterTimer, patComboTimer;
             let edgeTimer, peekTimer, peekEndTimer, autoCollapseTimer, blurTimer, walkFrame, wakeFrame, resolveWakeFrame;
-            let walkEpoch = 0, lastClickAt = -Infinity, lastIdlePick = null, interactIndex = 0;
+            let walkEpoch = 0, lastClickAt = -Infinity, lastIdlePick = null;
             let animator, hitObserver, hitRoot, lastHitRects;
             let hitQueued = false, hitSending = false, pendingHitRects;
-            let patReadyAt = 0, headHover = false, peekHeld = false;
-            let selectGuardUntil = 0, verdictGraceUntil = 0;
+            let patReadyAt = 0, headHover = false, peekHeld = false, petHovered = false;
+            let selectGuardUntil = 0, verdictGraceUntil = 0, verdictOpenedAt = -Infinity;
             let previewPosition, previewSize = previewDimensions("pet", 1);
             let previewScreen = [window.innerWidth, window.innerHeight];
             let pointer = null;
@@ -68,7 +70,7 @@
 
             return {
                 agents, tiers, characters: art.PET_CHARACTERS,
-                config: {}, view: "collapsed", desktopMode: false, companionVisible: false,
+                config: {}, view: "collapsed", panelView: "collapsed", panelClosing: false, desktopMode: false, companionVisible: false,
                 agent: "codex", modelChoice: "", manualModel: "", currentModel: "", models: [],
                 vendors: [], detectedVendor: null, agentCapabilities: {}, loadingModels: true,
                 tier: "standard", effort: "",
@@ -77,8 +79,9 @@
                 progressLabel: "", caseIndex: 0, caseTotal: 0, caseDone: 0,
                 lastVerdict: null, lastTitle: "", reaction: 0, actionError: "",
                 speaking: false, dragging: false, confirmQuit: false,
-                idleAction: null, runPoseAlt: false, patting: false,
-                interactPose: null, interactSpeech: "", chatterLine: "", speechSeed: 0,
+                idleAction: null, runPoseAlt: false, runPhase: "idle", runPoseStep: 0, runCaseContext: null,
+                patting: false, patCombo: 0, lastPatAt: -Infinity, interactIndex: 0,
+                interactPose: null, interactSpeech: "", chatterLine: "", outgoingChatterLine: "", speechSeed: 0,
                 edgeState: "none", edgeSide: null, edgePeeking: false, walkFacing: null,
                 bubbleSide: "right", lastActiveAt: Date.now(), waking: false,
 
@@ -97,6 +100,8 @@
                         this.syncWindowSize();
                     });
                     window.addEventListener("blur", this._blurListener = () => this.onWindowBlur());
+                    window.addEventListener("sanity:outside-click", this._outsideClickListener = () => this.onOutsideClick());
+                    window.addEventListener("sanity:native-hover", this._nativeHoverListener = (event) => this.onNativeHover(event?.detail));
                     window.addEventListener("focus", this._focusListener = () => this.refreshNativeTransparency());
                     this._selectListener = ({ target }) => {
                         if (target.closest?.(".panel select")) selectGuardUntil = Date.now() + 700;
@@ -110,7 +115,11 @@
                         if (eligible) return;
                         this.clearPat();
                     });
-                    this.$watch("busy", () => {
+                    this.$watch("characterId", () => { this.interactIndex = 0; });
+                    this.$watch("busy", (busy) => {
+                        if (!busy) this.setRunPhase("idle");
+                        this.interactPose = null;
+                        this.interactSpeech = "";
                         this.scheduleRunPose();
                         this.panelActivity();
                     });
@@ -160,7 +169,7 @@
                     stopped = true;
                     for (const timer of [reconnectTimer, speakTimer, quitTimer, idleActionTimer,
                         patHoverTimer, patTimer, chatterTimer, interactTimer, edgeTimer, peekTimer, peekEndTimer,
-                        autoCollapseTimer, blurTimer]) clearTimeout(timer);
+                        autoCollapseTimer, blurTimer, panelCloseTimer, runChatterTimer, patComboTimer]) clearTimeout(timer);
                     clearInterval(clock);
                     clearInterval(runPoseTimer);
                     for (const frame of [dragFrame, walkFrame, wakeFrame]) cancelAnimationFrame(frame);
@@ -174,6 +183,8 @@
                     window.removeEventListener("pagehide", this._pageListener);
                     window.removeEventListener("resize", this._resizeListener);
                     window.removeEventListener("blur", this._blurListener);
+                    window.removeEventListener("sanity:outside-click", this._outsideClickListener);
+                    window.removeEventListener("sanity:native-hover", this._nativeHoverListener);
                     window.removeEventListener("focus", this._focusListener);
                     document.removeEventListener("focusin", this._selectListener, true);
                     document.removeEventListener("mousedown", this._selectListener, true);
@@ -190,10 +201,16 @@
                     return art.resolvePetCharacter(this.config, (!this.busy && this.view === "chat" ? null : this.activeAgent) || this.agent);
                 },
                 get character() { return this.characters[this.characterId]; },
+                get interactAction() { return this.character.interactActions[this.interactIndex]; },
                 get busy() { return Boolean(this.activeRunId || this.pending); },
                 get mood() {
                     if (this.dragging) return "dragging";
-                    if (this.busy) return this.runPoseAlt ? "thinking" : "running";
+                    if (this.busy) {
+                        if (this.interactPose) return this.interactPose;
+                        if (this.runPhase === "network") return this.runPoseAlt ? "thinking" : "running";
+                        const actions = this.character.runActions;
+                        return actions[this.runPoseStep % actions.length];
+                    }
                     if (this.edgeState === "clinging") return `edge_${this.edgeSide}${this.edgePeeking ? "_peek" : ""}`;
                     if (this.edgeState === "walking") return "walk";
                     if (this.interactPose) return this.interactPose;
@@ -203,7 +220,7 @@
                 },
                 get animationKey() {
                     return [this.characterId, this.mood, this.edgeSide, this.walkFacing, this.speaking,
-                        this.mode, this.desktopMode, this.companionVisible].join(":");
+                        this.mode, this.desktopMode, this.companionVisible, this.bubbleSide, this.runPhase, this.patCombo].join(":");
                 },
                 get hitLayoutKey() {
                     return [this.mode, this.view, this.edgeState, this.bubbleSide, this.petScale].join(":");
@@ -214,9 +231,10 @@
                 },
                 get idleActionEligible() { return this.canPlayIdle && !this.lastVerdict; },
                 get speechLine() {
-                    if (this.interactSpeech && this.view === "chat" && !this.busy) return this.interactSpeech;
-                    const mood = this.busy ? "running" : this.view === "result" ? this.lastVerdict?.mood : "greeting";
-                    return art.buildSpeechLine(this.characterId, mood, this.lastVerdict, this.speechSeed);
+                    if (this.interactSpeech) return this.interactSpeech;
+                    const runningMood = { network: "running_network", case: "running_case" }[this.runPhase] ?? "running";
+                    const mood = this.busy ? runningMood : this.panelView === "result" ? this.lastVerdict?.mood : "greeting";
+                    return art.buildSpeechLine(this.characterId, mood, this.lastVerdict, this.speechSeed, this.runCaseContext);
                 },
                 get statusState() { return this.busy ? "running" : this.lastVerdict?.mood ?? "idle"; },
                 get statusText() {
@@ -257,7 +275,8 @@
                     animator.setState({
                         characterId: this.characterId, pose: this.mood, motion: art.getPoseMotion(this.mood),
                         edgeSide: this.edgeState === "clinging" ? this.edgeSide : null,
-                        walkFacing: this.walkFacing, speaking: this.speaking,
+                        walkFacing: this.walkFacing, speaking: this.speaking, runPhase: this.runPhase,
+                        bubbleSide: this.bubbleSide, patCombo: this.patCombo,
                     });
                 },
                 queueHitRects() {
@@ -307,34 +326,34 @@
                         hitSending = false;
                     }
                 },
-                showChatter(kind = "chatter", durationMs = 4200) {
+                showChatter(kind = "chatter", durationMs = 4200, context = null, seed = null) {
                     if (stopped || this.mode !== "pet" || this.view !== "collapsed" || this.edgeState === "clinging") return;
-                    this.speechSeed++;
-                    this.chatterLine = art.buildSpeechLine(this.characterId, kind, this.lastVerdict, this.speechSeed);
+                    this.chatterLine = art.buildSpeechLine(this.characterId, kind, this.lastVerdict, seed ?? ++this.speechSeed, context);
                     clearTimeout(chatterTimer);
-                    chatterTimer = setTimeout(() => { this.chatterLine = ""; }, durationMs);
+                    chatterTimer = setTimeout(() => this.clearChatter(), durationMs);
                 },
                 clearChatter() {
                     clearTimeout(chatterTimer);
+                    if (this.chatterLine) this.outgoingChatterLine = this.chatterLine;
                     this.chatterLine = "";
                 },
                 triggerSignatureInteract() {
-                    if (stopped || this.mode !== "pet" || this.busy) return;
+                    if (stopped || this.mode !== "pet") return;
                     if (this.edgeState !== "none") this.leaveEdgeCling();
                     this.touchActivity();
-                    const actions = this.character.signatureActions?.length ? this.character.signatureActions : [this.character.interactAction?.id ?? "pat"];
-                    const pose = actions[interactIndex++ % actions.length];
-                    this.speechSeed++;
-                    const line = art.buildSpeechLine(this.characterId, "interact", this.lastVerdict, this.speechSeed);
-                    this.interactPose = pose;
+                    const kind = this.busy ? "running_wait" : "interact";
+                    const seed = this.busy ? ++this.speechSeed : this.interactIndex;
+                    if (this.busy) {
+                        this.interactPose = cheerPoses[this.characterId];
+                    } else {
+                        this.interactPose = this.interactAction.id;
+                        this.interactIndex = (this.interactIndex + 1) % this.character.interactActions.length;
+                    }
                     this.speak();
-                    if (this.view === "chat") {
-                        this.interactSpeech = line;
+                    if (this.view === "collapsed") this.showChatter(kind, 4200, null, seed);
+                    else {
+                        this.interactSpeech = art.buildSpeechLine(this.characterId, kind, this.lastVerdict, seed);
                         this.panelActivity();
-                    } else if (this.view === "collapsed") {
-                        this.chatterLine = line;
-                        clearTimeout(chatterTimer);
-                        chatterTimer = setTimeout(() => { this.chatterLine = ""; }, 4200);
                     }
                     clearTimeout(interactTimer);
                     interactTimer = setTimeout(() => {
@@ -375,19 +394,72 @@
                 scheduleRunPose() {
                     clearInterval(runPoseTimer);
                     this.runPoseAlt = false;
+                    this.runPoseStep = 0;
                     if (this.busy && !stopped) {
-                        runPoseTimer = setInterval(() => { this.runPoseAlt = !this.runPoseAlt; }, 4800);
+                        runPoseTimer = setInterval(() => {
+                            this.runPoseStep++;
+                            this.runPoseAlt = !this.runPoseAlt;
+                        }, 4800);
                     }
                 },
+                setRunPhase(phase) {
+                    clearTimeout(runChatterTimer);
+                    this.runPhase = phase;
+                    this.runCaseContext = null;
+                },
+                scheduleRunChatter(delay = 16000) {
+                    clearTimeout(runChatterTimer);
+                    runChatterTimer = setTimeout(() => {
+                        if (stopped || !this.busy || !this.runCaseContext) return;
+                        if (!this.dragging) this.showChatter("running_wait");
+                        this.scheduleRunChatter(randomDelay(18000, 24000));
+                    }, delay);
+                },
                 petPointerEnter(event) {
-                    this.touchActivity();
+                    if (event.pointerType !== "mouse" || pointer) return;
+                    if (!petHovered) {
+                        petHovered = true;
+                        this.touchActivity();
+                    }
                     this.petHoverMove(event);
                 },
                 petHoverMove(event) {
                     if (event.pointerType !== "mouse" || pointer) return;
                     const bounds = event.currentTarget.getBoundingClientRect();
-                    const x = (event.clientX - bounds.left) / bounds.width;
-                    const y = (event.clientY - bounds.top) / bounds.height;
+                    if (!(bounds.width > 0 && bounds.height > 0)) return;
+                    petHovered = true;
+                    this.updatePetHover(event.clientX, event.clientY, bounds);
+                },
+                onNativeHover(detail) {
+                    if (stopped) return;
+                    if (!detail?.active || this.mode !== "pet") {
+                        if (petHovered) this.petPointerLeave();
+                        return;
+                    }
+                    if (pointer) return;
+                    const bounds = this.$root?.querySelector?.(".pet-figure")?.getBoundingClientRect?.();
+                    const { x, y } = detail;
+                    const left = bounds?.left ?? bounds?.x ?? 0;
+                    const top = bounds?.top ?? bounds?.y ?? 0;
+                    const right = bounds?.right ?? left + bounds?.width;
+                    const bottom = bounds?.bottom ?? top + bounds?.height;
+                    if (!(bounds?.width > 0 && bounds?.height > 0 && Number.isFinite(x) && Number.isFinite(y)
+                        && x >= left && x <= right && y >= top && y <= bottom)) {
+                        if (petHovered) this.petPointerLeave();
+                        return;
+                    }
+                    if (!petHovered) {
+                        petHovered = true;
+                        this.touchActivity();
+                    }
+                    this.updatePetHover(x, y, bounds);
+                },
+                updatePetHover(clientX, clientY, bounds) {
+                    const left = bounds.left ?? bounds.x ?? 0;
+                    const top = bounds.top ?? bounds.y ?? 0;
+                    const x = Math.min(1, Math.max(0, (clientX - left) / bounds.width));
+                    const y = Math.min(1, Math.max(0, (clientY - top) / bounds.height));
+                    animator?.setHover?.(true);
                     animator?.setPointer(x * 2 - 1, y * 2 - 1);
                     if (this.edgeState === "clinging") {
                         if (!peekHeld) {
@@ -408,13 +480,20 @@
                     patHoverTimer = setTimeout(() => {
                         if (!headHover || pointer || !this.canPlayIdle) return;
                         this.patting = true;
-                        this.showChatter("pat", 2800);
-                        patReadyAt = Date.now() + 5000;
+                        const now = Date.now();
+                        this.patCombo = now - this.lastPatAt < 12000 ? this.patCombo + 1 : 1;
+                        this.lastPatAt = now;
+                        clearTimeout(patComboTimer);
+                        patComboTimer = setTimeout(() => { this.patCombo = 0; }, 12000);
+                        this.showChatter(this.patCombo > 1 ? "pat_combo" : "pat", 2800);
+                        patReadyAt = now + 1600;
                         clearTimeout(patTimer);
                         patTimer = setTimeout(() => { this.patting = false; }, 1600);
                     }, 420);
                 },
                 petPointerLeave() {
+                    petHovered = false;
+                    animator?.setHover?.(false);
                     animator?.setPointer(0, 0);
                     headHover = false;
                     clearTimeout(patHoverTimer);
@@ -438,11 +517,16 @@
                     clearTimeout(blurTimer);
                     blurTimer = setTimeout(() => {
                         const now = Date.now();
-                        if (!document.hasFocus() && this.view !== "collapsed" && !this.busy && !this.dragging &&
+                        if (!document.hasFocus() && this.view !== "collapsed" && !this.dragging &&
                             now >= selectGuardUntil && now >= verdictGraceUntil && document.activeElement?.tagName !== "SELECT") {
                             this.collapse();
                         }
                     }, 150);
+                },
+                onOutsideClick() {
+                    const now = Date.now();
+                    if (this.view !== "collapsed" && !this.dragging &&
+                        now >= selectGuardUntil && now - verdictOpenedAt >= 500) this.collapse();
                 },
                 panelActivity() {
                     this.touchActivity();
@@ -468,7 +552,7 @@
                     this.applyTheme();
                     if (this.config.pet_character !== previous.pet_character) {
                         lastIdlePick = null;
-                        interactIndex = 0;
+                        this.interactIndex = 0;
                         this.interactPose = null;
                         this.interactSpeech = "";
                         this.clearChatter();
@@ -480,7 +564,7 @@
                     }
                     if (this.mode === "off") {
                         this.companionVisible = false;
-                        this.collapse();
+                        this.setView("collapsed");
                     }
                     if (firstLoad || this.mode !== previous.companion_mode || this.config.pet_size !== previous.pet_size) {
                         this.syncWindowSize();
@@ -572,7 +656,18 @@
                 setView(view) {
                     if (stopped) return;
                     const opening = view !== "collapsed" && this.view !== view;
+                    const closing = view === "collapsed" && this.view !== "collapsed";
                     this.view = view;
+                    if (view !== "collapsed" || closing || this.mode === "off") {
+                        clearTimeout(panelCloseTimer);
+                        this.panelClosing = closing && !reducedMotion.matches && this.mode !== "off";
+                        if (this.panelClosing) {
+                            panelCloseTimer = setTimeout(() => {
+                                this.panelClosing = false;
+                                this.panelView = "collapsed";
+                            }, 190);
+                        } else this.panelView = view;
+                    }
                     this.confirmQuit = false;
                     clearTimeout(quitTimer);
                     if (opening) {
@@ -836,6 +931,7 @@
                         id: event.pointerId, x: event.screenX, y: event.screenY, dx: 0, dy: 0,
                         lastX: event.screenX, lastY: event.screenY, lastTime: event.timeStamp,
                         ready: null, motion: null, framePending: false, version: 0,
+                        maxDistance: 0, peakSpeed: 0,
                     };
                     if (this.edgeState === "walking") this.leaveEdgeCling();
                     this.clearPat();
@@ -849,6 +945,8 @@
                     const dt = Math.max(8, event.timeStamp - drag.lastTime) / 1000;
                     const vx = (event.screenX - drag.lastX) / dt;
                     const vy = (event.screenY - drag.lastY) / dt;
+                    drag.maxDistance = Math.max(drag.maxDistance, Math.hypot(drag.dx, drag.dy));
+                    drag.peakSpeed = Math.max(drag.peakSpeed, Math.hypot(vx, vy));
                     drag.lastX = event.screenX;
                     drag.lastY = event.screenY;
                     drag.lastTime = event.timeStamp;
@@ -915,11 +1013,16 @@
                         if (stopped || pointer?.ready) return;
                         this.dragging = false;
                         this.touchActivity();
-                        if (!this.edgeClingEnabled || pointer || !this.canPlayIdle || snapEpoch !== walkEpoch) return;
-                        const bounds = await this.getCompanionBounds();
-                        if (stopped || !this.edgeClingEnabled || pointer || !bounds?.ok || !this.canPlayIdle || snapEpoch !== walkEpoch) return;
-                        if (bounds.x <= 20) await this.enterEdgeCling("left", bounds.y);
-                        else if (bounds.x >= wallX("right", bounds) - 20) await this.enterEdgeCling("right", bounds.y);
+                        if (pointer || snapEpoch !== walkEpoch) return;
+                        if (this.edgeClingEnabled && this.canPlayIdle) {
+                            const bounds = await this.getCompanionBounds();
+                            if (stopped || pointer || snapEpoch !== walkEpoch) return;
+                            if (this.edgeClingEnabled && this.canPlayIdle && bounds?.ok) {
+                                if (bounds.x <= 20) return this.enterEdgeCling("left", bounds.y);
+                                if (bounds.x >= wallX("right", bounds) - 20) return this.enterEdgeCling("right", bounds.y);
+                            }
+                        }
+                        if (clicked && (drag.maxDistance >= 90 || drag.peakSpeed >= 650)) this.showChatter("drag_drop");
                     }).catch((error) => { if (!stopped) this.edgeMoveFailed(error); });
                 },
                 pointerUp(event) { this.finishPointer(event, true); },
@@ -984,6 +1087,7 @@
                         return;
                     }
                     this.pending = "run";
+                    this.setRunPhase("network");
                     this.leaveEdgeCling();
                     this.activeAgent = this.agent;
                     this.activeModel = this.effectiveModel;
@@ -1019,6 +1123,7 @@
                 async probeNetwork() {
                     if (this.busy) return;
                     this.pending = "network";
+                    this.setRunPhase("network");
                     this.leaveEdgeCling();
                     this.activeAgent = this.agent;
                     this.activeModel = null;
@@ -1068,16 +1173,22 @@
                     } else if (event === "network.completed" && !runId && !this.activeRunId) {
                         this.showNetworkVerdict(payload);
                     } else if (event === "network.progress" && (runId === this.activeRunId || (!runId && this.pending === "network"))) {
+                        if (this.runPhase !== "network") this.setRunPhase("network");
                         this.progressLabel = stages[payload.stage] || "探测网络…";
                     } else if (event === "network.completed" && runId && runId === this.activeRunId) {
                         this.progressLabel = "网络探测完成，正在准备题目…";
                     } else if (runId && runId === this.activeRunId) {
                         if (event === "benchmark.case_started") {
+                            this.setRunPhase("case");
+                            this.runCaseContext = { index: payload.index, total: payload.total, title: payload.title };
+                            this.showChatter("running_case", 4200, this.runCaseContext);
+                            this.scheduleRunChatter();
                             this.caseIndex = payload.index;
                             this.caseTotal = payload.total;
                             this.caseDone = Math.max(0, payload.index - 1);
                             this.progressLabel = `第 ${payload.index}/${payload.total} 题 · ${payload.title}`;
                         } else if (event === "benchmark.case_completed") {
+                            clearTimeout(runChatterTimer);
                             this.caseDone = this.caseIndex;
                             this.progressLabel = `已完成 ${this.caseDone}/${this.caseTotal} 题`;
                         }
@@ -1090,6 +1201,7 @@
                         this.activeRunId = id;
                         this.activeAgent = this.activeModel = null;
                         this.cancelling = false;
+                        this.setRunPhase("network");
                         this.beginProgress("探测网络…", timestamp);
                         if (this.view === "result") this.setView("chat");
                     }
@@ -1129,7 +1241,8 @@
                     const reaction = ++this.reaction;
                     const open = () => {
                         if (stopped || this.mode === "off" || this.reaction !== reaction || this.activeRunId) return;
-                        verdictGraceUntil = Date.now() + 4000;
+                        verdictOpenedAt = Date.now();
+                        verdictGraceUntil = verdictOpenedAt + 4000;
                         this.setView("result");
                     };
                     if (returning) wake.then(open);

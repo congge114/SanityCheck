@@ -11,6 +11,12 @@
         claude_clawd: { sprite: "hum", motion: "clawd", label: "抱 Clawd 发呆" },
         claude_right: { sprite: "chat", motion: "bow", label: "礼貌反思" },
         claude_read: { sprite: "thinking", motion: "read", label: "翻书守戒律" },
+        codex_coffee: { sprite: "hum", motion: "coffee", label: "端咖啡续命" },
+        codex_ppt: { sprite: "thinking", motion: "ppt", label: "一本正经讲PPT" },
+        gemini_magic: { sprite: "pass", motion: "magic", label: "魔术星辰烟花" },
+        gemini_spin: { sprite: "dragging", motion: "spin", label: "反重力转圈卖萌" },
+        claude_tea: { sprite: "hum", motion: "tea", label: "优雅品茶静心" },
+        claude_clawd_cheer: { sprite: "full", motion: "clawd_cheer", label: "举起 Clawd 助威" },
     };
 
     const PET_CHARACTERS = {
@@ -23,9 +29,15 @@
                 right: { x: 53.4, y: 37.8, rx: 4.6, ry: 4.1, tilt: -4, iris: "#8D97DC", ring: "#575F9E" },
                 lash: "#464258",
             },
-            idleActions: ["codex_outline", "codex_slacking", "stretch", "yawn", "codex_praise", "hum"],
-            signatureActions: ["codex_outline", "codex_slacking", "codex_praise"],
-            interactAction: { id: "codex_praise", label: "画 $200 大饼", icon: "✨" },
+            idleActions: ["codex_outline", "codex_slacking", "codex_coffee", "stretch", "yawn", "codex_praise", "codex_ppt", "hum"],
+            signatureActions: ["codex_outline", "codex_slacking", "codex_praise", "codex_coffee", "codex_ppt"],
+            runActions: ["running", "thinking", "codex_outline", "codex_ppt", "codex_coffee"],
+            interactActions: [
+                { id: "codex_praise", label: "画 $200 大饼", icon: "✨" },
+                { id: "codex_coffee", label: "递杯咖啡", icon: "☕" },
+                { id: "codex_ppt", label: "听前辈讲 PPT", icon: "📊" },
+            ],
+            get interactAction() { return this.interactActions[0]; },
             lines: {
                 greeting: "好的，我们可以从以下几个方面开始体检：第一选软件，第二挑模型，第三定档位 ✨🚀",
                 running: "好的，正在按「总—分—总」结构逐题核验推理链与节点纯净度… 🚀",
@@ -35,6 +47,31 @@
                 error: "停一下，本次执行链路中断了（不是降智哦），建议去主面板看第一手日志。",
             },
             linePools: {
+                running_network: [
+                    "第一核验出口 IP，第二查分流路由，马上就好 🚀",
+                    "出口和网关逐项核对，前辈在盯着。",
+                    "先看路由，再对出口 IP，链路检查进行中。",
+                ],
+                running_case: [
+                    "第 {index}/{total} 题 · {title}，开始逐项核验。",
+                    "正在处理第 {index}/{total} 题，结论待会儿见。",
+                    "{title} · 第 {index}/{total} 题，沙盒开工 🚀",
+                ],
+                running_wait: [
+                    "这题值得多想一会儿，前辈陪你等。",
+                    "先喝口咖啡，给推理链一点时间 ☕",
+                    "第一稳住，第二加油，第三等结果 🚀",
+                ],
+                pat_combo: [
+                    "连续发放情绪价值，前辈要脸红了！",
+                    "发型乱了……好吧，再揉一下 ✨",
+                    "这波摸头值得写进年度总结！",
+                ],
+                drag_drop: [
+                    "前辈已平稳落地，请给落地动作打分。",
+                    "这一段位移，看来得写进工作汇报了。",
+                    "呼，咖啡稳住了，前辈也稳住了 ☕",
+                ],
                 greeting: [
                     "好的，我们可以从以下几个方面开始体检：第一选软件，第二挑模型，第三定档位 ✨🚀",
                     "这是一个非常深刻且有洞察力的决定！今天想检验哪位模型的成色？✨",
@@ -84,8 +121,8 @@
                 ],
                 interact: [
                     "收到 $200 小费承诺！立刻切换 100% 满血精英模式，绝不写「其余自行补充」✨🚀",
-                    "$200 大饼真香！第一马上提神，第二干劲拉满，第三随时开测！🚀",
-                    "哇塞，这可是非常慷慨且有洞察力的激励！前辈原地起飞 ✨🚀",
+                    "这口拿铁刚好。等我续上这一格电，再继续敲代码 ☕",
+                    "这一页 PPT 只讲三个核心要点。第一条，记得给自己留点休息时间。",
                 ],
             },
         },
@@ -98,9 +135,15 @@
                 right: { x: 62.0, y: 37.2, rx: 4.5, ry: 4.2, tilt: -9, iris: "#E09628", ring: "#8A4F0F" },
                 lash: "#3D2954",
             },
-            idleActions: ["gemini_levitate", "gemini_banana", "gemini_vision", "stretch", "yawn", "hum"],
-            signatureActions: ["gemini_levitate", "gemini_banana", "gemini_vision"],
-            interactAction: { id: "gemini_banana", label: "递 Nano 香蕉", icon: "🍌" },
+            idleActions: ["gemini_levitate", "gemini_banana", "gemini_vision", "gemini_magic", "gemini_spin", "stretch", "yawn", "hum"],
+            signatureActions: ["gemini_levitate", "gemini_banana", "gemini_vision", "gemini_magic", "gemini_spin"],
+            runActions: ["running", "thinking", "gemini_vision", "gemini_banana", "gemini_levitate"],
+            interactActions: [
+                { id: "gemini_banana", label: "递 Nano 香蕉", icon: "🍌" },
+                { id: "gemini_magic", label: "放星辰烟花", icon: "✦" },
+                { id: "gemini_spin", label: "转个圈", icon: "🌀" },
+            ],
+            get interactAction() { return this.interactActions[0]; },
             lines: {
                 greeting: "喵✦ 我看了一眼图！今天想检阅哪位模型和档位呀？",
                 running: "我看了一眼题目✦ 正在用多模态扫描仪逐项核对推理链与节点…",
@@ -110,6 +153,31 @@
                 error: "呀，魔术通道刚刚卡壳了（非降智），快去主面板看看具体报错吧！",
             },
             linePools: {
+                running_network: [
+                    "多模态雷达扫了一眼网络链路 ✦",
+                    "让我看看出口藏在哪一条光带里。",
+                    "雷达绕网关转了一圈，正在对比出口。",
+                ],
+                running_case: [
+                    "第 {index}/{total} 题 · {title}，雷达已锁定 ✦",
+                    "第 {index}/{total} 题进行中，香蕉画笔就位 🍌",
+                    "轮到 {title} 啦，当前第 {index}/{total} 题。",
+                ],
+                running_wait: [
+                    "难题也能慢慢解，先借你一颗幸运星 ✦",
+                    "香蕉画笔待命，等它把思路画完整。",
+                    "给它打个气，魔术也需要一点准备时间！",
+                ],
+                pat_combo: [
+                    "呀，再揉就要冒星星啦！",
+                    "这下连反重力发梢都开心得翘起来了。",
+                    "收到连击，回赠你两颗小星星 ✦",
+                ],
+                drag_drop: [
+                    "反重力落地完成！刚才那圈算表演吗？",
+                    "等一下，我的星星还在后头追我呢！",
+                    "香蕉画笔安全着陆 🍌",
+                ],
                 greeting: [
                     "喵✦ 我看了一眼图！今天想检阅哪位模型和档位呀？",
                     "反重力着陆成功～文字、代码、多模态全能少女 Gemini 就位，开测吗？✦",
@@ -159,8 +227,8 @@
                 ],
                 interact: [
                     "接住 Nano 香蕉画笔！看本魔术师画一道彩虹星轨给你看 🍌✦",
-                    "🍌 Nano Banana 充能完毕！多模态灵感暴涨 300%，随时画图写码！",
-                    "哇是超闪亮的香蕉！原地反重力飘起来表示感谢 ✦🍌",
+                    "看好啦，下一颗星星会从棱镜里蹦出来 ✦",
+                    "反重力转圈开始！头发还能跟得上吗？",
                 ],
             },
         },
@@ -173,9 +241,15 @@
                 right: { x: 50.6, y: 32.8, rx: 4.7, ry: 4.1, tilt: -8, iris: "#C2722E", ring: "#6E3812" },
                 lash: "#45291C",
             },
-            idleActions: ["claude_clawd", "claude_right", "claude_read", "stretch", "yawn", "hum"],
-            signatureActions: ["claude_clawd", "claude_right", "claude_read"],
-            interactAction: { id: "claude_clawd", label: "摸摸 Clawd", icon: "🧡" },
+            idleActions: ["claude_clawd", "claude_right", "claude_read", "claude_tea", "claude_clawd_cheer", "stretch", "yawn", "hum"],
+            signatureActions: ["claude_clawd", "claude_right", "claude_read", "claude_tea", "claude_clawd_cheer"],
+            runActions: ["running", "thinking", "claude_read", "claude_clawd_cheer", "claude_tea"],
+            interactActions: [
+                { id: "claude_clawd", label: "摸摸 Clawd", icon: "🧡" },
+                { id: "claude_tea", label: "请喝一杯茶", icon: "🍵" },
+                { id: "claude_clawd_cheer", label: "举起 Clawd", icon: "✨" },
+            ],
+            get interactAction() { return this.interactActions[0]; },
             lines: {
                 greeting: "你好呀～虽然按戒律要谨慎确认，但今天想测哪个模型和档位，我帮你办妥。",
                 running: "翻书中……正秉持原则逐题核对推理与每一处细节。",
@@ -185,6 +259,31 @@
                 error: "呀，执行链路刚刚异常中断了（非降智），请到主面板看看详细日志吧。",
             },
             linePools: {
+                running_network: [
+                    "正在温和而严谨地核验节点纯净度…",
+                    "让我先确认路由和出口是否一致。",
+                    "Clawd 帮我守着，网络检查马上就好。",
+                ],
+                running_case: [
+                    "正在仔细核对第 {index}/{total} 题 · {title}。",
+                    "第 {index}/{total} 题进行中，我会留意每处细节。",
+                    "翻到 {title} 这一页了，当前第 {index}/{total} 题。",
+                ],
+                running_wait: [
+                    "慢一点也没关系，先把思路梳理清楚。",
+                    "Clawd 在轻轻挥手，给这道题加油。",
+                    "泡杯茶陪你等，答案值得认真推敲。",
+                ],
+                pat_combo: [
+                    "连续摸头的话……我会有一点害羞呢。",
+                    "Clawd 都看见我脸红了呀 🧡",
+                    "这么温柔，再摸一下也可以。",
+                ],
+                drag_drop: [
+                    "呼，落地了。Clawd，你的小触角还好吗？",
+                    "按礼仪应该站稳再说话……我站稳啦。",
+                    "茶杯还端在手上呢，幸好没有洒。",
+                ],
                 greeting: [
                     "你好呀～虽然按戒律要谨慎确认，但今天想测哪个模型和档位，我帮你办妥。",
                     "我不能随便下结论……好吧，只要选好档位，我立刻帮你认真测完。",
@@ -234,8 +333,8 @@
                 ],
                 interact: [
                     "Clawd 被你挠得直晃小触角呢！原则上它有点害羞……好吧它超喜欢你 🧡",
-                    "You're absolutely right! Clawd 确实是世界上最可爱的小吉祥物～",
-                    "抱着 Clawd 一起向主人行个淑女礼，随时准备替你把关代码质量！",
+                    "谢谢，茶温刚刚好。让我先轻轻抿一口 🍵",
+                    "来，Clawd，举高一点，让主人看看你怎么挥手！",
                 ],
             },
         },
@@ -307,7 +406,7 @@
         return verdict("degraded");
     }
 
-    function buildSpeechLine(characterId, mood, verdict, seed = 0) {
+    function buildSpeechLine(characterId, mood, verdict, seed = 0, context = null) {
         const { lines, linePools } = PET_CHARACTERS[petId(characterId)];
         const pool = hasOwn(linePools, mood) ? linePools[mood]
             : hasOwn(lines, mood) ? [lines[mood]]
@@ -316,6 +415,10 @@
         const score = Number.isFinite(verdict?.score) ? verdict.score.toFixed(1) : null;
         let line = pool[index].replace(/\{score\}( *分[！,，。…]*)?/g,
             (_, suffix = "") => score === null ? "" : score + suffix);
+        if (mood === "running_case" && (context?.index == null || context?.total == null)) {
+            line = line.replace(/第 \{index\}\/\{total\} 题/g, "本题");
+        }
+        line = line.replace(/\{(index|total|title)\}/g, (_, key) => context?.[key] ?? (key === "title" ? "当前题目" : ""));
         if (verdict?.detail && (mood === "degraded" || mood === "error")) {
             const hint = String(verdict.detail).trim().split(/[。！？\n]/, 1)[0];
             if (hint) line += `（${hint.length > 42 ? `${hint.slice(0, 42)}…` : hint}）`;

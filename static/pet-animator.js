@@ -6,9 +6,10 @@
     const SIZE = 384;
     const STRIPS = 24;
     const FRAME_MS = 1000 / 60;
-    const TRANSITION_SECONDS = .22;
+    const TRANSITION_SECONDS = .34;
     const JUMP_SECONDS = 2.6;
     const DROP_INTERVAL = .62;
+    const PRISM_COLORS = ["#D680FF", "#6AD6FF", "#FFE078", "#FF92C2"];
     const cache = new Map();
     const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
     const lerp = (from, to, t) => from + (to - from) * t;
@@ -46,8 +47,10 @@
     }
 
     function computeTransitionBlend(elapsed, duration = TRANSITION_SECONDS, reducedMotion = false) {
-        const progress = elapsed / duration;
-        return reducedMotion ? smooth(progress) : smooth((progress - .30) / .45);
+        if (reducedMotion) return 1;
+        if (elapsed <= 0) return 0;
+        if (elapsed >= duration) return 1;
+        return smooth((elapsed / duration - .30) / .45);
     }
 
     const HOPS = [
@@ -117,14 +120,14 @@
 
     // Rows share vertical boundaries. Their horizontal transforms vary by region,
     // with the clinging hand/body constrained to the edge for every row.
-    function meshRow(v, { size, scaleX, time, pointerX, pointerY, headLag, wave, edgeSide, edgeWeight = 0, lean, flying }) {
+    function meshRow(v, { size, scaleX, time, pointerX, pointerY, headLag, wave, edgeSide, edgeWeight = 0, lean, flying, hairFlutter = 0 }) {
         const head = 1 - smooth(v / .54);
         const chest = Math.sin(Math.PI * clamp((v - .40) / .38, 0, 1));
         const hem = smooth((v - .64) / .36);
         const breath = Math.sin(time * 2.1);
         const loose = flying ? hem : hem * (1 - v) * 5;
         const width = size * scaleX * (1 + .012 * breath * wave * chest + lean * head);
-        const shift = head * (3.5 * pointerX + headLag * 18) + Math.sin(time * 2.1 - v * 4.2) * loose * wave * 2.8;
+        const shift = head * (3.5 * pointerX + headLag * 18 + hairFlutter * Math.sin(time * 18 - v * 13)) + Math.sin(time * 2.1 - v * 4.2) * loose * wave * 2.8;
         const lift = head * (pointerY * 1.8 + breath * wave * 1.3);
         const left = lerp((size - width) * .5 + shift, edgeSide === "left" ? 0 : size - width, edgeWeight);
         return { left, width, lift };
@@ -330,6 +333,66 @@
         ctx.restore();
     }
 
+    function drawCup(ctx, x, y, size, time, tea, reducedMotion) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(size, size);
+        ellipse(ctx, 0, .064, .091, .018, tea ? "#F4C6AF" : "#CBDDE4");
+        ellipse(ctx, .065, .015, .026, .027);
+        ctx.strokeStyle = tea ? "#AC634B" : "#637E88";
+        ctx.lineWidth = .012;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-.064, -.014);
+        ctx.quadraticCurveTo(-.064, .061, -.028, .064);
+        ctx.lineTo(.026, .064);
+        ctx.quadraticCurveTo(.062, .062, .064, -.014);
+        ctx.closePath();
+        ctx.fillStyle = tea ? "#FFF1E6" : "#ECF6FA";
+        ctx.fill();
+        ctx.stroke();
+        ellipse(ctx, 0, -.015, .064, .019, tea ? "#B86738" : "#936042");
+        ellipse(ctx, 0, -.015, .025, .008, tea ? "#DA995F" : "#EAD1AA");
+        for (let i = 0; i < 2; i++) {
+            const wave = reducedMotion ? 0 : Math.sin(time * 2.8 + i * 2);
+            const sx = -.023 + i * .046;
+            ctx.beginPath();
+            ctx.moveTo(sx, -.036);
+            ctx.quadraticCurveTo(sx + wave * .025 - .015, -.066, sx + .006, -.098 - i * .013);
+            ctx.strokeStyle = tea ? "#F3C9AA" : "#BDD8E2";
+            ctx.lineWidth = .008;
+            ctx.lineCap = "round";
+            ctx.stroke();
+        }
+        ctx.restore();
+    }
+
+    function drawSlide(ctx, x, y, size) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(size, size);
+        ctx.shadowColor = "#7DC9F7";
+        ctx.shadowBlur = size * .065;
+        ctx.fillStyle = "#E4F4FF";
+        ctx.strokeStyle = "#6E9BD1";
+        ctx.lineWidth = .009;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(-.12, -.081, .24, .162, .019);
+        else ctx.rect(-.12, -.081, .24, .162);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.stroke();
+        ctx.fillStyle = "#516EB5";
+        ctx.fillRect(-.09, -.055, .135, .013);
+        for (let i = 0; i < 3; i++) {
+            const row = -.018 + i * .029;
+            ellipse(ctx, -.082, row, .008, .008, "#7789D6");
+            ctx.fillStyle = "#96ABD5";
+            ctx.fillRect(-.061, row - .004, .13 - i * .015, .008);
+        }
+        ctx.restore();
+    }
+
     function droolTip(mouth, size, time) {
         return { x: mouth.x + Math.sin(time * 4.4) * size * .009, y: mouth.y + size * (.076 + Math.sin(time * 3.6) * .011) };
     }
@@ -413,6 +476,8 @@
             this.requested = {};
             this.latestToken = 0;
             this.dust = [];
+            this.sparks = [];
+            this.hovering = false;
             this.resetDrool();
             this.motionPreference = root.matchMedia?.("(prefers-reduced-motion: reduce)");
             this.reducedMotion = options.reducedMotion ?? Boolean(this.motionPreference?.matches);
@@ -467,10 +532,14 @@
             this.reducedMotion = Boolean(alwaysStatic);
             this.resetDrool();
             this.dust.length = 0;
+            this.sparks.length = 0;
+            if (this.reducedMotion) this.transition = null;
             this.invalidate();
         }
 
         setPointer(x, y) { this.pointer = { x: normalize(x), y: normalize(y) }; }
+
+        setHover(active) { this.hovering = Boolean(active); }
 
         setDragVelocity(vx, vy) {
             this.dragVelocity = { x: clamp(vx || 0, -1800, 1800), y: clamp(vy || 0, -1800, 1800) };
@@ -502,16 +571,28 @@
             const changed = !previous || previous.pose !== next.pose || previous.characterId !== next.characterId ||
                 previous.motion !== next.motion || restart;
             if (changed) {
-                if (previous) {
+                this.dust.length = 0;
+                if (previous && !this.reducedMotion) {
                     const from = this.transition ? this.captureSprite() : this.image;
                     const fromAnchor = this.edgeAnchor();
-                    this.transition = { from, fromState: previous, fromAnchor, elapsed: 0 };
+                    this.transition = {
+                        from, fromState: previous, fromAnchor, elapsed: 0,
+                        fromPose: previous.pose, fromMotion: previous.motion, toPose: next.pose, toMotion: next.motion,
+                    };
+                    if (previous.pose === "dragging" && next.pose !== "dragging") {
+                        this.spawnDust(.38);
+                        this.spawnDust(.62);
+                    } else if (next.pose === "degraded") this.spawnDust(.5);
+                    else if (next.pose === "full") this.spawnSparks(["#FFD76F", "#FFF0A3"], 8, .13);
+                    else if (next.motion === "magic") this.spawnSparks(PRISM_COLORS, 8, .08);
+                    else if (next.runPhase && next.runPhase !== "idle") this.spawnSparks(["#9BE5FF", "#CCC5FF"], 4);
+                    else if (next.pose === "chat") this.spawnSparks(["#EDD8FF", "#FFF0A3"], 4);
+                    else this.spawnSparks([art.PET_CHARACTERS[next.characterId].accent], 3);
                 }
                 this.poseTime = 0;
                 this.blinkAt = this.time + 2.6 + Math.random() * 2.6;
                 this.blinkDouble = Math.random() < .18;
                 this.resetDrool();
-                this.dust.length = 0;
             }
             this.state = next;
             this.image = image;
@@ -628,6 +709,28 @@
                 targets.tilt -= .048 * dip;
             } else if (motion === "read") {
                 targets.tilt += Math.sin(t * 1.8) * .024;
+            } else if (motion === "coffee") {
+                const sip = Math.max(0, Math.sin(t * 2.5));
+                targets.tilt += .065 * sip;
+                targets.offsetY = -.017 * sip;
+            } else if (motion === "ppt") {
+                targets.tilt -= .06 * Math.max(0, Math.sin(t * 4.8));
+                targets.offsetX = .018 * Math.sin(t * 2.4);
+            } else if (motion === "magic") {
+                const hop = Math.abs(Math.sin(t * 5.2));
+                targets.offsetY = -.09 * hop;
+                targets.tilt += .06 * Math.sin(t * 2.6);
+                if (Math.floor(t / 1.2) > Math.floor(before / 1.2)) this.spawnSparks(PRISM_COLORS, 6);
+            } else if (motion === "spin") {
+                targets.offsetY = -.15 + .026 * Math.sin(t * 3.5);
+                targets.tilt += .09 * Math.sin(t * 4.1);
+                targets.offsetX = .045 * Math.sin(t * 2.1);
+            } else if (motion === "tea") {
+                targets.tilt += .028 * Math.sin(t * 2.2);
+                targets.offsetY = -.009 * Math.sin(t * 2.2);
+            } else if (motion === "clawd_cheer") {
+                targets.offsetY = -.074 * Math.abs(Math.sin(t * 4.8));
+                targets.tilt -= .04 * Math.sin(t * 4.8);
             } else if (motion === "shake") {
                 targets.tilt += .07 * Math.sin(42 * t) * Math.exp(-1.7 * (t % 2.4));
             } else if (motion === "derp") {
@@ -640,18 +743,31 @@
             }
 
             if (this.transition) {
-                const progress = this.transition.elapsed / TRANSITION_SECONDS;
+                const { elapsed, fromPose, fromMotion, toPose, toMotion } = this.transition;
+                const progress = elapsed / TRANSITION_SECONDS;
                 const crouch = Math.sin(Math.PI * smooth(progress / .53));
                 const rebound = Math.sin(Math.PI * smooth((progress - .23) / .77));
-                if (pose === "full" || pose === "chat" || pose === "pat") {
-                    const proud = pose === "full";
-                    targets.scaleY -= (proud ? .12 : .08) * crouch;
-                    squashWidth = (proud ? .10 : .08) * crouch;
-                    targets.offsetY -= (proud ? .08 : .038) * rebound;
-                } else if (pose === "degraded") {
+                if (fromPose === "dragging" && toPose !== "dragging") {
+                    targets.scaleY -= .16 * crouch;
+                    squashWidth = .14 * crouch;
+                    targets.offsetY += .035 * crouch - .06 * rebound;
+                } else if (toPose === "degraded") {
                     targets.scaleY -= .14 * rebound;
                     squashWidth = .12 * rebound;
                     targets.offsetY += .045 * rebound;
+                    targets.tilt += .13 * Math.sin(progress * 3 * Math.PI) * (1 - progress);
+                } else if (fromMotion === "listen" && toPose === "idle") {
+                    targets.scaleY -= .038 * rebound;
+                    targets.offsetY += .024 * rebound;
+                } else {
+                    const proud = toPose === "full";
+                    const working = ["running", "thinking"].includes(toPose) ||
+                        (this.state.runPhase && this.state.runPhase !== "idle");
+                    const bounce = toMotion === "jump-twice" ? 0 : proud ? .15 : working ? .055 : .038;
+                    targets.scaleY -= (proud ? .16 : working ? .09 : .06) * crouch;
+                    squashWidth = (proud ? .13 : .06) * crouch;
+                    targets.offsetY -= bounce * rebound;
+                    if (toPose === "chat") targets.tilt += (this.state.bubbleSide === "left" ? -1 : 1) * .068 * rebound;
                 }
                 const previousEdge = this.transition.fromState.edgeSide;
                 if (previousEdge && !this.state.edgeSide) {
@@ -665,6 +781,10 @@
             targets.scaleY += speaking ? .016 * Math.sin(t * 15) : .006 * Math.sin(this.time * 2.1);
             targets.scaleX = 1 / Math.sqrt(targets.scaleY);
             if (squashWidth > 0) targets.scaleX = Math.max(1 + squashWidth, targets.scaleX);
+            if (this.hovering && !this.state.edgeSide && pose !== "dragging") {
+                targets.scaleY += .016;
+                targets.tilt += .028 * targets.pointerX;
+            }
             targets.headLag = this.rig.tilt.value * -.85;
             targets.shadowScale = clamp(1 + 2.3 * targets.offsetY, .48, 1.15);
             for (const key of Object.keys(channelDefaults)) {
@@ -674,6 +794,20 @@
             }
             for (const puff of this.dust) puff.age += dt;
             this.dust = this.dust.filter(({ age }) => age < .42);
+            for (const spark of this.sparks) spark.age += dt;
+            this.sparks = this.sparks.filter(({ age, life }) => age < life);
+        }
+
+        spawnSparks(colors, count, delay = 0) {
+            for (let i = 0; i < count; i++) {
+                const angle = i * Math.PI * 2 / count;
+                this.sparks.push({
+                    color: colors[i % colors.length], age: -delay, life: .48 + (i % 3) * .10,
+                    vx: Math.cos(angle) * (.24 + (i % 2) * .14), vy: Math.sin(angle) * .28 - .30,
+                    radius: .018 + (i % 3) * .007,
+                });
+            }
+            if (this.sparks.length > 12) this.sparks.splice(0, this.sparks.length - 12);
         }
 
         spawnDust(x) {
@@ -722,11 +856,13 @@
             const standY = size * scaleY * (372 / SIZE);
             const tilt = channel("tilt") * (1 - edgeWeight);
             const flip = lerp(channel("flipX"), 1, edgeWeight);
+            const hover = this.hovering && !this.reducedMotion && this.state.pose !== "dragging";
             const params = {
                 size, scaleX, scaleY, time, pointerX: channel("pointerX"), pointerY: channel("pointerY"),
                 headLag: channel("headLag"), edgeSide, edgeWeight, wave: this.reducedMotion ? 0 : 1,
-                lean: !this.reducedMotion && this.state.motion === "peek" ? .05 + Math.sin(time * 2.3) * .025 : 0,
-                flying: ["float", "jump-twice", "levitate"].includes(this.state.motion),
+                lean: !this.reducedMotion && this.state.motion === "peek" ? .05 + Math.sin(time * 2.3) * .025 : hover ? .016 : 0,
+                hairFlutter: hover ? .62 : 0,
+                flying: ["float", "jump-twice", "levitate", "spin", "magic"].includes(this.state.motion),
             };
 
             const aura = channel("auraAlpha");
@@ -776,7 +912,7 @@
 
         drawEffects({ w, size, center, base, floor, time, mouth, character, projectPoint }) {
             const { ctx } = this;
-            const { pose } = this.state;
+            const { pose, motion, runPhase } = this.state;
             const fade = this.transition
                 ? computeTransitionBlend(this.transition.elapsed, TRANSITION_SECONDS, this.reducedMotion) : 1;
             const t = this.reducedMotion ? 0 : this.poseTime;
@@ -813,7 +949,7 @@
                 if (!this.reducedMotion) this.orbitStars(center, starY, size, time, "#FFE892", fade);
                 this.drawSymbols("codex_praise", center, starY, size, t, fade);
             } else if (pose === "gemini_levitate") {
-                const palette = ["#D680FF", "#6AD6FF", "#FFE078", "#FF92C2"];
+                const palette = PRISM_COLORS;
                 for (let i = 0; i < 4; i++) {
                     const angle = i * Math.PI / 2 + (this.reducedMotion ? 0 : time * 1.6);
                     const pulse = .82 + .18 * Math.sin(angle * 2 + time * 2);
@@ -847,9 +983,62 @@
                     "✓ Right!", "rgba(255,250,242,.92)", "#E88B3D", "#8A4614", size * .068);
             } else if (pose === "claude_read") {
                 this.drawSymbols("claude_read", center, starY, size, t, fade);
+            } else if (motion === "coffee" || motion === "tea") {
+                const tea = motion === "tea";
+                const sip = Math.max(0, Math.sin(t * (tea ? 2.2 : 2.5)));
+                const cupX = Math.min(w - size * .13, mouth.x + size * .23);
+                const cupY = mouth.y + size * (.20 - .09 * sip);
+                drawCup(ctx, cupX, cupY, size, t, tea, this.reducedMotion);
+                if (tea) {
+                    for (let i = 0; i < 3; i++) {
+                        const phase = (t * .48 + i / 3) % 1;
+                        ctx.globalAlpha = fade * Math.sin(Math.PI * phase);
+                        ellipse(ctx, cupX + size * (.04 + .03 * Math.sin(phase * 7)),
+                            cupY - size * (.20 - phase * .29), size * .012, size * .018, "#E9A7AE");
+                    }
+                } else {
+                    drawFloatingBadge(ctx, cupX - size * .045, cupY + size * .15, "☕ 续命中",
+                        "#F0F9F8", "#7D9EA8", "#34515B", size * .064);
+                }
+            } else if (motion === "ppt") {
+                const x = Math.min(w - size * .19, center + size * .32);
+                const y = starY + size * (.12 + .018 * Math.sin(t * 4.8));
+                drawSlide(ctx, x, y, size);
+                drawFloatingBadge(ctx, x, y + size * .143, "核心要点",
+                    "#E7F2FF", "#738BCD", "#263865", size * .064);
+            } else if (motion === "magic" || motion === "spin") {
+                for (let i = 0; i < PRISM_COLORS.length; i++) {
+                    const angle = i * Math.PI / 2 + t * (motion === "spin" ? 4.2 : 1.8);
+                    const pulse = .75 + .25 * Math.cos(t * 5 + i);
+                    ctx.globalAlpha = fade * pulse;
+                    star(ctx, center + size * .40 * Math.cos(angle), starY + size * .24 * Math.sin(angle),
+                        size * .043 * pulse, PRISM_COLORS[i]);
+                }
+            } else if (motion === "clawd_cheer") {
+                drawClawdMascot(ctx, Math.min(w - size * .16, center + size * .32), starY + size * .025,
+                    size, t * 1.6, this.reducedMotion);
+                this.drawSymbols("pat", center, starY, size, t, fade);
             } else if (pose === "running" || pose === "thinking") {
                 if (this.reducedMotion) star(ctx, center + size * .37, starY, size * .04, "#D3CBFF");
-                else this.orbitStars(center, starY, size, time, "#D3CBFF", fade);
+                else if (runPhase === "network") {
+                    ctx.strokeStyle = "#77D7EB";
+                    ctx.lineWidth = Math.max(1, size * .008);
+                    for (let i = 0; i < 3; i++) {
+                        const pulse = (t * .65 + i / 3) % 1;
+                        const radius = size * (.19 + .31 * pulse);
+                        ctx.globalAlpha = fade * .7 * Math.sin(Math.PI * pulse);
+                        ctx.beginPath();
+                        ctx.ellipse(center, starY + size * .09, radius, radius * .56, 0, -2.85 + t, -.29 + t);
+                        ctx.stroke();
+                    }
+                } else {
+                    this.orbitStars(center, starY, size, time, "#D3CBFF", fade);
+                    if (runPhase === "case") {
+                        const pulse = (1 + Math.sin(t * 4.2)) / 2;
+                        ctx.globalAlpha = fade * (.22 + .45 * pulse);
+                        star(ctx, center + size * .34, starY - size * .16, size * (.04 + .026 * pulse), "#B2EAFF");
+                    }
+                }
             } else if (pose === "yawn") {
                 const pulse = .84 + .16 * Math.sin(time * 2.8);
                 ellipse(ctx, mouth.x + size * .11, mouth.y - size * .08, size * .05 * pulse, size * .042 * pulse, "#E9E9FF9C");
@@ -857,8 +1046,18 @@
                 ctx.stroke();
             } else if (["pass", "hum", "pat", "error"].includes(pose)) {
                 this.drawSymbols(pose, center, starY, size, t, fade);
+                if (pose === "pat" && this.state.patCombo > 1 && !this.reducedMotion) {
+                    this.drawSymbols("pat", center, starY - size * .13, size * .87, t + .6, fade);
+                }
             }
 
+            for (const { color, age, life, vx, vy, radius } of this.sparks) {
+                if (age < 0) continue;
+                const opacity = (1 - age / life) ** 2 * smooth(age / .075);
+                ctx.globalAlpha = opacity;
+                star(ctx, center + vx * age * size, starY + size * (.05 + vy * age + .18 * age ** 2),
+                    size * radius * (1 + age / life), color);
+            }
             for (const { x, vx, age } of this.dust) {
                 ctx.globalAlpha = 1 - age / .42;
                 ellipse(ctx, w * (x + vx * age), floor - age * 9, 2 + age * 13, 1.4 + age * 5, "#CCE0E5A8");

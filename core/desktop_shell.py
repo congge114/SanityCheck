@@ -82,6 +82,9 @@ class DesktopShellController:
         self._hit_rects: list[tuple[float, float, float, float]] = []
         self._click_timer: Any = None
         self._click_window: Any = None
+        self._click_webview: Any = None
+        self._hover_state: tuple[float, float] | None = None
+        self._outside_monitor: Any = None
 
     def create_windows(self, base_url: str) -> tuple[Any, Any]:
         settings = self._config.load()
@@ -266,6 +269,7 @@ class DesktopShellController:
                 _safe_call(window, "setAnimationBehavior_", getattr(AppKit, "NSWindowAnimationBehaviorNone", 2))
                 window.setOpaque_(False)
                 window.setHasShadow_(False)
+                _safe_call(window, "setAcceptsMouseMovedEvents_", True)
                 window.setBackgroundColor_(AppKit.NSColor.clearColor())
                 for key, value in (("drawsBackground", False), ("drawsTransparentBackground", True)):
                     _safe_call(browser.webview, "setValue_forKey_", value, key)
@@ -273,16 +277,60 @@ class DesktopShellController:
                 timer = NSTimer.timerWithTimeInterval_repeats_block_(1 / 30, True, self._sync_macos_click_through)
                 NSRunLoop.mainRunLoop().addTimer_forMode_(timer, NSRunLoopCommonModes)
                 self._click_timer = timer
+                self._click_webview = browser.webview
+                self._hover_state = None
                 self._sync_macos_click_through()
+                self._outside_monitor = AppKit.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+                    AppKit.NSEventMaskLeftMouseDown | AppKit.NSEventMaskRightMouseDown, self._on_macos_global_click,
+                )
             except Exception:
                 logger.debug("Could not start Cocoa companion click-through", exc_info=True)
 
         self._on_cocoa_main(start)
 
+    def _on_macos_global_click(self, _event: Any = None) -> None:
+        if not is_macos() or not self._lock.acquire(blocking=False):
+            return
+        try:
+            visible = self._companion_visible and not self._quitting
+            expanded = self._expanded_mode != "collapsed"
+            rects = list(self._hit_rects)
+        finally:
+            self._lock.release()
+        window = self._click_window
+        if not visible or not expanded or window is None:
+            return
+        try:
+            from AppKit import NSEvent
+
+            point, frame = NSEvent.mouseLocation(), window.frame()
+            lx = point.x - frame.origin.x
+            ly = frame.origin.y + frame.size.height - point.y
+            if not any(x - 6 <= lx <= x + w + 6 and y - 6 <= ly <= y + h + 6 for x, y, w, h in rects):
+                self._on_native_close(
+                    _safe_call, self.companion_window, "evaluate_js",
+                    'window.dispatchEvent(new CustomEvent("sanity:outside-click"))',
+                )
+        except Exception:
+            logger.debug("Could not dispatch Cocoa companion outside click", exc_info=True)
+
     def _stop_macos_click_through(self) -> None:
         def stop() -> None:
             timer, self._click_timer = self._click_timer, None
             window, self._click_window = self._click_window, None
+            webview, self._click_webview = self._click_webview, None
+            if not self._quitting and webview is not None:
+                self._dispatch_macos_hover(webview, False)
+            else:
+                self._hover_state = None
+            monitor, self._outside_monitor = self._outside_monitor, None
+            if monitor is not None:
+                try:
+                    from AppKit import NSEvent
+
+                    NSEvent.removeMonitor_(monitor)
+                except Exception:
+                    logger.debug("Could not remove Cocoa companion outside monitor", exc_info=True)
             if timer is not None:
                 _safe_call(timer, "invalidate")
             if window is not None:
@@ -294,8 +342,52 @@ class DesktopShellController:
 
         self._on_cocoa_main(stop)
 
+    @staticmethod
+    def _is_macos_point_occluded(appkit: Any, window: Any, point: Any) -> bool:
+        try:
+            my_number = window.windowNumber
+            top_number = appkit.NSWindow.windowNumberAtPoint_belowWindowWithWindowNumber_
+            ordered_numbers = appkit.NSWindow.windowNumbersWithOptions_
+            if not all(callable(method) for method in (my_number, top_number, ordered_numbers)):
+                return False
+            my_num = my_number()
+            top_num = top_number(point, 0)
+            if any(not isinstance(num, int) or isinstance(num, bool) or num <= 0 for num in (my_num, top_num)):
+                return False
+            if top_num == my_num:
+                return False
+            for number in ordered_numbers(getattr(appkit, "NSWindowNumberListAllApplications", 1)):
+                if number == my_num:
+                    return False
+                if number == top_num:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _dispatch_macos_hover(self, webview: Any, active: bool, lx: float = 0.0, ly: float = 0.0) -> None:
+        if not active:
+            if self._hover_state is None:
+                return
+            self._hover_state = None
+            script = 'window.dispatchEvent(new CustomEvent("sanity:native-hover",{detail:{active:false}}))'
+        else:
+            if self._hover_state is not None:
+                last_x, last_y = self._hover_state
+                if abs(lx - last_x) < 0.75 and abs(ly - last_y) < 0.75:
+                    return
+            self._hover_state = (lx, ly)
+            script = f'window.dispatchEvent(new CustomEvent("sanity:native-hover",{{detail:{{active:true,x:{lx:.1f},y:{ly:.1f}}}}}))'
+        try:
+            eval_fn = getattr(webview, "evaluateJavaScript_completionHandler_", None)
+            if callable(eval_fn):
+                eval_fn(script, None)
+        except Exception:
+            logger.debug("Could not dispatch Cocoa companion hover", exc_info=True)
+
     def _sync_macos_click_through(self, _timer: Any = None) -> None:
         window = self._click_window
+        webview = self._click_webview
         if not is_macos() or window is None:
             return
         # Calls from pywebview's bridge can be waiting for the GUI thread while holding this lock.
@@ -307,9 +399,12 @@ class DesktopShellController:
         finally:
             self._lock.release()
         try:
-            from AppKit import NSEvent
+            import AppKit
 
+            NSEvent = AppKit.NSEvent
             ignores = True
+            p = None
+            lx = ly = 0.0
             if visible:
                 if NSEvent.pressedMouseButtons():
                     return
@@ -320,6 +415,8 @@ class DesktopShellController:
                     ignores = not any(x - 6 <= lx <= x + w + 6 and y - 6 <= ly <= y + h + 6 for x, y, w, h in rects)
             if bool(window.ignoresMouseEvents()) != ignores:
                 window.setIgnoresMouseEvents_(ignores)
+            hover_active = visible and not ignores and not self._is_macos_point_occluded(AppKit, window, p)
+            self._dispatch_macos_hover(webview, hover_active, lx, ly)
         except Exception:
             logger.debug("Could not update Cocoa companion click-through", exc_info=True)
 
