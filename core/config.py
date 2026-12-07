@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any, Literal
+from unicodedata import category
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
@@ -18,6 +19,8 @@ class AppSettings(BaseModel):
     codex_binary: str | None = None
     codex_model: str | None = None
     notifications_enabled: bool = True
+    auto_check_updates: bool = True
+    ignored_update_version: str | None = None
     theme: Literal["light", "dark", "system"] = "light"
     companion_mode: Literal["pet", "floating", "off"] = "pet"
     pet_character: Literal["codex", "gemini", "claude"] = "codex"
@@ -41,6 +44,16 @@ class AppSettings(BaseModel):
     judge_model: str | None = None
     judge_api_key_env: str = Field(default="SANITYCHECK_JUDGE_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     judge_api_key: str | None = Field(default=None, repr=False)
+
+    @field_validator("ignored_update_version")
+    @classmethod
+    def validate_ignored_update_version(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if len(value) > 64 or any(char.isspace() or category(char).startswith("C") for char in value):
+            raise ValueError("Invalid ignored update version")
+        return value or None
 
     @field_validator("openai_api_base_url", "judge_base_url")
     @classmethod

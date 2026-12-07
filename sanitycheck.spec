@@ -66,6 +66,15 @@ exe = EXE(
 )
 bundle = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='SanityCheck')
 
+_app_version = '3.4.0'
+try:
+    _version_ns = {}
+    with open('core/version.py', 'r', encoding='utf-8') as _version_file:
+        exec(compile(_version_file.read(), 'core/version.py', 'exec'), _version_ns)
+    _app_version = str(_version_ns.get('APP_VERSION', _app_version))
+except Exception:
+    pass
+
 if sys.platform == 'darwin':
     app = BUNDLE(
         bundle,
@@ -75,6 +84,8 @@ if sys.platform == 'darwin':
         info_plist={
             'CFBundleName': 'SanityCheck',
             'CFBundleDisplayName': 'SanityCheck',
+            'CFBundleShortVersionString': _app_version,
+            'CFBundleVersion': _app_version,
             'NSHighResolutionCapable': True,
             'LSMinimumSystemVersion': '12.0',
             'NSAppTransportSecurity': {'NSAllowsLocalNetworking': True},

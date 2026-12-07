@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import platform
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -28,6 +30,7 @@ from core.profiles import (
 from core.proxy_detect import ProxyDetector
 from core.scorer import SanityScorer, evaluate_effort_gradient
 from core.storage import StorageManager
+from core.updater import AppUpdater, UpdateStatus
 from probe.agent_models import clear_agent_models_cache, discover_agent_models
 from probe.benchmark import BenchmarkEngine
 from probe.case_generator import MAX_SEED, resolve_seed
@@ -47,6 +50,7 @@ _MAX_UPLOAD = 2 * 1024 * 1024
 _NON_CACHE_BUSTING_CONFIG_KEYS = {
     "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
     "companion_on_top", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
+    "auto_check_updates", "ignored_update_version",
 }
 logger = logging.getLogger(__name__)
 
@@ -76,6 +80,14 @@ class SnifferStartRequest(BaseModel):
     upstream_base_url: str | None = None
 
 
+class UpdateCheckRequest(BaseModel):
+    force: bool = False
+
+
+class UpdateIgnoreRequest(BaseModel):
+    version: str | None = None
+
+
 @dataclass(slots=True)
 class _ActiveRun:
     record: DiagnosticRunRecord
@@ -93,6 +105,7 @@ class AppServices:
         self.config = ConfigManager(data_dir / "settings.json")
         self.storage = StorageManager(data_dir / "sanitycheck.db")
         self.event_bus = EventBus()
+        self.updater = AppUpdater(data_dir, self.config, self.event_bus)
         self.suites = SuiteLoader(custom_dir=data_dir / "custom_suites")
         self.sniffer = LocalProxySniffer(self.event_bus, self.storage)
         self.codex_runner = codex_runner
@@ -220,7 +233,10 @@ class AppServices:
                     active.task.cancel()
                     await asyncio.gather(active.task, return_exceptions=True)
         finally:
-            await self.sniffer.stop()
+            try:
+                await self.updater.close()
+            finally:
+                await self.sniffer.stop()
 
     async def start_run(self, args: DiagnosticRequest) -> DiagnosticRunRecord:
         async with self._run_lock:
@@ -563,6 +579,50 @@ def _same_origin_guard(request: Request, detail: str = "Desktop controls require
         origin is not None and origin != str(request.base_url).rstrip("/")
     ):
         raise HTTPException(403, detail)
+
+
+@router.get("/update/status")
+async def update_status(request: Request, response: Response) -> UpdateStatus:
+    response.headers["Cache-Control"] = "no-store"
+    return _services(request).updater.get_status()
+
+
+@router.post("/update/check")
+async def check_update(request: Request, args: UpdateCheckRequest | None = None) -> UpdateStatus:
+    _same_origin_guard(request)
+    return await _services(request).updater.check_for_updates(force=args.force if args else False)
+
+
+@router.post("/update/install")
+async def install_update(request: Request) -> UpdateStatus:
+    _same_origin_guard(request)
+    services = _services(request)
+    shell = getattr(request.app.state, "desktop_shell", None)
+
+    def restart() -> None:
+        if shell is not None:
+            shell.quit_app()
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    async with services._run_lock:
+        if services._active is not None and services._active.record.status == "running":
+            raise HTTPException(409, "请在诊断结束后安装更新")
+        try:
+            return await services.updater.start_install(restart)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+
+@router.post("/update/ignore")
+async def ignore_update(request: Request, args: UpdateIgnoreRequest) -> UpdateStatus:
+    _same_origin_guard(request)
+    services = _services(request)
+    async with services.config_update_lock:
+        try:
+            return await services.updater.set_ignored_version(args.version)
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors(include_url=False, include_input=False, include_context=False)) from None
 
 
 @router.get("/config")

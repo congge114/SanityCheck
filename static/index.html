@@ -369,6 +369,38 @@
                        readonly :value="clipboardText" @click="$el.select()">
             </div>
 
+            <!-- App Update Banner -->
+            <div class="update-bar" x-show="showUpdateBanner" role="region" aria-label="软件更新提示">
+                <span class="update-bar-title">
+                    <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
+                    <b x-text="updateBusy ? updateStageText : ('发现新版本 v' + (updateState?.latest_version || ''))"></b>
+                </span>
+                <span class="mono update-bar-ver" x-show="!updateBusy && updateState?.current_version"
+                      x-text="'当前 v' + updateState.current_version"></span>
+                <span class="update-bar-reason" x-show="!updateBusy && !updateState?.can_self_update && updateState?.self_update_reason"
+                      x-text="updateState?.self_update_reason"></span>
+                <div class="update-progress-wrap" x-show="updateBusy">
+                    <progress class="update-progress" :value="updateProgressValue" max="100" aria-label="更新下载进度"></progress>
+                    <span class="mono" role="status" aria-live="polite" x-text="updateProgressText"></span>
+                </div>
+                <div class="update-bar-actions">
+                    <button class="btn btn-xs btn-primary" type="button"
+                            x-show="!updateBusy && updateState?.can_self_update"
+                            :disabled="Boolean(activeId)"
+                            :title="activeId ? '当前有诊断任务运行中，请等待完成或中止后再更新' : ''"
+                            @click="installUpdate()"
+                            x-text="activeId ? '评测结束后可更新' : '立即更新并重启'"></button>
+                    <a class="btn btn-xs btn-primary"
+                       x-show="!updateBusy && !updateState?.can_self_update && updateState?.release_url"
+                       :href="updateState?.release_url" target="_blank" rel="noopener noreferrer">前往 GitHub 下载</a>
+                    <button class="btn btn-xs btn-ghost" type="button" x-show="!updateBusy"
+                            @click="openSettings('general')">查看详情</button>
+                    <button class="btn btn-xs btn-ghost" type="button"
+                            x-show="!updateBusy && updateState?.latest_version"
+                            @click="ignoreCurrentUpdate()">忽略此版本</button>
+                </div>
+            </div>
+
             <main class="stage-content">
                 <!-- Notice -->
                 <div class="notice" x-show="notice" :class="notice?.tone" role="status">
@@ -989,6 +1021,47 @@
                                 <small>单轮响应硬上限为 600 秒（多轮总预算上限 900 秒），提高倍率不会突破硬上限。</small>
                             </label>
                             <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>
+                            <section class="auth-cache-card update-card" aria-label="软件更新">
+                                <div class="auth-cache-head">
+                                    <strong><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg> 软件更新</strong>
+                                    <span class="chip" :class="updateBadge[1]" role="status" aria-live="polite" x-text="updateBadge[0]"></span>
+                                </div>
+                                <p class="update-meta">
+                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.4.0')"></b></span>
+                                    <span x-show="updateState?.latest_version"> · 最新 <b class="mono" x-text="'v' + updateState?.latest_version"></b></span>
+                                    <span x-show="updateState?.checked_at" x-text="' · 上次检查 ' + time(updateState?.checked_at, true)"></span>
+                                </p>
+                                <label class="check-inline"><input type="checkbox" x-model="settingsDraft.auto_check_updates">启动时自动检查新版本</label>
+                                <div class="update-progress-wrap" x-show="updateBusy">
+                                    <progress class="update-progress" :value="updateProgressValue" max="100" aria-label="更新下载进度"></progress>
+                                    <span class="mono" role="status" aria-live="polite" x-text="updateStageText + (updateProgressText ? ' · ' + updateProgressText : '')"></span>
+                                </div>
+                                <p class="update-hint" x-show="updateState?.update_available && !updateState?.can_self_update && updateState?.self_update_reason"
+                                   x-text="updateState?.self_update_reason"></p>
+                                <p class="bad" role="alert" x-show="updateState?.error" x-text="updateState?.error"></p>
+                                <div class="auth-cache-actions">
+                                    <button class="btn btn-xs btn-ghost" type="button"
+                                            :disabled="updateChecking || updateBusy"
+                                            @click="checkForUpdates(true)"
+                                            x-text="updateChecking ? '检查中…' : '检查更新'"></button>
+                                    <button class="btn btn-xs btn-primary" type="button"
+                                            x-show="updateState?.update_available && updateState?.can_self_update"
+                                            :disabled="updateBusy || Boolean(activeId)"
+                                            :title="activeId ? '请等待当前诊断完成或中止后再更新' : ''"
+                                            @click="installUpdate()"
+                                            x-text="updateBusy ? updateStageText : (activeId ? '评测结束后可更新' : '立即更新并重启')"></button>
+                                    <a class="btn btn-xs btn-ghost"
+                                       x-show="updateState?.release_url"
+                                       :href="updateState?.release_url" target="_blank" rel="noopener noreferrer">打开发布页</a>
+                                    <button class="btn btn-xs btn-ghost" type="button"
+                                            x-show="updateState?.update_available && updateState?.ignored && !updateBusy"
+                                            @click="clearIgnoredUpdate()">取消忽略</button>
+                                </div>
+                                <details class="update-notes" x-show="updateState?.release_notes">
+                                    <summary x-text="'查看 v' + (updateState?.latest_version || '') + ' 更新内容'"></summary>
+                                    <pre x-text="updateState?.release_notes"></pre>
+                                </details>
+                            </section>
                         </section>
 
                         <section class="settings-pane" role="tabpanel" id="settings-pane-companion"

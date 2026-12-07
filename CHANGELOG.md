@@ -10,9 +10,9 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.3.2`（桌面伴侣双向弹出/回收动画、评测中外部点击关闭、macOS 失焦原生悬停响应、15 套专属待机/测评待机模式与 AGY 活跃流式宽限续期）
+  - 最新 Tag：`v3.4.0`（跨平台应用内自动更新 + GitHub Actions 双平台自动 CI / Release 打包）
 - **验证基线**：
-  - `pytest -q`：**645 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**684 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -29,7 +29,8 @@
 | :--- | :--- |
 | `main.py` / `app.py` | 入口与 FastAPI 应用装配；支持 `--desktop`（默认 `pywebview` 双窗主面板 + 桌面伴侣）、`--browser`、`--no-browser` 及 `/companion` 路由 |
 | `core/desktop_shell.py` | 跨平台 `pywebview` 双窗生命周期控制（关闭主窗口自动驻留桌宠/悬浮窗、固定透明无边框画布 + macOS 原生 30Hz `NSTimer` 点击穿透 `set_hit_rects`、拖拽防越界、macOS `Cmd+Q` 退出与系统减透明探测） |
-| `core/config.py` | `AppSettings` 配置持久化（含桌宠/悬浮窗伴侣模式、角色、尺寸、置顶、`case_timeout_multiplier` 0.5–4.0 等） |
+| `core/version.py` / `core/updater.py` | 唯一版本源、语义版本比较、GitHub Release 检测、代理复用、白名单重定向、SHA-256 校验、防 Zip Slip 解压及 macOS / Windows 原子替换与失败回滚 |
+| `core/config.py` | `AppSettings` 配置持久化（含自动检查更新、桌宠/悬浮窗伴侣模式、角色、尺寸、置顶、`case_timeout_multiplier` 0.5–4.0 等） |
 | `core/models.py` | Pydantic v2 核心数据模型（评测结果、4D 维度分、标准规则、梯度报告等） |
 | `core/platform.py` | 跨平台代理探测、数据目录、CLI 路径自动发现（macOS `/etc/paths*`、`.app` 映射、Windows 常见目录） |
 | `core/profiles.py` | 12 家主流厂商模型自动识别（`detect_model_vendor`）、模型画像 & 二维 `BUILTIN_MODEL_STANDARDS` 满血标准矩阵 |
@@ -52,8 +53,8 @@
 
 ## 2. 待办与下一步规划（Next Up）
 
-### P1 · 可选：GitHub Actions 跨平台自动 CI 与 Release 打包
-- 新增 `.github/workflows/ci-release.yml`：在 `macos-latest` 与 `windows-latest` 自动跑 `pytest` + `scripts/build_app.py --check`，打 tag（`v*`）时自动构建并上传便携 `onedir` ZIP（`SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip`）。
+### P1 · 已发布 `v3.4.0`
+- 跨平台应用内自动更新（`core/version.py`、`core/updater.py`、`/api/update/*`、主界面更新条与设置页更新卡片）与 `.github/workflows/ci-release.yml` 双平台 CI / 自动发布工作流已落地并发布 `v3.4.0`。
 
 ### P2 · 已发布 `v3.3.0`
 - **T18** 二次元桌宠与液态玻璃悬浮窗模式（零白闪固定画布点击穿透 + 60fps 24 切片弹簧动画引擎 + 三角色性格专属待机与降智斜眼表达 + 可配置走墙趴边 + Apple HIG 双层液态玻璃与 6 分类设置中心）已整理完毕并发布 `v3.3.0`。
@@ -61,6 +62,22 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.4.0` — 2026-12-07（跨平台应用内自动更新 + GitHub Actions 双平台自动构建发布）
+- **唯一版本源与跨平台安全自更新引擎**（`core/version.py`、`core/updater.py`、`sanitycheck.spec`）：
+  - 新增 `APP_VERSION = "3.4.0"`（同步注入 macOS `Info.plist` 的 `CFBundleShortVersionString` / `CFBundleVersion`）与严格 SemVer 解析比较。
+  - 实现 `AppUpdater`：自动复用 `ProxyDetector` 代理配置与凭据脱敏；仅允许 HTTPS GitHub 白名单域名并逐跳校验重定向防 SSRF；优先校验 GitHub Asset 原生 `sha256` digest（回退解析 `SHA256SUMS.txt`），缺失摘要自动降级为手动下载提示。
+  - 流式分块下载（上限 300 MiB）通过 WebSocket `update.status` 实时推送进度，`hmac.compare_digest` 强制校验 SHA-256；解压前预扫描防 Zip Slip / symlink 逃逸 / Windows 保留设备名 / 1 GiB Zip Bomb；macOS 使用原生 `ditto -x -k` 保留符号链接与可执行位，Windows 采用安全逐项解压。
+  - 自动识别源码模式、macOS App Translocation 临时路径与只读目录；就绪后脱离启动外部 Helper（macOS `.sh` 同卷原子替换 + 清理 `com.apple.quarantine` + 自动拉起；Windows UTF-8 BOM `.ps1` 等待句柄释放 + 原子 `Move-Item` / `robocopy` 回退 + 自动拉起），任一步失败自动回滚旧版。
+- **配置与 REST / WS 更新接口**（`core/config.py`、`api/routes.py`）：
+  - `AppSettings` 新增 `auto_check_updates`（默认 `True`）与 `ignored_update_version` 校验持久化；保留 `/api/health` 精确契约不变；新增 `GET /api/update/status`、`POST /api/update/check`、`POST /api/update/install`（同源守卫 + 活跃诊断 409 拦截 + 就绪后优雅 `quit_app()`）与 `POST /api/update/ignore`。
+- **主界面更新提示条与设置页「软件更新」卡片**（`static/index.html`、`static/app.js`、`static/styles.css`）：
+  - 启动延迟 3.5 秒静默检查新版本；发现新版本在主舞台吸顶展示液态玻璃更新条（评测中自动保护、一键更新重启、忽略此版本），并在「设置 → 通用与外观」提供版本号、手动检查、实时 `<progress>` 进度条及可折叠更新摘要。
+- **GitHub Actions 双平台自动 CI / Release**（`.github/workflows/ci-release.yml`）：
+  - `main` / PR 在 `macos-latest` 与 `windows-latest` 自动执行全量 `pytest`、`scripts/build_app.py --check` 与 JS 语法检查；推 `v*` 标签自动核验 `APP_VERSION` 一致性，并行打包 `SanityCheck-macOS-arm64.zip`、`SanityCheck-Windows-x64.zip` 与 `SHA256SUMS.txt` 并幂等发布至 GitHub Release。
+- **测试验证**：新增 `tests/test_updater.py`（+39 用例），全量 `pytest -q` **684 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**。
+
+---
 
 ### `v3.3.2` — 2026-12-07（桌面伴侣失焦悬停、双向动效、测评待机与 AGY 活跃流式续期）
 - **修复桌宠评测中点击外部无法关闭对话框**（`static/companion.js`、`core/desktop_shell.py`）：
@@ -391,7 +408,7 @@
 ```bash
 PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3
 
-# 1. 全量单元测试（当前基线：645 passed）
+# 1. 全量单元测试（当前基线：684 passed）
 $PY -m pytest -q
 
 # 2. 打包前检查（当前基线：11/11 PASS）

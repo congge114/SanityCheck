@@ -104,6 +104,7 @@ const DEFAULT_SETTINGS = {
     judge_model: null, judge_api_key_env: "SANITYCHECK_JUDGE_API_KEY", judge_api_key_set: false,
     companion_mode: "pet", pet_character: "codex", pet_follow_agent: false, pet_size: "md", companion_on_top: true,
     pet_edge_cling_enabled: true, pet_edge_cling_delay_sec: 35,
+    auto_check_updates: true, ignored_update_version: null,
 };
 const SETTINGS_TAB_STORAGE_KEY = "sanitycheck-settings-tab";
 const SETTINGS_TABS = [
@@ -133,9 +134,11 @@ const PET_PREVIEW_SCORES = { full: 96.8, pass: 82.4, degraded: 46.5 };
 const UI_ONLY_CONFIG_KEYS = new Set([
     "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
     "companion_on_top", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
+    "auto_check_updates", "ignored_update_version",
 ]);
 const SETTINGS_FIELD_TABS = {
     default_agent: "general", theme: "general", case_timeout_multiplier: "general", notifications_enabled: "general",
+    auto_check_updates: "general", ignored_update_version: "general",
     companion_mode: "companion", pet_character: "companion", pet_follow_agent: "companion", pet_size: "companion",
     companion_on_top: "companion", pet_edge_cling_enabled: "companion", pet_edge_cling_delay_sec: "companion",
     codex_binary: "agents", codex_model: "agents", claude_binary: "agents", gemini_binary: "agents",
@@ -261,6 +264,7 @@ window.sanityDashboard = function () {
     let settingsOriginal = null;
     let settingsAnimator = null;
     let renderedPreviewTick = -1;
+    let updateCheckTimer = null;
     let disposed = false;
 
     return {
@@ -289,6 +293,7 @@ window.sanityDashboard = function () {
         historyTotal: 0, historyRows: [], historyLoading: false, baseline: null,
         compareIds: [], comparison: null, comparing: false, comparisonMetrics: COMPARISON_METRICS,
         notice: null, clipboardText: "",
+        updateState: null, updateChecking: false,
         authCache: null, authReset: null, authError: "", authLoading: false, authResetting: false, authConfirm: null,
         sections: SECTIONS,
 
@@ -332,6 +337,12 @@ window.sanityDashboard = function () {
             Promise.all([vendors, this.loadConfig()]).then(() => {
                 this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent);
                 vendorContextReady = true;
+                this.refreshUpdateStatus();
+                if (this.config.auto_check_updates !== false) {
+                    updateCheckTimer = window.setTimeout(() => {
+                        if (!disposed) this.checkForUpdates(false, { silent: true });
+                    }, 3500);
+                }
                 return Promise.all([this.loadSuites(), this.refreshModels(), this.refreshAgents(), this.loadHistory(0)]);
             }).catch(error => {
                 this.reportError(error, "加载配置或题库失败");
@@ -357,6 +368,7 @@ window.sanityDashboard = function () {
                 else if (colorSchemeQuery.removeListener) colorSchemeQuery.removeListener(onColorSchemeChange);
             }
             window.clearInterval(poll);
+            window.clearTimeout(updateCheckTimer);
             this.closeFeed("global");
             this.closeFeed("run");
             if (animation !== null) cancelAnimationFrame(animation);
@@ -576,6 +588,114 @@ window.sanityDashboard = function () {
             if (!this.authCache.exists) return "认证目录不可用";
             if (!this.authCache.has_auth_cache) return "未发现认证缓存";
             return `${this.authCache.auth_files.length} 个缓存文件 · 最早 ${this.fmt(this.authCache.max_age_hours, 1)} 小时前更新`;
+        },
+        get updateBusy() {
+            return ["downloading", "verifying", "extracting", "installing"].includes(this.updateState?.state);
+        },
+        get showUpdateBanner() {
+            return Boolean(this.updateState && (this.updateBusy || (this.updateState.update_available && !this.updateState.ignored)));
+        },
+        get updateProgressValue() {
+            const state = this.updateState?.state;
+            if (state === "installing") return 100;
+            if (state === "downloading" && this.updateState?.total_bytes) {
+                return Math.max(0, Math.min(100, Math.round(this.updateState.progress_percent || 0)));
+            }
+            return null;
+        },
+        get updateProgressText() {
+            const status = this.updateState;
+            if (!status) return "";
+            if (status.state === "downloading") {
+                const mb = bytes => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+                if (status.total_bytes) {
+                    return `${Math.round(status.progress_percent || 0)}% (${mb(status.downloaded_bytes)} / ${mb(status.total_bytes)})`;
+                }
+                return mb(status.downloaded_bytes);
+            }
+            return "";
+        },
+        get updateStageText() {
+            const labels = {
+                checking: "正在检查更新…",
+                downloading: "正在下载新版本…",
+                verifying: "正在校验 SHA-256…",
+                extracting: "正在安全解压并验包…",
+                installing: "准备完成，正在重启应用…",
+            };
+            return labels[this.updateState?.state] || "更新中…";
+        },
+        get updateBadge() {
+            const status = this.updateState;
+            if (this.updateChecking || status?.state === "checking") return ["检查中…", "info"];
+            if (this.updateBusy) return [this.updateStageText, "info"];
+            if (!status || status.state === "idle") return ["未检查", "dim"];
+            if (status.state === "error") return ["更新异常", "bad"];
+            if (status.update_available) {
+                return [status.ignored ? `已忽略 v${status.latest_version}` : `可更新 v${status.latest_version}`, status.ignored ? "dim" : "info"];
+            }
+            return ["已是最新", "good"];
+        },
+        applyUpdateState(state) {
+            if (!state || typeof state !== "object") return;
+            this.updateState = state;
+        },
+        async refreshUpdateStatus() {
+            try {
+                const state = await api("/api/update/status");
+                if (!disposed) this.applyUpdateState(state);
+            } catch {}
+        },
+        async checkForUpdates(force = true, options = {}) {
+            if (this.updateChecking || this.updateBusy) return;
+            this.updateChecking = true;
+            try {
+                const state = await api("/api/update/check", jsonRequest("POST", { force: Boolean(force) }));
+                if (disposed) return;
+                this.applyUpdateState(state);
+                if (!options.silent) {
+                    if (state.state === "error") this.notify(`检查更新失败：${state.error || "请检查网络或代理"}`, "bad");
+                    else if (state.update_available) this.notify(`发现新版本 v${state.latest_version}`, "info");
+                    else this.notify(`当前 v${state.current_version} 已是最新版本`, "good");
+                }
+            } catch (error) {
+                if (!options.silent) this.reportError(error, "检查更新失败");
+            } finally {
+                this.updateChecking = false;
+            }
+        },
+        async installUpdate() {
+            if (this.updateBusy) return;
+            if (this.activeId) {
+                this.notify("当前有诊断任务运行中，请等待完成或中止后再更新", "warn");
+                return;
+            }
+            try {
+                const state = await api("/api/update/install", jsonRequest("POST", {}));
+                if (!disposed) this.applyUpdateState(state);
+                this.notify(`开始下载 v${state.latest_version || ""}，校验完成后将自动重启`, "info");
+            } catch (error) {
+                this.reportError(error, "启动自动更新失败");
+            }
+        },
+        async ignoreCurrentUpdate() {
+            const version = this.updateState?.latest_version;
+            if (!version) return;
+            try {
+                const state = await api("/api/update/ignore", jsonRequest("POST", { version }));
+                if (!disposed) this.applyUpdateState(state);
+                this.notify(`已忽略 v${version}，可随时在设置中重新检查`);
+            } catch (error) {
+                this.reportError(error, "忽略更新失败");
+            }
+        },
+        async clearIgnoredUpdate() {
+            try {
+                const state = await api("/api/update/ignore", jsonRequest("POST", { version: null }));
+                if (!disposed) this.applyUpdateState(state);
+            } catch (error) {
+                this.reportError(error, "恢复更新提示失败");
+            }
         },
         get components() {
             return [
@@ -1003,6 +1123,7 @@ window.sanityDashboard = function () {
                 draft.companion_on_top = Boolean(draft.companion_on_top);
                 draft.pet_edge_cling_enabled = Boolean(draft.pet_edge_cling_enabled);
                 draft.pet_edge_cling_delay_sec = Number(draft.pet_edge_cling_delay_sec);
+                draft.auto_check_updates = Boolean(draft.auto_check_updates);
                 delete draft.openai_api_key_set;
                 delete draft.judge_api_key_set;
 
@@ -1400,6 +1521,9 @@ window.sanityDashboard = function () {
                     }
                     break;
                 }
+                case "update.status":
+                    this.applyUpdateState(payload);
+                    break;
                 case "log.line":
                     this.addLog(Object.hasOwn(SECTIONS, payload.module) ? payload.module : "system",
                         payload.module === "diagnostics" ? `诊断 · ${payload.message}` : payload.message, timestamp, payload.level);
