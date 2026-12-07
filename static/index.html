@@ -1072,7 +1072,7 @@
                                     <span class="chip" :class="updateBadge[1]" role="status" aria-live="polite" x-text="updateBadge[0]"></span>
                                 </div>
                                 <p class="update-meta">
-                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.5.1')"></b></span>
+                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.5.2')"></b></span>
                                     <span x-show="updateState?.latest_version"> · 最新 <b class="mono" x-text="'v' + updateState?.latest_version"></b></span>
                                     <span x-show="updateState?.checked_at" x-text="' · 上次检查 ' + time(updateState?.checked_at, true)"></span>
                                 </p>

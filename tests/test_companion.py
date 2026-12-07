@@ -559,10 +559,24 @@ def windows_companion(tmp_path, monkeypatch):
         GetCursorPos=Mock(),
         GetAsyncKeyState=Mock(return_value=0),
         GetSystemMetrics=Mock(side_effect=metrics.__getitem__),
+        SetWindowRgn=Mock(return_value=1),
+        MonitorFromPoint=Mock(return_value=0),
+        GetMonitorInfoW=Mock(return_value=0),
+    )
+    gdi32 = SimpleNamespace(
+        CreateRectRgn=Mock(side_effect=range(100, 200)),
+        CombineRgn=Mock(return_value=1),
+        DeleteObject=Mock(return_value=1),
+    )
+    dwmapi = SimpleNamespace(
+        DwmSetWindowAttribute=Mock(return_value=0),
+        DwmExtendFrameIntoClientArea=Mock(return_value=0),
     )
     monkeypatch.setattr(desktop_shell, "is_windows", lambda: True)
     monkeypatch.setattr(desktop_shell, "is_macos", lambda: False)
     monkeypatch.setattr(desktop_shell, "_win32_user32", lambda: user32)
+    monkeypatch.setattr(desktop_shell, "_win32_gdi32", lambda: gdi32)
+    monkeypatch.setattr(desktop_shell, "_win32_dwmapi", lambda: dwmapi)
     monkeypatch.setitem(sys.modules, "System", SimpleNamespace(Action=lambda action: action))
     return shell, companion, user32, metrics
 
@@ -630,6 +644,31 @@ def test_windows_drag_without_physical_button_uses_offsets(windows_companion) ->
     assert shell.drag_to_offset(-600, 0) == {"ok": True, "x": -104, "y": 200}
     assert user32.SetWindowPos.call_args.args[2:4] == (-130, 250)
     companion.evaluate_js.assert_not_called()
+
+
+def test_windows_dwm_frame_hit_region_and_monitor_clamp(windows_companion, monkeypatch) -> None:
+    shell, companion, user32, _ = windows_companion
+    gdi32 = desktop_shell._win32_gdi32()
+    dwmapi = desktop_shell._win32_dwmapi()
+
+    shell._prepare_win32_companion()
+    attrs = [call.args[1] for call in dwmapi.DwmSetWindowAttribute.call_args_list]
+    assert attrs == [33, 34]
+    dwmapi.DwmExtendFrameIntoClientArea.assert_called_once()
+
+    res = shell.set_hit_rects([[10, 20, 100, 120], [200, 40, 80, 60]])
+    assert res == {"ok": True, "count": 2}
+    assert gdi32.CreateRectRgn.call_count == 2
+    gdi32.CombineRgn.assert_called_once()
+    assert user32.SetWindowRgn.call_args.args[1] == 100
+
+    shell._sync_win32_hit_region(clear=True)
+    assert user32.SetWindowRgn.call_args.args[1].value is None
+
+    # Per-monitor vertical clamp keeps pet inside current monitor's Y range even if another monitor has y < 0.
+    monkeypatch.setattr(desktop_shell, "_win32_monitor_rect_for_point", lambda px, py, scale: (0, 0, 1000, 800))
+    clamped = shell._drag_clamp_position(200, -500, 476, 524, (-2560, -269, 1000, 800))
+    assert clamped[1] == -(524 - 198)
 
 
 def test_companion_flush_edge_movement_and_left_anchor(tmp_path) -> None:

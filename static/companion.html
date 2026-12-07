@@ -67,7 +67,10 @@
             <path d="M0 1h18q-2 11 4 20Q9 17 2 3Z"></path>
         </svg>
         <div class="panel-content">
-            <header class="panel-header">
+            <header class="panel-header"
+                    @pointerdown="if (!$event.target.closest('button, a, select, input')) pointerDown($event, { noClick: true })"
+                    @pointermove="pointerMove($event)" @pointerup="pointerUp($event)"
+                    @pointercancel="pointerCancel($event)">
                 <div class="identity">
                     <strong x-text="mode === 'pet' ? character.name : 'SanityCheck'"></strong>
                     <span class="vendor-pill" x-show="vendorLabel" x-text="vendorLabel" :title="vendorLabel"></span>

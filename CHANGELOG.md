@@ -10,9 +10,9 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.5.1`（修复 Windows 应用内自更新静默失败：移除 `DETACHED_PROCESS` 互斥标志 + 替换阶段日志与重试加固）
+  - 最新 Tag：`v3.5.2`（Windows 桌宠/悬浮窗改用 DWM 真透明 + Win32 `SetWindowRgn` 彻底修复拖拽交互、弹窗卡顿与多屏主副屏判定）
 - **验证基线**：
-  - `pytest -q`：**831 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**832 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -62,6 +62,17 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.2` — 2026-12-07（Windows 桌宠/悬浮窗 DWM 真透明与 `SetWindowRgn` 命中区重构、弹窗丝滑展开与主副屏精准判定）
+- **彻底解决 Windows 11 桌宠/悬浮窗无法拖拽、交互穿透与弹窗卡顿**（`core/desktop_shell.py`、`static/companion.css`、`static/companion.html`、`static/companion.js`、`tests/test_companion.py`）：
+  - Windows 伴侣窗停用 WinForms `TransparencyKey`（`transparent=not is_windows()`），改在 UI 线程通过 `DwmExtendFrameIntoClientArea(-1)` + `webview.DefaultBackgroundColor = Color.Transparent` 实现真每像素透明，并设置 `DWMWA_BORDER_COLOR = 0xFFFFFFFE` 与 `DWMWCP_DONOTROUND` 消除 Win11 1px 浅色窗框。
+  - 由前端 `set_hit_rects` 驱动原生 Win32 `CreateRectRgn` + `CombineRgn` + `SetWindowRgn`（`24px` 边距）精确裁切可点击区域，彻底消除 `LWA_COLORKEY` 导致的实体区穿透；展开弹窗时直接使用 `.panel` 未缩放布局框并保留关闭过渡期区域，同时将 `.pet-chatter` 纳入命中区，消除弹窗半裁切与卡顿感。
+  - 新增展开态 `.panel-header` 拖拽支持（点击按钮自动放行、轻点不误关弹窗），并补齐 `window` 级指针回退监听与 `pointerMove` 事件去重。
+- **修复多显示器主副屏判定与纵向越界**（`core/desktop_shell.py`、`static/companion.js`）：
+  - Windows 拖拽夹紧改用 `MonitorFromPoint` + `GetMonitorInfoW` 按当前所在显示器真实上下边界夹紧；前端 `onSecondaryScreen(bounds, pet)` 改为按桌宠本体中心点判定，避免主屏靠边被误判成副屏。
+- **测试验证**：`tests/test_companion.py` **39 passed**（新增 Win32 DWM 属性、`SetWindowRgn` 合并/清空与单显示器纵向夹紧单测），`scripts/build_app.py --check` **PASS**，`node --check` 4 份 JS **OK**。
+
+---
 
 ### `v3.5.1` — 2026-12-07（修复 Windows 应用内自更新静默失败与 PowerShell 替换加固）
 - **修复 Windows 应用内自更新关闭后不替换/不重启**（`core/updater.py`、`tests/test_updater.py`）：

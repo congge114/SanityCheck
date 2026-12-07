@@ -71,6 +71,57 @@ def _win32_user32() -> Any:
     return ctypes.windll.user32 if is_windows() else None
 
 
+def _win32_gdi32() -> Any:
+    return ctypes.windll.gdi32 if is_windows() else None
+
+
+def _win32_dwmapi() -> Any:
+    return ctypes.windll.dwmapi if is_windows() else None
+
+
+class _Win32Margins(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+def _win32_hwnd(native: Any) -> ctypes.c_void_p | None:
+    if not is_windows() or is_macos():
+        return None
+    handle = getattr(native, "Handle", None)
+    if handle is None:
+        return None
+    to_int = getattr(handle, "ToInt64", None) or getattr(handle, "ToInt32", None)
+    try:
+        raw = to_int() if callable(to_int) else int(handle)
+        if not isinstance(raw, int) or isinstance(raw, bool) or not raw:
+            return None
+        return ctypes.c_void_p(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _on_win32_main(native: Any, action: Any) -> bool:
+    begin_invoke = getattr(native, "BeginInvoke", None)
+    if getattr(native, "InvokeRequired", False) and callable(begin_invoke):
+        try:
+            try:
+                from System import Action
+            except ImportError:
+                begin_invoke(action)
+            else:
+                begin_invoke(Action(action))
+            return True
+        except Exception:
+            logger.debug("WinForms BeginInvoke failed", exc_info=True)
+            return False
+    action()
+    return True
+
+
 def _win32_cursor_pos() -> tuple[int, int] | None:
     if not is_windows():
         return None
@@ -97,6 +148,37 @@ def _win32_virtual_screen_rect(scale: float) -> tuple[int, int, int, int] | None
     x, y, w, h = (metrics(index) for index in (76, 77, 78, 79))
     if w > 0 and h > 0:
         return round(x / scale), round(y / scale), round((x + w) / scale), round((y + h) / scale)
+    return None
+
+
+class _Win32MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("rcMonitor", ctypes.c_long * 4),
+        ("rcWork", ctypes.c_long * 4),
+        ("dwFlags", ctypes.c_uint),
+    ]
+
+
+def _win32_monitor_rect_for_point(px: int, py: int, scale: float) -> tuple[int, int, int, int] | None:
+    if not is_windows() or is_macos():
+        return None
+    try:
+        from ctypes.wintypes import POINT
+
+        user32 = _win32_user32()
+        hmon = user32.MonitorFromPoint(POINT(int(px), int(py)), 2)
+        if not isinstance(hmon, int) or not hmon:
+            return None
+        info = _Win32MonitorInfo()
+        info.cbSize = ctypes.sizeof(_Win32MonitorInfo)
+        if not user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(info)):
+            return None
+        left, top, right, bottom = info.rcMonitor
+        if right > left and bottom > top:
+            return round(left / scale), round(top / scale), round(right / scale), round(bottom / scale)
+    except Exception:
+        pass
     return None
 
 
@@ -158,7 +240,8 @@ class DesktopShellController:
         self.companion_window = self._webview.create_window(
             "SanityCheck Companion", f"{base_url}/companion", width=w, height=h, x=x, y=y,
             min_size=(120, 64), resizable=False, hidden=True, frameless=True, easy_drag=False, shadow=False,
-            on_top=settings.companion_on_top, transparent=True, background_color="#000000", js_api=self.companion_api,
+            on_top=settings.companion_on_top, transparent=not is_windows(), background_color="#000000",
+            js_api=self.companion_api,
         )
         if (events := getattr(self.main_window, "events", None)) is not None:
             events.closing += self.on_main_closing
@@ -166,7 +249,106 @@ class DesktopShellController:
             events.closing += self.on_companion_closing
             if getattr(getattr(self._webview, "guilib", None), "renderer", None) == "gtkwebkit2":
                 events.before_show += self._prepare_gtk_companion
+            elif is_windows() and hasattr(events, "shown"):
+                events.shown += self._prepare_win32_companion
         return self.main_window, self.companion_window
+
+    def _prepare_win32_companion(self) -> None:
+        if not is_windows() or self.companion_window is None:
+            return
+        native = getattr(self.companion_window, "native", None)
+        if _win32_hwnd(native) is None:
+            return
+        rects = list(self._hit_rects)
+        scale = self._window_scale()
+        max_w = max(1, round(self._bounds[2] * scale))
+        max_h = max(1, round(self._bounds[3] * scale))
+
+        def prepare() -> None:
+            hwnd = _win32_hwnd(native)
+            if hwnd is None:
+                return
+            try:
+                import System.Windows.Forms as WinForms
+                from System.Drawing import Color
+
+                native.FormBorderStyle = getattr(WinForms.FormBorderStyle, "None")
+                native.BackColor = Color.Black
+                browser = getattr(native, "browser", None)
+                webview = getattr(browser, "webview", None)
+                if webview is not None:
+                    webview.DefaultBackgroundColor = Color.Transparent
+            except Exception:
+                logger.debug("Could not configure WinForms surface colors", exc_info=True)
+            try:
+                dwmapi = _win32_dwmapi()
+                no_round = ctypes.c_uint(1)
+                no_border = ctypes.c_uint(0xFFFFFFFE)
+                dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(no_round), ctypes.sizeof(no_round))
+                dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(no_border), ctypes.sizeof(no_border))
+                margins = _Win32Margins(-1, -1, -1, -1)
+                dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
+            except Exception:
+                logger.debug("Could not extend DWM frame into companion window", exc_info=True)
+            self._apply_win32_hit_region_on_ui(native, rects, scale, max_w, max_h)
+
+        _on_win32_main(native, prepare)
+
+    def _apply_win32_hit_region_on_ui(
+        self, native: Any, rects: list[tuple[float, float, float, float]], scale: float, max_w: int, max_h: int,
+    ) -> None:
+        hwnd = _win32_hwnd(native)
+        if hwnd is None:
+            return
+        gdi32 = _win32_gdi32()
+        user32 = _win32_user32()
+        if not rects:
+            try:
+                user32.SetWindowRgn(hwnd, ctypes.c_void_p(0), True)
+            except Exception:
+                logger.debug("Could not clear Win32 hit region", exc_info=True)
+            return
+        pad = 24
+        combined = None
+        try:
+            for x, y, w, h in rects:
+                left = max(0, round((x - pad) * scale))
+                top = max(0, round((y - pad) * scale))
+                right = min(max_w, round((x + w + pad) * scale))
+                bottom = min(max_h, round((y + h + pad) * scale))
+                if right <= left or bottom <= top:
+                    continue
+                part = gdi32.CreateRectRgn(left, top, right, bottom)
+                if not part:
+                    continue
+                if combined is None:
+                    combined = part
+                else:
+                    gdi32.CombineRgn(combined, combined, part, 2)
+                    gdi32.DeleteObject(part)
+            if combined is not None:
+                if not user32.SetWindowRgn(hwnd, combined, True):
+                    gdi32.DeleteObject(combined)
+        except Exception:
+            if combined is not None:
+                try:
+                    gdi32.DeleteObject(combined)
+                except Exception:
+                    pass
+            logger.debug("Could not update Win32 hit region", exc_info=True)
+
+    def _sync_win32_hit_region(self, *, clear: bool = False) -> None:
+        if not is_windows() or self.companion_window is None:
+            return
+        native = getattr(self.companion_window, "native", None)
+        if _win32_hwnd(native) is None:
+            return
+        with self._lock:
+            rects = [] if clear else list(self._hit_rects)
+            scale = self._window_scale()
+            max_w = max(1, round(self._bounds[2] * scale))
+            max_h = max(1, round(self._bounds[3] * scale))
+        _on_win32_main(native, lambda: self._apply_win32_hit_region_on_ui(native, rects, scale, max_w, max_h))
 
     def _prepare_gtk_companion(self) -> None:
         # GTK fixes a non-resizable window's initial size as its minimum.
@@ -267,6 +449,7 @@ class DesktopShellController:
                 self.main_window.hide()
                 self._main_hidden = True
             status = self.status()
+        self._prepare_win32_companion()
         self._on_native_close(self._notify_companion_shown)
         return {"ok": True, **status}
 
@@ -493,6 +676,7 @@ class DesktopShellController:
         with self._lock:
             self._hit_rects = valid
         self._on_cocoa_main(self._sync_macos_click_through)
+        self._sync_win32_hit_region()
         return {"ok": True, "count": len(valid)}
 
     def _window_scale(self) -> float:
@@ -504,10 +688,8 @@ class DesktopShellController:
     def _move_companion_window(self, nx: int, ny: int) -> None:
         if is_windows():
             native = getattr(self.companion_window, "native", None)
-            handle = getattr(native, "Handle", None)
-            if handle is not None:
-                to_int = getattr(handle, "ToInt64", None) or getattr(handle, "ToInt32", None)
-                hwnd = ctypes.c_void_p(to_int() if to_int else int(handle))
+            hwnd = _win32_hwnd(native)
+            if hwnd is not None:
                 scale = self._window_scale()
                 px, py = round(nx * scale), round(ny * scale)
 
@@ -519,19 +701,7 @@ class DesktopShellController:
                     except Exception:
                         logger.debug("Win32 SetWindowPos failed", exc_info=True)
 
-                begin_invoke = getattr(native, "BeginInvoke", None)
-                if getattr(native, "InvokeRequired", False) and callable(begin_invoke):
-                    try:
-                        try:
-                            from System import Action
-                        except ImportError:
-                            begin_invoke(move)
-                        else:
-                            begin_invoke(Action(move))
-                    except Exception:
-                        logger.debug("WinForms BeginInvoke move failed", exc_info=True)
-                else:
-                    move()
+                _on_win32_main(native, move)
                 return
         self.companion_window.move(nx, ny)
 
@@ -599,7 +769,18 @@ class DesktopShellController:
         pw, ph = companion_pet_box(self._companion_layout[1])
         ox = 0 if self._anchor_side == "left" else max(0, w - pw)
         oy = 0 if self._anchor_vertical == "top" else max(0, h - ph)
-        return max(left - ox, min(x, right - ox - pw)), max(work_top - oy, min(y, bottom - oy - ph))
+        clamped_x = max(left - ox, min(x, right - ox - pw))
+        min_y, max_y = work_top - oy, bottom - oy - ph
+        if is_windows() and bounds is not None and _win32_hwnd(getattr(self.companion_window, "native", None)) is not None:
+            scale = self._window_scale()
+            mon = _win32_monitor_rect_for_point(
+                round((clamped_x + ox + pw / 2) * scale),
+                round((y + oy + ph / 2) * scale),
+                scale,
+            )
+            if mon is not None:
+                min_y, max_y = max(work_top, mon[1]) - oy, min(bottom, mon[3]) - oy - ph
+        return clamped_x, max(min_y, min(y, max_y))
 
     def get_companion_bounds(self) -> dict[str, Any]:
         with self._lock:
@@ -682,6 +863,8 @@ class DesktopShellController:
                 ny = max(work_top, bottom - h)
         window = self.companion_window
         if window is not None and (w, h) != (old_w, old_h):
+            if is_windows() and (w > old_w or h > old_h):
+                self._sync_win32_hit_region(clear=True)
             fix_point = _bottom_fix_point(self._webview, anchor_side, anchor_vertical)
             try:
                 inspect.signature(window.resize).bind(w, h, fix_point=fix_point)

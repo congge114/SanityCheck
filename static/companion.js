@@ -16,12 +16,19 @@
     const WALK_SPEED_PX_PER_SEC = 210;
     const randomDelay = (min, max) => min + Math.random() * (max - min);
     const nearestSide = ({ x, width, screen_width }) => x + width / 2 < screen_width / 2 ? "left" : "right";
-    const onSecondaryScreen = (bounds) => (
-        (bounds.x < 0 && (bounds.desktop_min_x ?? -Infinity) < 0) ||
-        (bounds.x + bounds.width > bounds.screen_width && (bounds.desktop_max_x ?? Infinity) > bounds.screen_width) ||
-        (bounds.y < 0 && bounds.desktop_min_y < 0) ||
-        (bounds.y + bounds.height > bounds.screen_height && bounds.desktop_max_y > bounds.screen_height)
-    );
+    const onSecondaryScreen = (bounds, pet = null) => {
+        if (pet) {
+            const cx = pet.x + pet.width / 2;
+            const cy = pet.y + pet.height / 2;
+            return cx < 0 || cx > bounds.screen_width || cy < (bounds.work_top ?? 0) || cy > bounds.screen_height;
+        }
+        return (
+            (bounds.x < 0 && (bounds.desktop_min_x ?? -Infinity) < 0) ||
+            (bounds.x + bounds.width > bounds.screen_width && (bounds.desktop_max_x ?? Infinity) > bounds.screen_width) ||
+            (bounds.y < 0 && bounds.desktop_min_y < 0) ||
+            (bounds.y + bounds.height > bounds.screen_height && bounds.desktop_max_y > bounds.screen_height)
+        );
+    };
     const wallX = (side, { screen_width, width }) => side === "left" ? 0 : Math.max(0, screen_width - width);
     const wallY = (side, { screen_height, height, work_top = 0 }) =>
         side === "top" ? work_top : Math.max(work_top, screen_height - height);
@@ -166,6 +173,7 @@
                     document.addEventListener("mousedown", this._selectListener, true);
                     this.$watch("animationKey", () => this.syncAnimator());
                     this.$watch("hitLayoutKey", () => this.queueHitRects());
+                    this.$watch("chatterLine", () => { if (this.platform === "windows") this.queueHitRects(); });
                     this.$watch("idleActionEligible", () => this.scheduleIdleAction());
                     this.$watch("canPlayIdle", (eligible) => {
                         if (eligible) return;
@@ -356,7 +364,12 @@
                     const root = this.$root;
                     const selector = { pet: ".pet-stage", floating: ".floating-pill", off: ".disabled-mode" }[this.mode];
                     const elements = [root.querySelector(selector)];
-                    if (this.view !== "collapsed" && this.mode !== "off") elements.push(root.querySelector(".panel"));
+                    if ((this.view !== "collapsed" || (this.platform === "windows" && this.panelClosing)) && this.mode !== "off") {
+                        elements.push(root.querySelector(".panel"));
+                    }
+                    if (this.platform === "windows" && this.mode === "pet" && this.view === "collapsed") {
+                        elements.push(root.querySelector(".pet-chatter"));
+                    }
 
                     // x-if can replace the floating pill. Observe the new element as well as the stable canvas root.
                     if (hitObserver && hitRoot !== elements[0]) {
@@ -369,6 +382,10 @@
                     }
                     if (!window.pywebview?.api?.set_hit_rects) return;
                     pendingHitRects = elements.filter(Boolean).map(element => {
+                        if (this.platform === "windows" && element.classList?.contains?.("panel")
+                            && Number.isFinite(element.offsetWidth) && element.offsetWidth > 0 && element.offsetHeight > 0) {
+                            return [element.offsetLeft, element.offsetTop, element.offsetWidth, element.offsetHeight];
+                        }
                         const { x, y, width, height } = element.getBoundingClientRect();
                         return [x, y, width, height];
                     }).filter(([, , width, height]) => width > 0 && height > 0);
@@ -706,8 +723,9 @@
                         this.companionVisible = Boolean(status?.companion_visible);
                         if (this.companionVisible) {
                             const bounds = await this.getCompanionBounds();
+                            const petRect = this.mode === "pet" ? petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, this.petScale) : null;
                             if (bounds?.ok && this.view === "collapsed" && this.edgeState === "none" && !pointer &&
-                                    !(this.platform === "windows" && onSecondaryScreen(bounds))) {
+                                    !(this.platform === "windows" && onSecondaryScreen(bounds, petRect))) {
                                 const workTop = bounds.work_top ?? 0;
                                 const outOfBounds = bounds.x < 0 || bounds.y < workTop
                                     || bounds.x + bounds.width > bounds.screen_width
@@ -774,6 +792,7 @@
                             panelCloseTimer = setTimeout(() => {
                                 this.panelClosing = false;
                                 this.panelView = "collapsed";
+                                if (this.platform === "windows") this.queueHitRects();
                             }, 190);
                         } else this.panelView = view;
                     }
@@ -928,8 +947,8 @@
                         const bounds = await this.getCompanionBounds();
                         if (!valid() || !this.canPlayIdle || pointer) return;
                         if (!bounds?.ok) throw new Error("无法读取窗口位置");
-                        if (this.platform === "windows" && onSecondaryScreen(bounds)) return;
                         const pet = petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, this.petScale);
+                        if (this.platform === "windows" && onSecondaryScreen(bounds, pet)) return;
                         const side = preferredEdge ?? nearestEdge(bounds, this.bubbleSide, this.bubbleVSide, this.petScale);
                         const horizontal = isHorizontalEdge(side);
                         this.edgeState = "walking";
@@ -1091,16 +1110,29 @@
                     await edgeMotion.catch(() => {});
                 },
 
-                pointerDown(event) {
+                pointerDown(event, options = {}) {
                     if (event.button !== 0 || !event.isPrimary || pointer) return;
-                    try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
+                    try { event.currentTarget?.setPointerCapture?.(event.pointerId); } catch {}
                     const drag = pointer = {
                         id: event.pointerId, x: event.screenX, y: event.screenY, dx: 0, dy: 0,
-                        target: event.currentTarget,
+                        target: event.currentTarget, noClick: Boolean(options?.noClick),
                         lastX: event.screenX, lastY: event.screenY, lastTime: event.timeStamp,
                         ready: null, motion: null, framePending: false, version: 0,
-                        maxDistance: 0, peakSpeed: 0,
+                        maxDistance: 0, peakSpeed: 0, cleanup: null,
                     };
+                    if (typeof window?.addEventListener === "function") {
+                        const onWinMove = (e) => { if (pointer === drag && e.currentTarget !== drag.target) this.pointerMove(e); };
+                        const onWinUp = (e) => { if (pointer === drag) this.pointerUp(e); };
+                        const onWinCancel = (e) => { if (pointer === drag) this.pointerCancel(e); };
+                        window.addEventListener("pointermove", onWinMove, true);
+                        window.addEventListener("pointerup", onWinUp, true);
+                        window.addEventListener("pointercancel", onWinCancel, true);
+                        drag.cleanup = () => {
+                            window.removeEventListener("pointermove", onWinMove, true);
+                            window.removeEventListener("pointerup", onWinUp, true);
+                            window.removeEventListener("pointercancel", onWinCancel, true);
+                        };
+                    }
                     const windows = this.desktopMode && this.platform === "windows";
                     if (this.edgeState === "walking") this.leaveEdgeCling({ hop: !windows });
                     if (windows) {
@@ -1122,7 +1154,8 @@
                 },
                 pointerMove(event) {
                     const drag = pointer;
-                    if (!drag || drag.id !== event.pointerId) return;
+                    if (!drag || drag.id !== event.pointerId || event === drag.lastEvent) return;
+                    drag.lastEvent = event;
                     drag.dx = event.screenX - drag.x;
                     drag.dy = event.screenY - drag.y;
                     const dt = Math.max(8, event.timeStamp - drag.lastTime) / 1000;
@@ -1193,7 +1226,7 @@
                         if (drag.winPromise) {
                             dragRelease = drag.winPromise.then(() => nativeCall("end_drag")).catch(() => {});
                         }
-                        this.finishPointerClick(clicked);
+                        this.finishPointerClick(clicked, drag);
                         return;
                     }
                     const snapEpoch = walkEpoch;
@@ -1210,12 +1243,14 @@
                 clearPointer(drag) {
                     pointer = null;
                     cancelAnimationFrame(dragFrame);
+                    try { drag.cleanup?.(); } catch {}
+                    drag.cleanup = null;
                     try {
                         if (drag.target?.hasPointerCapture?.(drag.id)) drag.target.releasePointerCapture(drag.id);
                     } catch {}
                 },
-                finishPointerClick(clicked) {
-                    if (clicked) {
+                finishPointerClick(clicked, drag = null) {
+                    if (clicked && !drag?.noClick) {
                         const now = Date.now();
                         if (now - lastClickAt < 280) this.openMainWindow();
                         else {
@@ -1235,9 +1270,9 @@
                         if (stopped || pointer || snapEpoch !== walkEpoch) return;
                         if (bounds?.ok && this.mode === "pet" && this.view === "collapsed") {
                             if (position) bounds = { ...bounds, x: position.x, y: position.y };
-                            if (!(this.platform === "windows" && onSecondaryScreen(bounds))) {
-                                const scale = this.petScale;
-                                const pet = petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, scale);
+                            const scale = this.petScale;
+                            const pet = petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, scale);
+                            if (!(this.platform === "windows" && onSecondaryScreen(bounds, pet))) {
                                 const distances = edgeDistances(bounds, this.bubbleSide, this.bubbleVSide, scale);
                                 const edge = nearestEdge(bounds, this.bubbleSide, this.bubbleVSide, scale);
                                 if (this.edgeClingEnabled && this.canPlayIdle && distances[edge] <= 20) {
@@ -1269,11 +1304,14 @@
                         dragRelease = this.finishDragDrop(detail, true, walkEpoch, detail)
                             .catch((error) => { if (!stopped) this.edgeMoveFailed(error); });
                     } else {
-                        this.finishPointerClick(true);
+                        this.finishPointerClick(true, drag);
                     }
                 },
                 pointerUp(event) { this.finishPointer(event, true); },
                 pointerCancel(event) {
+                    if (event?.type === "lostpointercapture" && this.platform === "windows" && pointer?.id === event.pointerId) {
+                        return;
+                    }
                     if (pointer?.id === event.pointerId && (pointer.nativeDrag || pointer.winPending)) {
                         pointer.cancelled = true;
                         return;
