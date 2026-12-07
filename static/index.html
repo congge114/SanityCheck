@@ -172,12 +172,15 @@
 
                     <label class="side-field">
                         <span>推理强度</span>
-                        <select class="control select-control" x-model="reasoningEffort" :disabled="!supportsReasoning">
+                        <select class="control select-control" x-model="reasoningEffort" :disabled="!supportsReasoning"
+                                @change="effortTouched = true">
                             <option value="" x-text="supportsReasoning ? defaultEffortLabel : '由软件管理'"></option>
                             <template x-for="effort in effortOptions" :key="effort">
                                 <option :value="effort" x-text="effort"></option>
                             </template>
                         </select>
+                        <small x-show="supportsReasoning" :class="lowEffortSelected ? 'warn' : 'muted'"
+                               x-text="lowEffortSelected ? '当前思考等级偏低，容易导致评测不准，建议改回 high 及以上' : '默认推荐 high 及以上，思考等级过低容易不准'"></small>
                     </label>
 
                     <p class="bad" style="font-size: 11px;" x-show="agent !== 'openai_api' && choosingManualModel && manualModel && !modelValid">
@@ -550,6 +553,29 @@
                                     <span x-text="'思考耗时 ' + ratio(effortGradient?.reasoning_duration_ratio)"></span>
                                 </div>
                                 <p x-text="effortGradient?.summary"></p>
+                            </section>
+
+                            <section class="tokenizer-result" x-show="tokenizerReport" aria-label="Tokenizer 家族指纹检测">
+                                <div class="tokenizer-result-head">
+                                    <h3>Tokenizer 家族指纹</h3>
+                                    <span class="chip" :class="tokenizerState(tokenizerReport?.status)[1]"
+                                          x-text="tokenizerState(tokenizerReport?.status)[0]"></span>
+                                    <span class="chip warn" x-show="tokenizerReport?.aborted_benchmark">已中止后续题库</span>
+                                </div>
+                                <div class="tokenizer-result-metrics mono">
+                                    <strong x-show="tokenizerReport"
+                                            x-text="tokenizerReport ? tokenizerReport.expected_family_label + ' → ' + tokenizerReport.detected_family_label : ''"></strong>
+                                    <span x-show="(tokenizerReport?.confidence ?? 0) > 0"
+                                          x-text="'置信度 ' + fmt((tokenizerReport?.confidence ?? 0) * 100, 0) + '%'"></span>
+                                    <span class="chip dim" x-show="tokenizerReport?.stream_evidence"
+                                          x-text="tokenizerStreamMode(tokenizerReport?.stream_evidence?.digit_mode)"></span>
+                                </div>
+                                <div class="tokenizer-result-metrics mono" x-show="tokenizerReport?.measurements?.length">
+                                    <template x-for="measurement in (tokenizerReport?.measurements ?? [])" :key="measurement.dimension">
+                                        <span x-text="tokenizerDimension(measurement.dimension) + ' ' + fmt(measurement.ratio, 2)"></span>
+                                    </template>
+                                </div>
+                                <p x-text="tokenizerReport?.summary"></p>
                             </section>
 
                             <div class="attribution">
@@ -1036,13 +1062,17 @@
                                 <small>单轮响应硬上限为 600 秒（多轮总预算上限 900 秒），提高倍率不会突破硬上限。</small>
                             </label>
                             <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>
+                            <label class="check-inline"><input type="checkbox" x-model="settingsDraft.tokenizer_fingerprint_enabled">开启前置 Tokenizer 家族指纹检测</label>
+                            <label class="check-inline" x-show="settingsDraft.tokenizer_fingerprint_enabled">
+                                <input type="checkbox" x-model="settingsDraft.tokenizer_abort_on_mismatch">跨家族不匹配时自动中止后续题库
+                            </label>
                             <section class="auth-cache-card update-card" aria-label="软件更新">
                                 <div class="auth-cache-head">
                                     <strong><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg> 软件更新</strong>
                                     <span class="chip" :class="updateBadge[1]" role="status" aria-live="polite" x-text="updateBadge[0]"></span>
                                 </div>
                                 <p class="update-meta">
-                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.4.3')"></b></span>
+                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.5.0')"></b></span>
                                     <span x-show="updateState?.latest_version"> · 最新 <b class="mono" x-text="'v' + updateState?.latest_version"></b></span>
                                     <span x-show="updateState?.checked_at" x-text="' · 上次检查 ' + time(updateState?.checked_at, true)"></span>
                                 </p>

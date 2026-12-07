@@ -7,7 +7,8 @@ from typing import Any, Literal
 from core.models import (
     AppliedModelStandard, AstValidatorSpec, AttributionCode, BaselineComparison, BenchmarkReport,
     BenchmarkSuite, CodexAuthCacheStatus, DimensionScore, EffortGradientReport, FormatValidatorSpec, GatewayStatus,
-    NetworkProbeReport, RoutingConsistencyStatus, SanityScoreResult, SnifferMetricEvent, UnitTestValidatorSpec,
+    NetworkProbeReport, RoutingConsistencyStatus, SanityScoreResult, SnifferMetricEvent, TokenizerFingerprintReport,
+    UnitTestValidatorSpec,
     apply_required_cap, weighted_validator_score,
 )
 from core.profiles import MODEL_PROFILES, ModelProfileSpec
@@ -35,6 +36,20 @@ _BYPASS_EXCLUDED_STATUSES = {"error", "cancelled", "timeout"}
 _GRADE_THRESHOLDS: tuple[tuple[float, Literal["S", "A", "B", "C", "D"]], ...] = (
     (90, "S"), (80, "A"), (65, "B"), (50, "C"), (0, "D"),
 )
+_AGENT_DISPLAY_NAMES: dict[str, str] = {
+    "codex": "Codex",
+    "claude_code": "Claude Code",
+    "gemini_cli": "Gemini / AGY",
+    "openai_api": "API 模型",
+}
+_LOW_REASONING_EFFORTS = {"low", "minimal", "none"}
+
+
+def _agent_display_name(benchmark: BenchmarkReport | None, network: NetworkProbeReport | None) -> str:
+    agent_id = benchmark.agent_id if benchmark is not None else (
+        network.target_agent if network is not None else "codex"
+    )
+    return _AGENT_DISPLAY_NAMES.get(agent_id, "模型")
 
 
 def _effort_ratio(low: float, high: float) -> float | None:
@@ -126,6 +141,7 @@ class SanityScorer:
         self_judge_warning: bool = False,
         standard: AppliedModelStandard | None = None,
         effort_gradient: EffortGradientReport | None = None,
+        tokenizer_report: TokenizerFingerprintReport | None = None,
     ) -> SanityScoreResult:
         profile = profile or MODEL_PROFILES["balanced_coding"]
         applied = standard or AppliedModelStandard(
@@ -164,7 +180,12 @@ class SanityScorer:
         if benchmark_report is None:
             bench, objective, latency, baseline = 0.0, 0.0, 0.0, BaselineComparison()
             raw, cap = ip - penalty, None
-            messages.append("本次只评估网络。运行一套题库即可测量 Codex 算力。")
+            if tokenizer_report is None:
+                messages.append(f"本次只评估网络。运行一套题库即可测量 {_agent_display_name(benchmark_report, network_report)} 算力。")
+            elif tokenizer_report.aborted_benchmark:
+                messages.append("已按本次诊断设置中止后续题库。")
+            else:
+                messages.append("本次未运行题库，分数基于 IP 子分与嗅探扣分。")
         else:
             bench = benchmark_report.weighted_score
             objective = deterministic_score if judge_score is not None and deterministic_score is not None else bench
@@ -205,8 +226,15 @@ class SanityScorer:
                 cap = (76.0, "EFFORT_GRADIENT_FLAT")
         elif effort_gradient is not None and effort_gradient.gradient_status == "inconclusive":
             messages.append(effort_gradient.summary)
-        if gateway in _GATEWAY_CAP:
+        if gateway in _GATEWAY_CAP and (benchmark_report is not None or tokenizer_report is None):
             cap = (45.0, "API_GATEWAY_BLOCKED")
+        tokenizer_alert = tokenizer_report if tokenizer_report and tokenizer_report.status in {
+            "mismatch", "spoofed_usage",
+        } else None
+        if tokenizer_alert is not None:
+            cap = (20.0, "TOKENIZER_USAGE_SPOOFED") if tokenizer_alert.status == "spoofed_usage" else (
+                35.0, "TOKENIZER_FAMILY_MISMATCH"
+            )
         if cap is not None:
             raw = min(raw, cap[0])
         score = round(max(0.0, min(raw, 100.0)), 1)
@@ -271,7 +299,25 @@ class SanityScorer:
                 action = _GRADIENT_ADVICE
             else:
                 messages.extend((gradient_alert.summary, _GRADIENT_ADVICE))
+        if tokenizer_alert is not None:
+            code = AttributionCode.TOKENIZER_FAMILY_MISMATCH
+            title = "疑似伪造 Token 用量" if tokenizer_alert.status == "spoofed_usage" else "Tokenizer 家族不匹配"
+            detail = tokenizer_alert.summary or (
+                f"声明家族为 {tokenizer_alert.expected_family_label}，实测为 {tokenizer_alert.detected_family_label}。"
+            )
+            action = "核对模型 ID 和代理的实际转发目标，使用可信端点复测词表指纹。"
         messages.insert(0, action)
+        if benchmark_report is not None:
+            effort = (benchmark_report.reasoning_effort or "").strip().lower()
+            if effort in _LOW_REASONING_EFFORTS:
+                messages.append(
+                    f"当前思考等级（推理强度）为 {effort}，思考等级过低容易导致分差失真或误判降智，"
+                    "建议将推理强度设为高（high）及以上后复测。"
+                )
+            elif not effort and objective < applied.correctness_full:
+                messages.append(
+                    "本次未显式指定高思考等级，若模型默认推理强度偏低容易导致评测不准，建议在侧边栏或桌宠将推理强度设为高（high）及以上。"
+                )
         if tier == "lite" and benchmark_report is not None and 55 <= score <= 82:
             messages.append("建议切换 standard (~91%) 或 deep (~97%) 档位进行高置信度复测")
         suite_confidence = suite.metadata.detection_confidence if suite is not None else 1.0
@@ -286,6 +332,7 @@ class SanityScorer:
             judge_score=judge_score, judge_divergence_warning=divergence, self_judge_warning=self_judge_warning,
             dimensions=dimensions, applied_standard=applied if benchmark_report else standard,
             effort_gradient=effort_gradient,
+            tokenizer_report=tokenizer_report,
         )
 
 
@@ -599,12 +646,13 @@ def _attribute(
                         f"{reason}导致总分偏低，IP 子分为 {ip:.1f}。{completed_detail}",
                         "已完成题目表现达标；请优先检查代理断流/切换高纯净稳定节点，并排查报错日志后复测。")
 
+    agent_label = _agent_display_name(benchmark, network)
     if benchmark is None:
         if ip < 55:
             return (AttributionCode.IP_RISK_LATENT_WARNING, "网络探针发现 IPPure 风险偏高",
                     f"IP 子分为 {ip:.1f}，本次尚无算力测量。",
                     "先复测出口风险，再运行题库验证实际算力。")
-        return (AttributionCode.HEALTHY_FULL_POWER, "网络探针完成，Codex 算力待评测",
+        return (AttributionCode.HEALTHY_FULL_POWER, f"网络探针完成，{agent_label} 算力待评测",
                 f"IP 子分为 {ip:.1f}。",
                 "运行 standard 或 deep 题库获得算力评分。")
 
@@ -622,6 +670,6 @@ def _attribute(
         return (AttributionCode.IP_RISK_LATENT_WARNING, "当前算力达标但 IPPure 风险偏高",
                 f"评测分 {bench:.1f} 已达标，IP 子分 {ip:.1f} 偏低。",
                 "比较其他出口的 IP 风险与网关状态，保留稳定的出口。")
-    return (AttributionCode.HEALTHY_FULL_POWER, "节点纯净，Codex 处于满血算力状态",
+    return (AttributionCode.HEALTHY_FULL_POWER, f"节点纯净，{agent_label} 处于满血算力状态",
             f"评测分 {bench:.1f}、IP 子分 {ip:.1f}，未命中上述故障条件。",
             "保留本次出口与模型作为后续同档位复测的对照。")

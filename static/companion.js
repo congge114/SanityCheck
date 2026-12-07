@@ -16,6 +16,12 @@
     const WALK_SPEED_PX_PER_SEC = 210;
     const randomDelay = (min, max) => min + Math.random() * (max - min);
     const nearestSide = ({ x, width, screen_width }) => x + width / 2 < screen_width / 2 ? "left" : "right";
+    const onSecondaryScreen = (bounds) => (
+        (bounds.x < 0 && (bounds.desktop_min_x ?? -Infinity) < 0) ||
+        (bounds.x + bounds.width > bounds.screen_width && (bounds.desktop_max_x ?? Infinity) > bounds.screen_width) ||
+        (bounds.y < 0 && bounds.desktop_min_y < 0) ||
+        (bounds.y + bounds.height > bounds.screen_height && bounds.desktop_max_y > bounds.screen_height)
+    );
     const wallX = (side, { screen_width, width }) => side === "left" ? 0 : Math.max(0, screen_width - width);
     const wallY = (side, { screen_height, height, work_top = 0 }) =>
         side === "top" ? work_top : Math.max(work_top, screen_height - height);
@@ -110,12 +116,18 @@
             const systemTheme = matchMedia("(prefers-color-scheme: dark)");
             const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
+            const preferredDefaultEffort = (options) => (
+                options?.length ? (["high", "xhigh", "max", "medium"].find((level) => options.includes(level)) ?? "") : ""
+            );
+
             return {
                 agents, tiers, characters: art.PET_CHARACTERS,
                 config: {}, view: "collapsed", panelView: "collapsed", panelClosing: false, desktopMode: false, companionVisible: false,
+                platform: /win/i.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent) ? "windows" : "other",
                 agent: "codex", modelChoice: "", manualModel: "", currentModel: "", models: [],
                 vendors: [], detectedVendor: null, agentCapabilities: {}, loadingModels: true,
-                tier: "standard", effort: "",
+                tier: "standard", effort: "high", effortTouched: false,
+                tokenizerCheckEnabled: true, tokenizerAbortOnMismatch: true,
                 activeRunId: null, activeAgent: null, activeModel: null,
                 pending: "", cancelling: false, runStartedAt: 0, now: Date.now(),
                 progressLabel: "", caseIndex: 0, caseTotal: 0, caseDone: 0,
@@ -144,6 +156,8 @@
                     window.addEventListener("blur", this._blurListener = () => this.onWindowBlur());
                     window.addEventListener("sanity:outside-click", this._outsideClickListener = () => this.onOutsideClick());
                     window.addEventListener("sanity:native-hover", this._nativeHoverListener = (event) => this.onNativeHover(event?.detail));
+                    window.addEventListener("sanity:native-drag-start", this._nativeDragStartListener = () => this.onNativeDragStart());
+                    window.addEventListener("sanity:native-drag-end", this._nativeDragEndListener = (event) => this.onNativeDragEnd(event.detail));
                     window.addEventListener("focus", this._focusListener = () => this.refreshNativeTransparency());
                     this._selectListener = ({ target }) => {
                         if (target.closest?.(".panel select")) selectGuardUntil = Date.now() + 700;
@@ -199,6 +213,7 @@
                     request("/api/agents").then((items) => {
                         if (!stopped) {
                             this.agentCapabilities = Object.fromEntries(items.map((item) => [item.agent_id, item.supports_reasoning_effort]));
+                            this.syncDefaultEffort();
                         }
                     }).catch(() => {});
                     request("/api/health").then(({ active_run_id }) => {
@@ -228,6 +243,8 @@
                     window.removeEventListener("blur", this._blurListener);
                     window.removeEventListener("sanity:outside-click", this._outsideClickListener);
                     window.removeEventListener("sanity:native-hover", this._nativeHoverListener);
+                    window.removeEventListener("sanity:native-drag-start", this._nativeDragStartListener);
+                    window.removeEventListener("sanity:native-drag-end", this._nativeDragEndListener);
                     window.removeEventListener("focus", this._focusListener);
                     document.removeEventListener("focusin", this._selectListener, true);
                     document.removeEventListener("mousedown", this._selectListener, true);
@@ -622,6 +639,8 @@
                     }
                     if (settings.pet_edge_cling_enabled === false && this.edgeState !== "none") this.leaveEdgeCling();
                     this.config = { ...previous, ...settings };
+                    this.tokenizerCheckEnabled = this.config.tokenizer_fingerprint_enabled !== false;
+                    this.tokenizerAbortOnMismatch = this.config.tokenizer_abort_on_mismatch !== false;
                     this.applyTheme();
                     if (this.config.pet_character !== previous.pet_character) {
                         lastIdlePick = null;
@@ -683,10 +702,12 @@
                     try {
                         const status = await nativeCall("get_desktop_status");
                         if (stopped) return;
+                        if (status?.platform) this.platform = status.platform;
                         this.companionVisible = Boolean(status?.companion_visible);
                         if (this.companionVisible) {
                             const bounds = await this.getCompanionBounds();
-                            if (bounds?.ok && this.view === "collapsed" && this.edgeState === "none" && !pointer) {
+                            if (bounds?.ok && this.view === "collapsed" && this.edgeState === "none" && !pointer &&
+                                    !(this.platform === "windows" && onSecondaryScreen(bounds))) {
                                 const workTop = bounds.work_top ?? 0;
                                 const outOfBounds = bounds.x < 0 || bounds.y < workTop
                                     || bounds.x + bounds.width > bounds.screen_width
@@ -907,6 +928,7 @@
                         const bounds = await this.getCompanionBounds();
                         if (!valid() || !this.canPlayIdle || pointer) return;
                         if (!bounds?.ok) throw new Error("无法读取窗口位置");
+                        if (this.platform === "windows" && onSecondaryScreen(bounds)) return;
                         const pet = petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, this.petScale);
                         const side = preferredEdge ?? nearestEdge(bounds, this.bubbleSide, this.bubbleVSide, this.petScale);
                         const horizontal = isHorizontalEdge(side);
@@ -1030,7 +1052,7 @@
                         }
                     } while (progress < 1);
                 },
-                async leaveEdgeCling({ openBubble = false } = {}) {
+                async leaveEdgeCling({ openBubble = false, hop = true } = {}) {
                     ++walkEpoch;
                     cancelAnimationFrame(walkFrame);
                     clearTimeout(peekTimer);
@@ -1040,7 +1062,7 @@
                     this.edgeState = "none";
                     this.edgeSide = this.walkFacing = null;
                     this.edgePeeking = peekHeld = false;
-                    if (side) {
+                    if (side && hop) {
                         this.waking = wasClinging;
                         const pending = edgeMotion;
                         edgeMotion = (async () => {
@@ -1071,14 +1093,30 @@
 
                 pointerDown(event) {
                     if (event.button !== 0 || !event.isPrimary || pointer) return;
-                    event.currentTarget.setPointerCapture(event.pointerId);
-                    pointer = {
+                    try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
+                    const drag = pointer = {
                         id: event.pointerId, x: event.screenX, y: event.screenY, dx: 0, dy: 0,
+                        target: event.currentTarget,
                         lastX: event.screenX, lastY: event.screenY, lastTime: event.timeStamp,
                         ready: null, motion: null, framePending: false, version: 0,
                         maxDistance: 0, peakSpeed: 0,
                     };
-                    if (this.edgeState === "walking") this.leaveEdgeCling();
+                    const windows = this.desktopMode && this.platform === "windows";
+                    if (this.edgeState === "walking") this.leaveEdgeCling({ hop: !windows });
+                    if (windows) {
+                        drag.winPending = true;
+                        drag.winPromise = dragRelease.then(() => resizeQueue)
+                            .then(() => nativeCall("begin_drag", this.bubbleSide, this.bubbleVSide, true))
+                            .catch(() => null).then((origin) => {
+                                drag.winPending = false;
+                                if (origin?.native_drag) drag.nativeDrag = true;
+                                if (pointer === drag && !drag.nativeDrag) {
+                                    if (drag.cancelled) this.finishPointer({ pointerId: drag.id }, false);
+                                    else this.updatePointerDrag(drag);
+                                }
+                                return origin;
+                            });
+                    }
                     this.clearPat();
                     this.touchActivity();
                 },
@@ -1095,13 +1133,23 @@
                     drag.lastX = event.screenX;
                     drag.lastY = event.screenY;
                     drag.lastTime = event.timeStamp;
+                    if (drag.nativeDrag || drag.winPending) {
+                        if (this.dragging) animator?.setDragVelocity(vx, vy);
+                        return;
+                    }
+                    this.updatePointerDrag(drag, vx, vy);
+                },
+                updatePointerDrag(drag, vx = 0, vy = 0) {
                     if (!drag.ready) {
                         if (Math.hypot(drag.dx, drag.dy) < 5) return;
                         lastClickAt = -Infinity;
                         this.dragging = true;
                         const wake = this.leaveEdgeCling();
-                        drag.ready = dragRelease.then(() => wake).then(() => resizeQueue).then(() => this.desktopMode
-                            ? nativeCall("begin_drag", this.bubbleSide, this.bubbleVSide) : this.previewBounds()).catch(() => {});
+                        drag.ready = dragRelease.then(() => wake).then(() => resizeQueue).then(() => {
+                            if (drag.winPromise) return drag.winPromise;
+                            return this.desktopMode
+                                ? nativeCall("begin_drag", this.bubbleSide, this.bubbleVSide) : this.previewBounds();
+                        }).catch(() => {});
                     }
                     animator?.setDragVelocity(vx, vy);
                     drag.version++;
@@ -1129,21 +1177,23 @@
                 finishPointer(event, clicked) {
                     const drag = pointer;
                     if (!drag || drag.id !== event.pointerId) return;
-                    pointer = null;
-                    cancelAnimationFrame(dragFrame);
-                    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-                        event.currentTarget.releasePointerCapture(event.pointerId);
-                    }
-                    if (!drag.ready) {
-                        if (clicked) {
-                            const now = Date.now();
-                            if (now - lastClickAt < 280) this.openMainWindow();
-                            else {
-                                lastClickAt = now;
-                                this.toggleBubble();
+                    if (drag.nativeDrag || drag.winPending) {
+                        const releaseDistance = Math.hypot(event.screenX - drag.x, event.screenY - drag.y);
+                        if (this.dragging || drag.maxDistance >= 5 || releaseDistance >= 5) {
+                            if (drag.winPending) {
+                                drag.winPromise.then(() => {
+                                    if (!drag.nativeDrag) this.finishPointer({ pointerId: drag.id }, clicked);
+                                });
                             }
+                            return;
                         }
-                        this.touchActivity();
+                    }
+                    this.clearPointer(drag);
+                    if (!drag.ready) {
+                        if (drag.winPromise) {
+                            dragRelease = drag.winPromise.then(() => nativeCall("end_drag")).catch(() => {});
+                        }
+                        this.finishPointerClick(clicked);
                         return;
                     }
                     const snapEpoch = walkEpoch;
@@ -1154,15 +1204,38 @@
                         } finally {
                             if (this.desktopMode) await nativeCall("end_drag");
                         }
-                    }).catch(() => {}).then(async () => {
-                        if (stopped || pointer?.ready) return;
-                        this.dragging = false;
-                        this.touchActivity();
-                        if (pointer || snapEpoch !== walkEpoch) return;
-                        if (this.mode === "pet" && this.view === "collapsed") {
-                            const bounds = await this.getCompanionBounds();
-                            if (stopped || pointer || snapEpoch !== walkEpoch) return;
-                            if (bounds?.ok && this.mode === "pet" && this.view === "collapsed") {
+                    }).catch(() => {}).then(() => this.finishDragDrop(drag, clicked, snapEpoch))
+                        .catch((error) => { if (!stopped) this.edgeMoveFailed(error); });
+                },
+                clearPointer(drag) {
+                    pointer = null;
+                    cancelAnimationFrame(dragFrame);
+                    try {
+                        if (drag.target?.hasPointerCapture?.(drag.id)) drag.target.releasePointerCapture(drag.id);
+                    } catch {}
+                },
+                finishPointerClick(clicked) {
+                    if (clicked) {
+                        const now = Date.now();
+                        if (now - lastClickAt < 280) this.openMainWindow();
+                        else {
+                            lastClickAt = now;
+                            this.toggleBubble();
+                        }
+                    }
+                    this.touchActivity();
+                },
+                async finishDragDrop(drag, clicked, snapEpoch, position = null) {
+                    if (stopped || pointer?.ready || pointer?.nativeDrag) return;
+                    this.dragging = false;
+                    this.touchActivity();
+                    if (pointer || snapEpoch !== walkEpoch) return;
+                    if (this.mode === "pet" && this.view === "collapsed") {
+                        let bounds = await this.getCompanionBounds();
+                        if (stopped || pointer || snapEpoch !== walkEpoch) return;
+                        if (bounds?.ok && this.mode === "pet" && this.view === "collapsed") {
+                            if (position) bounds = { ...bounds, x: position.x, y: position.y };
+                            if (!(this.platform === "windows" && onSecondaryScreen(bounds))) {
                                 const scale = this.petScale;
                                 const pet = petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, scale);
                                 const distances = edgeDistances(bounds, this.bubbleSide, this.bubbleVSide, scale);
@@ -1177,19 +1250,55 @@
                                 await this.normalizePetAnchor(bounds);
                             }
                         }
-                        if (clicked && (drag.maxDistance >= 90 || drag.peakSpeed >= 650)) this.showChatter("drag_drop");
-                    }).catch((error) => { if (!stopped) this.edgeMoveFailed(error); });
+                    }
+                    if (clicked && (drag.maxDistance >= 90 || drag.peakSpeed >= 650)) this.showChatter("drag_drop");
+                },
+                onNativeDragStart() {
+                    if (!pointer || !(pointer.winPending || pointer.nativeDrag)) return;
+                    pointer.nativeDrag = true;
+                    this.dragging = true;
+                    lastClickAt = -Infinity;
+                    this.leaveEdgeCling({ hop: false });
+                },
+                onNativeDragEnd(detail) {
+                    const drag = pointer;
+                    if (!drag || !(drag.winPending || drag.nativeDrag)) return;
+                    this.clearPointer(drag);
+                    this.dragging = false;
+                    if (detail?.dragged) {
+                        dragRelease = this.finishDragDrop(detail, true, walkEpoch, detail)
+                            .catch((error) => { if (!stopped) this.edgeMoveFailed(error); });
+                    } else {
+                        this.finishPointerClick(true);
+                    }
                 },
                 pointerUp(event) { this.finishPointer(event, true); },
-                pointerCancel(event) { this.finishPointer(event, false); },
+                pointerCancel(event) {
+                    if (pointer?.id === event.pointerId && (pointer.nativeDrag || pointer.winPending)) {
+                        pointer.cancelled = true;
+                        return;
+                    }
+                    this.finishPointer(event, false);
+                },
 
+                syncDefaultEffort() {
+                    if (!this.supportsEffort) {
+                        this.effort = "";
+                        return;
+                    }
+                    if ((!this.effortTouched && !this.effort)
+                            || (this.effort && !this.effortOptions.includes(this.effort))) {
+                        this.effort = preferredDefaultEffort(this.effortOptions);
+                    }
+                },
                 selectAgent(id, force = false) {
                     if (!agents.some((option) => option.id === id) || (!force && id === this.agent)) return;
                     this.agent = id;
                     if (!this.busy) this.activeAgent = this.activeModel = null;
                     this.modelChoice = "";
                     this.manualModel = "";
-                    this.effort = "";
+                    this.effort = "high";
+                    this.effortTouched = false;
                     this.models = [];
                     this.currentModel = "";
                     this.detectedVendor = null;
@@ -1214,7 +1323,7 @@
                 },
                 modelQuery() { return new URLSearchParams({ agent_id: this.agent, model: this.effectiveModel }); },
                 async modelChanged() {
-                    if (this.effort && !this.effortOptions.includes(this.effort)) this.effort = "";
+                    this.syncDefaultEffort();
                     const epoch = ++vendorEpoch;
                     const query = this.modelQuery().toString();
                     if (this.detectedVendor) this.detectedVendor = null;
@@ -1251,6 +1360,8 @@
                     const args = {
                         agent_id: this.agent, codex_model: this.effectiveModel || null,
                         reasoning_effort: this.supportsEffort ? this.effort || null : null,
+                        run_tokenizer_check: this.tokenizerCheckEnabled,
+                        abort_on_tokenizer_mismatch: this.tokenizerAbortOnMismatch,
                     };
                     try {
                         const params = this.modelQuery();
@@ -1337,7 +1448,14 @@
                     } else if (event === "network.completed" && runId && runId === this.activeRunId) {
                         this.progressLabel = "网络探测完成，正在准备题目…";
                     } else if (runId && runId === this.activeRunId) {
-                        if (event === "benchmark.case_started") {
+                        if (event === "tokenizer.started") {
+                            this.progressLabel = "验证词表指纹…";
+                        } else if (event === "tokenizer.completed") {
+                            if (payload.aborted_benchmark) this.progressLabel = "词表指纹不匹配，已中止后续题库";
+                            else if (payload.status === "spoofed_usage") this.progressLabel = "疑似伪造 Token 用量";
+                            else if (payload.status === "mismatch") this.progressLabel = "词表指纹不匹配";
+                            else this.progressLabel = "词表指纹检测完成，正在准备题目…";
+                        } else if (event === "benchmark.case_started") {
                             this.setRunPhase("case");
                             this.runCaseContext = { index: payload.index, total: payload.total, title: payload.title };
                             this.showChatter("running_case", 4200, this.runCaseContext);

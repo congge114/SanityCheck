@@ -68,6 +68,33 @@ def test_six_attributions(
     assert score.attribution_detail and score.recommendations
 
 
+@pytest.mark.parametrize(("agent_id", "expected_label"), [
+    ("codex", "Codex"),
+    ("gemini_cli", "Gemini / AGY"),
+    ("claude_code", "Claude Code"),
+    ("openai_api", "API 模型"),
+])
+def test_healthy_attribution_uses_actual_agent_name(agent_id: str, expected_label: str) -> None:
+    report = benchmark(96)
+    report.reasoning_effort = "high"
+    report.agent_id = agent_id
+    net = network_sample(0, GatewayStatus.CLEAN, True)
+    net.target_agent = agent_id
+    score = SanityScorer.score(network_report=net, benchmark_report=report)
+    assert score.attribution_code is AttributionCode.HEALTHY_FULL_POWER
+    assert f"节点纯净，{expected_label} 处于满血算力状态" == score.attribution_title
+
+
+def test_low_reasoning_effort_adds_accuracy_recommendation() -> None:
+    report = benchmark(88)
+    report.reasoning_effort = "low"
+    score = SanityScorer.score(
+        network_report=network_sample(0, GatewayStatus.CLEAN, True),
+        benchmark_report=report,
+    )
+    assert any("思考等级" in item and "high" in item for item in score.recommendations)
+
+
 @pytest.mark.parametrize(("gateway", "effective", "ip_score", "attribution"), [
     (GatewayStatus.CLEAN, True, 80, AttributionCode.SPLIT_ROUTING_HIGH_RISK),
     (GatewayStatus.CF_CHALLENGED, True, 60, AttributionCode.GATEWAY_THROTTLED_OR_BLOCKED),

@@ -131,6 +131,7 @@ class StorageManager:
                 "median_reasoning_duration_ms": "REAL", "reasoning_bypass_count": "INTEGER DEFAULT 0",
                 "standard_label": "TEXT", "dimensions_json": "TEXT",
                 "effort_gradient_status": "TEXT",
+                "tokenizer_status": "TEXT",
             },
             "case_results": {
                 "reasoning_tokens": "INTEGER DEFAULT 0", "reasoning_duration_ms": "REAL DEFAULT 0",
@@ -215,6 +216,12 @@ class StorageManager:
                     seed=excluded.seed, standard_label=excluded.standard_label,
                     dimensions_json=excluded.dimensions_json, effort_gradient_status=excluded.effort_gradient_status
             """, values)
+            columns = await db.execute_fetchall("PRAGMA table_info(diagnostic_runs)")
+            if any(row["name"] == "tokenizer_status" for row in columns):
+                await db.execute(
+                    "UPDATE diagnostic_runs SET tokenizer_status = ? WHERE run_id = ?",
+                    (record.tokenizer_report.status if record.tokenizer_report else None, record.run_id),
+                )
             await db.execute("DELETE FROM case_results WHERE run_id = ?", (record.run_id,))
             await db.executemany("""
                 INSERT INTO case_results (

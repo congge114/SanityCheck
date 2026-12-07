@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import ctypes
 import inspect
+import json
 import logging
 import math
 import threading
+import time
 from typing import Any, Literal
 
 from core.config import AppSettings, ConfigManager
-from core.platform import is_macos
+from core.platform import is_macos, is_windows
 
 PET_SIZE_SCALES: dict[str, float] = {"sm": 0.85, "md": 1.0, "lg": 1.18}
 logger = logging.getLogger(__name__)
@@ -64,6 +67,49 @@ def _safe_call(window: Any, method: str, *args: Any) -> None:
         logger.debug("Desktop window %s failed", method, exc_info=True)
 
 
+def _win32_user32() -> Any:
+    return ctypes.windll.user32 if is_windows() else None
+
+
+def _win32_cursor_pos() -> tuple[int, int] | None:
+    if not is_windows():
+        return None
+    from ctypes.wintypes import POINT
+
+    point = POINT()
+    if _win32_user32().GetCursorPos(ctypes.byref(point)):
+        return point.x, point.y
+    return None
+
+
+def _win32_primary_button_down() -> bool:
+    if not is_windows():
+        return False
+    user32 = _win32_user32()
+    button = 0x02 if user32.GetSystemMetrics(23) else 0x01
+    return bool(user32.GetAsyncKeyState(button) & 0x8000)
+
+
+def _win32_virtual_screen_rect(scale: float) -> tuple[int, int, int, int] | None:
+    if not is_windows():
+        return None
+    metrics = _win32_user32().GetSystemMetrics
+    x, y, w, h = (metrics(index) for index in (76, 77, 78, 79))
+    if w > 0 and h > 0:
+        return round(x / scale), round(y / scale), round((x + w) / scale), round((y + h) / scale)
+    return None
+
+
+def _win32_primary_screen_size(scale: float) -> tuple[int, int] | None:
+    if not is_windows():
+        return None
+    metrics = _win32_user32().GetSystemMetrics
+    w, h = metrics(0), metrics(1)
+    if w > 0 and h > 0:
+        return round(w / scale), round(h / scale)
+    return None
+
+
 class DesktopShellController:
     def __init__(self, webview: Any, config_manager: ConfigManager | None = None) -> None:
         self.main_window: Any = None
@@ -81,6 +127,7 @@ class DesktopShellController:
         self._anchor_vertical: Literal["bottom", "top"] = "bottom"
         self._work_top: int = 0
         self._drag_origin: tuple[int, int] | None = None
+        self._native_drag_token: int = 0
         self._bounds = [1200, 620, *companion_dimensions("pet")]
         self._screen_size = (1440, 900)
         self._companion_layout = ("pet", "md")
@@ -227,6 +274,8 @@ class DesktopShellController:
         with self._lock:
             if self._quitting or self.main_window is None:
                 return {"ok": False, **self.status()}
+            if hide_companion:
+                self._native_drag_token += 1
             self.main_window.show()
             if is_macos() and getattr(self._webview, "guilib", None) is not None:
                 try:
@@ -452,6 +501,40 @@ class DesktopShellController:
         scale = getattr(native, "scale_factor", 1)
         return scale if isinstance(scale, (int, float)) and scale > 0 else 1
 
+    def _move_companion_window(self, nx: int, ny: int) -> None:
+        if is_windows():
+            native = getattr(self.companion_window, "native", None)
+            handle = getattr(native, "Handle", None)
+            if handle is not None:
+                to_int = getattr(handle, "ToInt64", None) or getattr(handle, "ToInt32", None)
+                hwnd = ctypes.c_void_p(to_int() if to_int else int(handle))
+                scale = self._window_scale()
+                px, py = round(nx * scale), round(ny * scale)
+
+                def move() -> None:
+                    try:
+                        _win32_user32().SetWindowPos(
+                            hwnd, ctypes.c_void_p(0), int(px), int(py), 0, 0, 0x0001 | 0x0004 | 0x0010,
+                        )
+                    except Exception:
+                        logger.debug("Win32 SetWindowPos failed", exc_info=True)
+
+                begin_invoke = getattr(native, "BeginInvoke", None)
+                if getattr(native, "InvokeRequired", False) and callable(begin_invoke):
+                    try:
+                        try:
+                            from System import Action
+                        except ImportError:
+                            begin_invoke(move)
+                        else:
+                            begin_invoke(Action(move))
+                    except Exception:
+                        logger.debug("WinForms BeginInvoke move failed", exc_info=True)
+                else:
+                    move()
+                return
+        self.companion_window.move(nx, ny)
+
     def _live_bounds(self, scale: float) -> list[int]:
         bounds = self._bounds.copy()
         events = getattr(self.companion_window, "events", None)
@@ -477,27 +560,59 @@ class DesktopShellController:
             logger.debug("Could not read macOS work area", exc_info=True)
             return 0
 
-    def _clamp_position(self, x: int, y: int, w: int, h: int) -> tuple[int, int]:
-        sw, sh = self._screen_size
-        return max(8, min(x, sw - w - 8)), max(8, self._work_top, min(y, sh - h - 8))
+    def _desktop_bounds(self, scale: float) -> tuple[int, int, int, int]:
+        if is_windows():
+            primary_size = _win32_primary_screen_size(scale)
+            if primary_size is not None:
+                self._screen_size = primary_size
+            virtual_bounds = _win32_virtual_screen_rect(scale)
+            if virtual_bounds is not None:
+                return virtual_bounds
+        try:
+            screens = getattr(self._webview, "screens", None)
+            if screens:
+                rects = []
+                for screen in screens:
+                    x, y = getattr(screen, "x", 0), getattr(screen, "y", 0)
+                    rects.append((x, y, x + screen.width, y + screen.height))
+                left, top, right, bottom = zip(*rects)
+                return (round(min(left) / scale), round(min(top) / scale),
+                        round(max(right) / scale), round(max(bottom) / scale))
+        except Exception:
+            logger.debug("Could not read desktop bounds", exc_info=True)
+        return (0, 0, *self._screen_size)
 
-    def _drag_clamp_position(self, x: int, y: int, w: int, h: int) -> tuple[int, int]:
+    def _clamp_position(
+        self, x: int, y: int, w: int, h: int, bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int]:
+        left, top, right, bottom = bounds or (0, 0, *self._screen_size)
+        work_top = self._work_top if top == 0 else top
+        return max(left + 8, min(x, right - w - 8)), max(top + 8, work_top, min(y, bottom - h - 8))
+
+    def _drag_clamp_position(
+        self, x: int, y: int, w: int, h: int, bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int]:
         if self._companion_layout[0] != "pet" or self._expanded_mode != "collapsed":
-            return self._clamp_position(x, y, w, h)
-        sw, sh = self._screen_size
+            return self._clamp_position(x, y, w, h, bounds)
+        left, top, right, bottom = bounds or (0, 0, *self._screen_size)
+        work_top = self._work_top if top == 0 else top
         pw, ph = companion_pet_box(self._companion_layout[1])
         ox = 0 if self._anchor_side == "left" else max(0, w - pw)
         oy = 0 if self._anchor_vertical == "top" else max(0, h - ph)
-        return max(-ox, min(x, sw - ox - pw)), max(self._work_top - oy, min(y, sh - oy - ph))
+        return max(left - ox, min(x, right - ox - pw)), max(work_top - oy, min(y, bottom - oy - ph))
 
     def get_companion_bounds(self) -> dict[str, Any]:
         with self._lock:
             self._work_top = self._read_macos_work_top()
-            x, y, w, h = self._live_bounds(self._window_scale())
+            scale = self._window_scale()
+            x, y, w, h = self._live_bounds(scale)
+            left, top, right, bottom = self._desktop_bounds(scale)
             sw, sh = self._screen_size
             return {
                 "ok": True, "x": x, "y": y, "width": w, "height": h,
                 "screen_width": sw, "screen_height": sh, "work_top": self._work_top,
+                "desktop_min_x": left, "desktop_min_y": top,
+                "desktop_max_x": right, "desktop_max_y": bottom,
             }
 
     def move_companion_to(
@@ -514,24 +629,26 @@ class DesktopShellController:
                 self._anchor_side = anchor_side
             if anchor_vertical in ("bottom", "top"):
                 self._anchor_vertical = anchor_vertical
-            live_x, live_y, w, h = self._live_bounds(self._window_scale())
+            scale = self._window_scale()
+            live_x, live_y, w, h = self._live_bounds(scale)
+            left, top, right, bottom = self._desktop_bounds(scale) if is_windows() else (0, 0, *self._screen_size)
             sw, sh = self._screen_size
             margin = 0 if allow_flush_edge else 8
-            min_y = self._work_top + margin
-            nx = round(max(margin, min(x, sw - w - margin)))
-            ny = round(max(min_y, min(y, sh - h - margin)))
+            work_top = self._work_top if top == 0 else top
+            nx = round(max(left + margin, min(x, right - w - margin)))
+            ny = round(max(work_top + margin, min(y, bottom - h - margin)))
             if (nx, ny) != (live_x, live_y):
-                self.companion_window.move(nx, ny)
+                self._move_companion_window(nx, ny)
             self._bounds = [nx, ny, w, h]
             edge = None
             if allow_flush_edge:
-                if nx <= 2:
+                if nx <= left + 2:
                     edge = self._anchor_side = "left"
-                elif nx >= sw - w - 2:
+                elif nx >= right - w - 2:
                     edge = self._anchor_side = "right"
-                elif ny <= self._work_top + 2:
+                elif ny <= work_top + 2:
                     edge = self._anchor_vertical = "top"
-                elif ny >= sh - h - 2:
+                elif ny >= bottom - h - 2:
                     edge = self._anchor_vertical = "bottom"
             return {
                 "ok": True, "x": nx, "y": ny, "edge": edge,
@@ -550,17 +667,19 @@ class DesktopShellController:
         x, y, old_w, old_h = self._live_bounds(scale)
         anchor_x = x if anchor_side == "left" else x + old_w - w
         anchor_y = y if anchor_vertical == "top" else y + old_h - h
-        nx, ny = self._clamp_position(anchor_x, anchor_y, w, h)
+        bounds = self._desktop_bounds(scale) if is_windows() else (0, 0, *self._screen_size)
+        nx, ny = self._clamp_position(anchor_x, anchor_y, w, h, bounds)
         if settings.companion_mode == "pet":
-            sw, sh = self._screen_size
-            if anchor_side == "left" and x == 0:
-                nx = 0
-            elif anchor_side == "right" and x == max(0, sw - old_w):
-                nx = max(0, sw - w)
-            if y == self._work_top:
-                ny = self._work_top
-            elif y == max(self._work_top, sh - old_h):
-                ny = max(self._work_top, sh - h)
+            left, top, right, bottom = bounds
+            work_top = self._work_top if top == 0 else top
+            if anchor_side == "left" and x == left:
+                nx = left
+            elif anchor_side == "right" and x == max(left, right - old_w):
+                nx = max(left, right - w)
+            if y == work_top:
+                ny = work_top
+            elif y == max(work_top, bottom - old_h):
+                ny = max(work_top, bottom - h)
         window = self.companion_window
         if window is not None and (w, h) != (old_w, old_h):
             fix_point = _bottom_fix_point(self._webview, anchor_side, anchor_vertical)
@@ -578,9 +697,9 @@ class DesktopShellController:
             if (nx, ny) != (anchor_x, anchor_y) or (fix_point is None and anchor_vertical == "top") or (
                 (nx, ny) != (x, y) and (fix_point is None or renderer == "gtkwebkit2")
             ):
-                window.move(nx, ny)
+                self._move_companion_window(nx, ny)
         elif window is not None and (nx, ny) != (x, y):
-            window.move(nx, ny)
+            self._move_companion_window(nx, ny)
         self._bounds = [nx, ny, w, h]
         self._expanded_mode = mode
         self._anchor_side = anchor_side
@@ -600,18 +719,21 @@ class DesktopShellController:
                 return self._resize(self._config.load(), mode, width, height, anchor_side, anchor_vertical)
             self._expanded_mode, self._anchor_side = mode, anchor_side
             self._anchor_vertical = anchor_vertical
-            x, y, w, h = self._live_bounds(self._window_scale())
-            sw, sh = self._screen_size
-            nx = min(max(0, x), max(0, sw - w))
-            ny = max(self._work_top, min(y, sh - h))
+            scale = self._window_scale()
+            x, y, w, h = self._live_bounds(scale)
+            left, top, right, bottom = self._desktop_bounds(scale) if is_windows() else (0, 0, *self._screen_size)
+            nx = min(max(left, x), max(left, right - w))
+            work_top = self._work_top if top == 0 else top
+            ny = max(work_top, min(y, bottom - h))
             if self.companion_window is not None and (nx, ny) != (x, y):
-                self.companion_window.move(nx, ny)
+                self._move_companion_window(nx, ny)
             self._bounds = [nx, ny, w, h]
             return {"ok": True, "mode": mode, "width": w, "height": h, "x": nx, "y": ny}
 
     def begin_drag(
         self, anchor_side: Literal["left", "right"] | None = None,
         anchor_vertical: Literal["bottom", "top"] | None = None,
+        defer_threshold: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._quitting or not self._companion_visible:
@@ -620,10 +742,70 @@ class DesktopShellController:
                 self._anchor_side = anchor_side
             if anchor_vertical in ("bottom", "top"):
                 self._anchor_vertical = anchor_vertical
-            self._bounds = self._live_bounds(self._window_scale())
-            x, y = self._bounds[:2]
+            scale = self._window_scale()
+            self._bounds = self._live_bounds(scale)
+            x, y, w, h = self._bounds
             self._drag_origin = (x, y)
-            return {"ok": True, "x": x, "y": y}
+            self._native_drag_token += 1
+            native = getattr(self.companion_window, "native", None)
+            cursor = None
+            if is_windows() and getattr(native, "Handle", None) is not None and _win32_primary_button_down():
+                cursor = _win32_cursor_pos()
+                if cursor is not None:
+                    threading.Thread(
+                        target=self._run_windows_native_drag,
+                        args=(self._native_drag_token, x, y, *cursor, scale, w, h, defer_threshold),
+                        daemon=True,
+                    ).start()
+            return {"ok": True, "x": x, "y": y, "native_drag": cursor is not None}
+
+    def _run_windows_native_drag(
+        self, token: int, x: int, y: int, cx: int, cy: int, scale: float, w: int, h: int,
+        defer_threshold: bool,
+    ) -> None:
+        started = not defer_threshold
+        nx, ny = x, y
+        last_dx = last_dy = max_distance = peak_speed = 0.0
+        last_time = time.monotonic()
+        notify_start = started
+        while token == self._native_drag_token and not self._quitting:
+            cursor = _win32_cursor_pos()
+            down = _win32_primary_button_down()
+            if cursor is not None:
+                dx, dy = (cursor[0] - cx) / scale, (cursor[1] - cy) / scale
+                now = time.monotonic()
+                distance = math.hypot(dx, dy)
+                max_distance = max(max_distance, distance)
+                peak_speed = max(peak_speed, math.hypot(dx - last_dx, dy - last_dy) / max(0.008, now - last_time))
+                last_dx, last_dy, last_time = dx, dy, now
+                if not started and distance >= 5.0:
+                    started = notify_start = True
+                if started:
+                    with self._lock:
+                        if token != self._native_drag_token or self._quitting:
+                            return
+                        nx, ny = self._drag_clamp_position(x + round(dx), y + round(dy), w, h,
+                                                          self._desktop_bounds(scale))
+                        if [nx, ny] != self._bounds[:2]:
+                            self._move_companion_window(nx, ny)
+                            self._bounds[:2] = [nx, ny]
+            if notify_start and token == self._native_drag_token:
+                _safe_call(self.companion_window, "evaluate_js",
+                           'window.dispatchEvent(new CustomEvent("sanity:native-drag-start"))')
+                notify_start = False
+            if not down:
+                break
+            time.sleep(0.01)
+
+        with self._lock:
+            if token != self._native_drag_token or self._quitting:
+                return
+            self._drag_origin = None
+        detail = {"dragged": started}
+        if started:
+            detail.update(x=nx, y=ny, maxDistance=max_distance, peakSpeed=peak_speed)
+        _safe_call(self.companion_window, "evaluate_js",
+                   f'window.dispatchEvent(new CustomEvent("sanity:native-drag-end", {{detail: {json.dumps(detail)}}}))')
 
     def drag_to_offset(self, dx: float, dy: float) -> dict[str, Any]:
         with self._lock:
@@ -632,14 +814,16 @@ class DesktopShellController:
             if not all(isinstance(offset, (int, float)) and math.isfinite(offset) for offset in (dx, dy)):
                 return {"ok": False}
             x, y = self._drag_origin
-            nx, ny = self._drag_clamp_position(x + round(dx), y + round(dy), *self._bounds[2:])
+            bounds = None if is_macos() else self._desktop_bounds(self._window_scale())
+            nx, ny = self._drag_clamp_position(x + round(dx), y + round(dy), *self._bounds[2:], bounds)
             if [nx, ny] != self._bounds[:2]:
-                self.companion_window.move(nx, ny)
+                self._move_companion_window(nx, ny)
                 self._bounds[:2] = [nx, ny]
             return {"ok": True, "x": nx, "y": ny}
 
     def end_drag(self) -> dict[str, Any]:
         with self._lock:
+            self._native_drag_token += 1
             self._drag_origin = None
             return {"ok": True}
 
@@ -679,6 +863,7 @@ class DesktopShellController:
             if self._quitting:
                 return {"ok": True, "quitting": True}
             self._quitting = True
+            self._native_drag_token += 1
             self._companion_visible = False
             self._stop_macos_click_through()
         if getattr(self._webview, "guilib", None) is not None:
@@ -698,6 +883,7 @@ class DesktopShellController:
             return {
                 "desktop_mode": True, "main_visible": not self._main_hidden,
                 "companion_visible": self._companion_visible, "expanded_mode": self._expanded_mode,
+                "platform": "windows" if is_windows() else ("macos" if is_macos() else "other"),
             }
 
 
@@ -756,8 +942,9 @@ class CompanionWindowJsApi(MainWindowJsApi):
     def begin_drag(
         self, anchor_side: Literal["left", "right"] | None = None,
         anchor_vertical: Literal["bottom", "top"] | None = None,
+        defer_threshold: bool = False,
     ) -> dict[str, Any]:
-        return self._controller.begin_drag(anchor_side, anchor_vertical)
+        return self._controller.begin_drag(anchor_side, anchor_vertical, defer_threshold)
 
     def drag_to_offset(self, dx: float, dy: float) -> dict[str, Any]:
         return self._controller.drag_to_offset(dx, dy)

@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.4.3-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.5.0-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-776%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-831%20Passed-10B981"/>
 </p>
 
 ---
@@ -33,10 +33,15 @@
 
 ## 核心特性
 
+### 0. Stage 1 · 前置 Tokenizer 家族指纹闸门（先验家族，再进题库）
+- **两段式精准防套壳**：评测启动后先运行前置 Tokenizer 词表指纹校验（全 Runner 差分 `input_tokens` 正交向量 + `openai_api` 流式 SSE 数字分块防伪），第一时间揪出跨家族换芯或伪造 `usage.prompt_tokens` 的劣质中转站（高置信度不匹配默认中止后续题库并触发 `TOKENIZER_FAMILY_MISMATCH` 封顶告警），确认家族后再进入 Stage 2 型号专属题库排查同家族降智。
+
 ### 1. 10 型号专属分级题库 + 4 档能力自适应矩阵
 - **按具体型号与推理强度动态定标**：内置 4 档能力阶梯（`apex / flagship / balanced / fast`）与 **10 套独立型号专属题库**（覆盖 **GPT-6.2 Astra / GPT-6.2 Sol / GPT-6.1 Terra / GPT-6.1 Luna / GPT-5.6 Luna**、**Claude Fable 5.2 (Mythos 5.2) / Claude Opus**、**Gemini 4 Carbon / Neon / Hydrogen**，每型号含 `lite / standard / deep / ultra` 4 档），自动识别当前模型匹配对应难度题库，并支持一键跨型号对测（满血轻量模型做专属题可拿高分，跨级做强模型题则明显拉开分差）。
 - **题库级多模型标准（`model_standards`）**：任何内置或自定义导入的题库都可声明最多 32 条 `model_standards`（采用安全 glob 匹配，支持 `|` 组合与精确强度匹配），优先级为：**题库自定义标准 > 内置模型矩阵 > 通用评判画像**。
 - 左侧边栏实时预览当前「软件 + 模型 + 强度 + 题库」命中的标准与达标/满血目标；题库管理抽屉支持预览所有标准规则并导出自带三家模型标准示例的 YAML / JSON 模板。
+
+> **推理强度（思考等级）建议**：SanityCheck 默认选中 **高（`high`）** 思考等级。推理强度设得过低（如 `low` / `minimal` / `none`）会显著压缩模型思考链路，容易导致高难分水岭题表现失真或误判降智；日常排查建议始终保持 `high` 及以上（双强度梯度对比场景除外）。
 
 ### 2. 四维降智雷达与 0–100 满血指数（Sanity Score）
 不再只靠单一总分判断，结果卡直接以 **Chart.js 四维雷达图（实测 vs 当前模型×强度达标线）** 与分项对照表呈现四个独立维度：

@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import warnings
 from enum import Flag, auto
 from io import BytesIO
@@ -36,7 +37,10 @@ DEFAULTS = {
 WEB_STATUS = {
     "desktop_mode": False, "main_visible": True, "companion_visible": False, "expanded_mode": "collapsed",
 }
-DESKTOP_STATUS = WEB_STATUS | {"desktop_mode": True}
+DESKTOP_STATUS = WEB_STATUS | {
+    "desktop_mode": True,
+    "platform": "windows" if desktop_shell.is_windows() else ("macos" if desktop_shell.is_macos() else "other"),
+}
 
 
 @pytest.fixture
@@ -507,7 +511,7 @@ def test_drag_clamp_and_live_config(tmp_path) -> None:
     shell, config, main, companion = make_shell(tmp_path)
     shell.show_companion()
     assert shell.drag_to_offset(20, 20) == {"ok": False}
-    assert shell.begin_drag() == {"ok": True, "x": 496, "y": 200}
+    assert shell.begin_drag() == {"ok": True, "x": 496, "y": 200, "native_drag": False}
     # Collapsed pet (right, bottom): pet box (176x198) reaches screen (0, 0) and (824, 602).
     assert shell.drag_to_offset(-900, -900) == {"ok": True, "x": -300, "y": -326}
     assert shell.drag_to_offset(900, 900) == {"ok": True, "x": 524, "y": 276}
@@ -537,13 +541,105 @@ def test_drag_clamp_and_live_config(tmp_path) -> None:
     assert shell.companion_api.begin_drag() == {"ok": False}
 
 
+@pytest.fixture
+def windows_companion(tmp_path, monkeypatch):
+    shell, _, _, companion = make_shell(tmp_path)
+    shell.show_companion()
+    companion.evaluate_js.reset_mock()
+    companion.native = SimpleNamespace(
+        Handle=SimpleNamespace(ToInt64=lambda: 0x100000001),
+        InvokeRequired=True,
+        BeginInvoke=Mock(side_effect=lambda action: action()),
+        scale_factor=1.25,
+    )
+    companion.x, companion.y, companion.width, companion.height = 620, 250, 595, 655
+    metrics = {0: 1250, 1: 1000, 23: 0, 76: -3200, 77: 0, 78: 4450, 79: 1000}
+    user32 = SimpleNamespace(
+        SetWindowPos=Mock(),
+        GetCursorPos=Mock(),
+        GetAsyncKeyState=Mock(return_value=0),
+        GetSystemMetrics=Mock(side_effect=metrics.__getitem__),
+    )
+    monkeypatch.setattr(desktop_shell, "is_windows", lambda: True)
+    monkeypatch.setattr(desktop_shell, "is_macos", lambda: False)
+    monkeypatch.setattr(desktop_shell, "_win32_user32", lambda: user32)
+    monkeypatch.setitem(sys.modules, "System", SimpleNamespace(Action=lambda action: action))
+    return shell, companion, user32, metrics
+
+
+def test_windows_move_uses_ui_thread_without_activation(windows_companion) -> None:
+    shell, companion, user32, _ = windows_companion
+    shell._move_companion_window(-100, 48)
+    companion.native.BeginInvoke.assert_called_once()
+    hwnd, insert_after, x, y, w, h, flags = user32.SetWindowPos.call_args.args
+    assert hwnd.value == 0x100000001
+    assert insert_after.value is None
+    assert (x, y, w, h) == (-125, 60, 0, 0)
+    assert flags == 0x15 and not flags & 0x40
+    assert companion.moves == []
+
+
+def test_windows_native_drag_threshold_and_virtual_desktop(windows_companion) -> None:
+    shell, companion, user32, _ = windows_companion
+    positions = iter([(100, 200), (106, 200), (107, 200), (-3400, 200), (-4000, 200), (-4000, 200)])
+
+    def get_cursor(point):
+        point._obj.x, point._obj.y = next(positions)
+        return 1
+
+    user32.GetCursorPos.side_effect = get_cursor
+    user32.GetAsyncKeyState.side_effect = [0x8000] * 5 + [0]
+    ended = threading.Event()
+
+    def on_event(script):
+        if "sanity:native-drag-end" in script:
+            ended.set()
+
+    companion.evaluate_js.side_effect = on_event
+    assert shell.companion_api.begin_drag("left", "top", defer_threshold=True) == {
+        "ok": True, "x": 496, "y": 200, "native_drag": True,
+    }
+    assert ended.wait(2)
+    assert [call.args[2:4] for call in user32.SetWindowPos.call_args_list] == [
+        (628, 250), (-2880, 250), (-3200, 250),
+    ]
+    start, end = (call.args[0] for call in companion.evaluate_js.call_args_list)
+    assert "sanity:native-drag-start" in start
+    assert "sanity:native-drag-end" in end and '"dragged": true' in end and '"x": -2560' in end
+    assert "maxDistance" in end and "peakSpeed" in end
+    assert shell.drag_to_offset(0, 0) == {"ok": False}
+    assert shell.get_companion_bounds()["desktop_min_x"] == -2560
+    assert shell.get_companion_bounds()["screen_width"] == 1000
+
+
+def test_windows_primary_button_respects_swapped_buttons(windows_companion) -> None:
+    _, _, user32, metrics = windows_companion
+    metrics[23] = 1
+    user32.GetAsyncKeyState.return_value = 0x8000
+    assert desktop_shell._win32_primary_button_down()
+    user32.GetAsyncKeyState.assert_called_once_with(0x02)
+
+
+def test_windows_drag_without_physical_button_uses_offsets(windows_companion) -> None:
+    shell, companion, user32, _ = windows_companion
+    assert shell.status()["platform"] == "windows"
+    assert shell.begin_drag("left", "top", defer_threshold=True) == {
+        "ok": True, "x": 496, "y": 200, "native_drag": False,
+    }
+    user32.GetCursorPos.assert_not_called()
+    assert shell.drag_to_offset(-600, 0) == {"ok": True, "x": -104, "y": 200}
+    assert user32.SetWindowPos.call_args.args[2:4] == (-130, 250)
+    companion.evaluate_js.assert_not_called()
+
+
 def test_companion_flush_edge_movement_and_left_anchor(tmp_path) -> None:
     shell, config, _, companion = make_shell(tmp_path)
     shell.show_companion()
     companion.move(320, 475)
     api = shell.companion_api
     screen = {"ok": True, "screen_width": 1000, "screen_height": 800, "work_top": 0}
-    assert api.get_companion_bounds() == screen | {"x": 320, "y": 475, "width": 476, "height": 524}
+    desktop = screen | {"desktop_min_x": 0, "desktop_min_y": 0, "desktop_max_x": 1000, "desktop_max_y": 800}
+    assert api.get_companion_bounds() == desktop | {"x": 320, "y": 475, "width": 476, "height": 524}
     assert api.move_companion_to(0, 0) == screen | {"x": 0, "y": 0, "edge": "left"}
     assert api.move_companion_to(1000, 800) == screen | {"x": 524, "y": 276, "edge": "right"}
     assert api.move_companion_to(300, 0) == screen | {"x": 300, "y": 0, "edge": "top"}
@@ -564,11 +660,11 @@ def test_companion_flush_edge_movement_and_left_anchor(tmp_path) -> None:
 
     api.move_companion_to(0, 500)
     shell.on_config_updated(config.update({"pet_size": "lg"}))
-    assert api.get_companion_bounds() == screen | {"x": 0, "y": 240, "width": 520, "height": 560}
+    assert api.get_companion_bounds() == desktop | {"x": 0, "y": 240, "width": 520, "height": 560}
 
     api.move_companion_to(200, 0, True, "left", "top")
     shell.on_config_updated(config.update({"pet_size": "md"}))
-    assert api.get_companion_bounds() == screen | {"x": 200, "y": 0, "width": 476, "height": 524}
+    assert api.get_companion_bounds() == desktop | {"x": 200, "y": 0, "width": 476, "height": 524}
     shell.quit_app()
     assert api.move_companion_to(500, 100) == {"ok": False}
 
@@ -823,6 +919,7 @@ const verdict = (sanity_score, weighted_score, attribution_code = 'HEALTHY', app
         network_report: { ip_composite_score: 91 },
     });
 assert.equal(verdict(96.4, 92).mood, 'full');
+assert.equal(verdict(94.2, 100, 'HEALTHY_FULL_POWER').mood, 'full');
 assert.equal(verdict(85, 88, 'HEALTHY', {correctness_full: 88}).mood, 'full');
 assert.equal(verdict(82, 75).mood, 'pass');
 assert.equal(verdict(74, 72, 'HEALTHY', {correctness_pass: 72}).mood, 'pass');

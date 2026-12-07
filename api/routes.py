@@ -19,7 +19,8 @@ from core.events import EventBus
 from core.models import (
     AgentId, AgentStatusItem, AppliedModelStandard, BenchmarkReport, BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus,
     CodexAuthResetResult, CodexModelsResponse, DiagnosticRunRecord, ModelStandardRule, NetworkProbeReport,
-    ModelTrackInfo, ModelVendorInfo, SnifferMetricEvent, SnifferStatus, VendorDetectionResult, utc_now,
+    ModelTrackInfo, ModelVendorInfo, SnifferMetricEvent, SnifferStatus, TokenizerFingerprintReport,
+    VendorDetectionResult, utc_now,
 )
 from core.notifier import send_notification
 from core.paths import get_data_dir
@@ -44,6 +45,7 @@ from probe.runners import BaseAgentRunner, RUNNER_REGISTRY, create_runner
 from probe.runners.base import redact_secrets
 from probe.runners.openai_api import valid_api_model
 from probe.suite_loader import SuiteLoader, SuiteValidationError
+from probe.tokenizer_fingerprint import TokenizerFingerprinter
 
 router = APIRouter(prefix="/api")
 _MAX_UPLOAD = 2 * 1024 * 1024
@@ -51,6 +53,7 @@ _NON_CACHE_BUSTING_CONFIG_KEYS = {
     "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
     "companion_on_top", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
     "auto_check_updates", "ignored_update_version",
+    "tokenizer_fingerprint_enabled", "tokenizer_abort_on_mismatch",
 }
 logger = logging.getLogger(__name__)
 
@@ -61,11 +64,16 @@ class NetworkRequest(BaseModel):
     agent_id: AgentId = "codex"
 
 
-class DiagnosticRequest(NetworkRequest):
-    suite_id: str | None = "standard"
+class TokenizerProbeRequest(NetworkRequest):
     codex_model: str | None = None
+
+
+class DiagnosticRequest(TokenizerProbeRequest):
+    suite_id: str | None = "standard"
     reasoning_effort: str | None = None
     run_network: bool = True
+    run_tokenizer_check: bool = False
+    abort_on_tokenizer_mismatch: bool | None = None
     seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
     model_profile: ModelProfileId = "auto"
     enable_judge: bool | None = None
@@ -249,8 +257,8 @@ class AppServices:
                     raise HTTPException(422, "Invalid comparison reasoning effort")
             if args.effort_gradient_check and args.suite_id is None:
                 raise HTTPException(422, "Effort gradient check requires a benchmark suite")
-            if args.suite_id is None and not args.run_network:
-                raise HTTPException(422, "Enable the network probe or select a benchmark suite")
+            if args.suite_id is None and not args.run_network and not args.run_tokenizer_check:
+                raise HTTPException(422, "Enable a probe or select a benchmark suite")
             suite = await _get_suite(self, args.suite_id) if args.suite_id is not None else None
             settings = await asyncio.to_thread(self.config.load)
             agent_id = args.agent_id if "agent_id" in args.model_fields_set else settings.default_agent
@@ -259,7 +267,7 @@ class AppServices:
             model = args.codex_model
             if model is None and agent_id == "codex":
                 model = settings.codex_model or current_model
-            elif model is None and suite is not None:
+            elif model is None and (suite is not None or args.run_tokenizer_check):
                 catalog = await discover_agent_models(agent_id, settings)
                 model = catalog.current_model
                 if agent_id == "openai_api":
@@ -329,7 +337,16 @@ class AppServices:
         run_id = record.run_id
         evaluator = LLMJudgeEvaluator(settings) if record.judge_enabled else None
         effective_proxy = (args.proxy_override if args.proxy_override is not None else settings.proxy_override)
+        run_settings = settings.model_copy(update={"proxy_override": effective_proxy}) if (
+            args.proxy_override is not None
+        ) else settings
+        abort_on_mismatch = (
+            settings.tokenizer_abort_on_mismatch
+            if args.abort_on_tokenizer_mismatch is None else args.abort_on_tokenizer_mismatch
+        )
         low_report = None
+        runner = None
+        benchmark_aborted = False
         try:
             await self.event_bus.publish("run.started", {
                 "run_id": run_id, "suite_id": record.suite_id, "tier": record.tier,
@@ -349,11 +366,24 @@ class AppServices:
                             task.cancel()
                     await asyncio.gather(probe, stopper, return_exceptions=True)
 
-            if suite is not None and not cancel.is_set():
-                run_settings = settings.model_copy(update={"proxy_override": args.proxy_override}) if (
-                    args.proxy_override is not None
-                ) else settings
+            if args.run_tokenizer_check and not cancel.is_set():
                 runner = self.runner_for(record.agent_id, run_settings)
+                await self.event_bus.publish("tokenizer.started", {"agent_id": record.agent_id}, run_id)
+                report = record.tokenizer_report = await TokenizerFingerprinter(runner).run(
+                    record.codex_model, cancel_event=cancel,
+                )
+                benchmark_aborted = (
+                    suite is not None and abort_on_mismatch and report.status in {"mismatch", "spoofed_usage"}
+                    and report.confidence >= 0.78
+                )
+                report.aborted_benchmark = benchmark_aborted
+                await self.event_bus.publish("tokenizer.completed", report.model_dump(mode="json"), run_id)
+                if benchmark_aborted:
+                    await self.event_bus.log("warn", "diagnostics", "词表指纹不匹配，已中止后续题库。", run_id)
+
+            if suite is not None and not benchmark_aborted and not cancel.is_set():
+                if runner is None:
+                    runner = self.runner_for(record.agent_id, run_settings)
                 secrets = tuple(sorted({
                     value for value in (*judge_secrets(settings), (effective_proxy or "").strip(),
                                         settings.openai_api_base_url, settings.judge_base_url) if value
@@ -399,7 +429,7 @@ class AppServices:
                 record.status = "cancelled"
             elif record.status == "running":
                 samples, recent_runs, auth_cache = [], [], None
-                if suite is not None:
+                if record.benchmark_report is not None:
                     samples, recent_runs = await asyncio.gather(
                         self.storage.get_baseline_samples(record.tier, record.codex_model, agent_id=record.agent_id,
                                                           reasoning_effort=active.reasoning_effort),
@@ -434,6 +464,7 @@ class AppServices:
                         recent_runs=recent_runs, auth_cache=auth_cache,
                         profile=profile, standard=standard, self_judge_warning=self_judging,
                         effort_gradient=record.effort_gradient,
+                        tokenizer_report=record.tokenizer_report,
                     )
                     record.status = "completed"
         except asyncio.CancelledError:
@@ -694,6 +725,28 @@ async def probe_network(
     report = await services.run_network_probe(args, settings, agent_id)
     await services.storage.save_ip_probe(report)
     return report
+
+
+@router.post("/probe/tokenizer")
+async def probe_tokenizer(
+    request: Request, args: Annotated[TokenizerProbeRequest, Body()] = TokenizerProbeRequest(),
+) -> TokenizerFingerprintReport:
+    services = _services(request)
+    settings = await asyncio.to_thread(services.config.load)
+    agent_id = args.agent_id if "agent_id" in args.model_fields_set else settings.default_agent
+    model = args.codex_model
+    if model is None and agent_id == "codex":
+        config = await asyncio.to_thread(read_codex_config)
+        model = settings.codex_model or (config.model if config else None)
+    elif model is None:
+        catalog = await discover_agent_models(agent_id, settings)
+        model = (catalog.models[0].slug if catalog.models else "gpt-4o") if agent_id == "openai_api" else catalog.current_model
+    valid_model = valid_api_model if agent_id == "openai_api" else MODEL_ID_PATTERN.fullmatch
+    if model is not None and (not valid_model(model) or any(secret in model for secret in judge_secrets(settings))):
+        raise HTTPException(422, "Invalid model ID")
+    if args.proxy_override is not None:
+        settings = settings.model_copy(update={"proxy_override": args.proxy_override})
+    return await TokenizerFingerprinter(services.runner_for(agent_id, settings)).run(model)
 
 
 @router.get("/suites")

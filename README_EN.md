@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.4.3-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.5.0-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-776%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-831%20Passed-10B981"/>
 </p>
 
 ---
@@ -33,10 +33,15 @@ When engineering with local **Codex CLI / Claude Code / Gemini CLI / OpenAI-comp
 
 ## Key Features
 
+### 0. Stage 1 · Tokenizer Family Fingerprint Gate (Verify Family First)
+- **Two-Stage Anti-Spoofing**: Before running Stage 2 capability exams, SanityCheck verifies the endpoint's tokenizer family using orthogonal differential `input_tokens` probes across all runners plus SSE stream digit-chunk boundary inspection on `openai_api` (catching both cross-family swaps and relay-spoofed `usage.prompt_tokens`). High-confidence mismatches abort Stage 2 by default and raise `TOKENIZER_FAMILY_MISMATCH`.
+
 ### 1. 10 Dedicated Per-Model Benchmark Tracks & 4-Band Adaptive Matrix
 - **Model- and Capability-Aware Exams**: Ships a 4-band capability ladder (`apex / flagship / balanced / fast`) and **10 dedicated per-model tracks** (**GPT-6.2 Astra / GPT-6.2 Sol / GPT-6.1 Terra / GPT-6.1 Luna / GPT-5.6 Luna**, **Claude Fable 5.2 (Mythos 5.2) / Claude Opus**, **Gemini 4 Carbon / Neon / Hydrogen** × 4 tiers each), auto-matching the active model while supporting one-click cross-model exam testing.
 - **Suite-Level `model_standards`**: Any built-in or imported custom suite can define up to 32 `model_standards` rules using safe glob matching (`|`-delimited patterns, zero user regex / ReDoS risk). Resolution priority: **Suite Custom Standard > Built-In Matrix > Legacy Profile**.
 - Live standard preview pill in the sidebar updates as you switch agent, model, effort, profile, or suite; the Suite Manager drawer renders each suite's `model_standards` table and exports YAML/JSON templates pre-filled with OpenAI, Claude, and Gemini standard examples.
+
+> **Reasoning Effort Recommendation**: SanityCheck defaults to **`high`** reasoning effort whenever the selected agent/model supports it. Setting reasoning effort too low (`low` / `minimal` / `none`) truncates chain-of-thought depth and can produce inaccurate scores or false degradation signals—keep it at **`high` or above** for reliable diagnostics (except during explicit low-vs-high gradient checks).
 
 ### 2. 4D Degradation Radar & 0–100 Sanity Score
 Upgrades single-number scoring into a **Chart.js 4D Radar (Actual vs. Model×Effort Target)** plus an item-by-item breakdown table:

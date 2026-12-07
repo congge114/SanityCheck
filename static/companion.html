@@ -13,7 +13,7 @@
 </head>
 <body>
 <main class="companion" x-data="sanityCompanion" x-cloak
-      :data-mode="mode" :data-view="view" :data-mood="mood" :style="'--pet-scale:' + petScale"
+      :data-platform="platform" :data-mode="mode" :data-view="view" :data-mood="mood" :style="'--pet-scale:' + petScale"
       :data-side="bubbleSide" :data-vside="bubbleVSide" :data-edge="edgeState" :data-edge-side="edgeSide || 'none'"
       @keydown.escape.window="collapse(true)"
       @pointerdown.window="backdropPointerDown($event)">
@@ -115,8 +115,8 @@
                             </template>
                             <option value="@manual">手动输入模型</option>
                         </select>
-                        <select id="companion-effort" aria-label="推理强度" title="推理强度"
-                                x-show="supportsEffort" x-model="effort" :disabled="busy">
+                        <select id="companion-effort" aria-label="推理强度" title="推荐 high 及以上，思考等级过低容易不准"
+                                x-show="supportsEffort" x-model="effort" :disabled="busy" @change="effortTouched = true">
                             <option value="">默认强度</option>
                             <template x-for="level in effortOptions" :key="level"><option :value="level" x-text="level"></option></template>
                         </select>

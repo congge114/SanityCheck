@@ -178,6 +178,7 @@ const DEFAULT_SETTINGS = {
     companion_mode: "pet", pet_character: "codex", pet_follow_agent: false, pet_size: "md", companion_on_top: true,
     pet_edge_cling_enabled: true, pet_edge_cling_delay_sec: 35,
     auto_check_updates: true, ignored_update_version: null,
+    tokenizer_fingerprint_enabled: true, tokenizer_abort_on_mismatch: true,
 };
 const SETTINGS_TAB_STORAGE_KEY = "sanitycheck-settings-tab";
 const SETTINGS_TABS = [
@@ -208,10 +209,12 @@ const UI_ONLY_CONFIG_KEYS = new Set([
     "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
     "companion_on_top", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
     "auto_check_updates", "ignored_update_version",
+    "tokenizer_fingerprint_enabled", "tokenizer_abort_on_mismatch",
 ]);
 const SETTINGS_FIELD_TABS = {
     default_agent: "general", theme: "general", case_timeout_multiplier: "general", notifications_enabled: "general",
     auto_check_updates: "general", ignored_update_version: "general",
+    tokenizer_fingerprint_enabled: "general", tokenizer_abort_on_mismatch: "general",
     companion_mode: "companion", pet_character: "companion", pet_follow_agent: "companion", pet_size: "companion",
     companion_on_top: "companion", pet_edge_cling_enabled: "companion", pet_edge_cling_delay_sec: "companion",
     codex_binary: "agents", codex_model: "agents", claude_binary: "agents", gemini_binary: "agents",
@@ -226,6 +229,11 @@ const MANUAL_MODEL = "@manual";
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.:\/-]{0,127}$/;
 const COMMON_EFFORTS = ["low", "medium", "high", "xhigh"];
 const HIGH_EFFORTS = ["high", "xhigh", "max", "ultra"];
+const LOW_EFFORTS = new Set(["low", "minimal", "none"]);
+function preferredDefaultEffort(options) {
+    if (!options?.length) return "";
+    return ["high", "xhigh", "max", "medium"].find(level => options.includes(level)) ?? "";
+}
 const DIMENSION_STATES = {
     full: ["满血", "good"], pass: ["达标", "info"], degraded: ["疑似降智", "bad"], na: ["不适用", "dim"],
 };
@@ -233,6 +241,12 @@ const GRADIENT_STATES = {
     healthy: ["梯度正常", "good"], flat_warning: ["疑似假高强度", "bad"],
     inverted: ["高强度倒挂", "bad"], inconclusive: ["触顶待复测", "warn"],
 };
+const TOKENIZER_STATES = {
+    matched: ["家族匹配", "good"], mismatch: ["疑似套壳", "bad"],
+    spoofed_usage: ["疑似伪造 usage", "bad"], inconclusive: ["未定论", "warn"], skipped: ["已跳过", "dim"],
+};
+const TOKENIZER_DIMENSIONS = { digits: "数字", cjk: "中文", whitespace_code: "代码缩进", multilingual: "多语言" };
+const TOKENIZER_STREAM_MODES = { single_digit: "逐位数字", grouped_digits: "成组数字", unknown: "分块未定论" };
 const STANDARD_SOURCES = { suite: "题库自定义标准", builtin: "内置模型标准", profile: "评判画像标准" };
 const TELEMETRY_MODES = { tokens_and_duration: "Token 与耗时", duration_or_density: "耗时或事件密度", none: "不要求遥测" };
 
@@ -367,14 +381,14 @@ window.sanityDashboard = function () {
         agent: "codex", historyAgent: "", agents: [], agentCatalogs: {}, clearApiKey: false,
         profiles: [], modelProfile: "auto", judgeOverride: null, clearJudgeKey: false, judgeTest: null, testingJudge: false,
         codexModels: [], detectedModel: null, detectedEffort: null, refreshingModels: false,
-        selectedModel: "", manualModel: "", reasoningEffort: "",
+        selectedModel: "", manualModel: "", reasoningEffort: "high", effortTouched: false,
         standardPreview: null, standardPending: false, standardUnavailable: false,
         effortGradientCheck: false, compareLowEffort: "low", compareHighEffort: "",
         seedInput: "",
         vendors: [], modelTracks: [], vendorOverride: "auto", bandOverride: "auto", detectedVendor: null, selectedTier: "standard",
         suites: [], selectedSuite: "standard", suiteDetails: Object.create(null), suiteError: "", suiteNotice: "",
         importErrors: [], uploading: false, dragging: false, pendingDelete: null,
-        activeId: null, liveRecord: null, liveNetwork: null, liveCases: [], progress: null,
+        activeId: null, liveRecord: null, liveNetwork: null, liveTokenizer: null, liveCases: [], progress: null,
         viewMode: "live", historicalRecord: null, selectedHistory: null, starting: false, cancelling: false,
         probing: false, forceRefresh: false, masked: false,
         wsStatus: "connecting", logs: [], logFilter: "all", autoScroll: true,
@@ -512,6 +526,10 @@ window.sanityDashboard = function () {
         get dimensions() { return this.score?.dimensions ?? []; },
         get appliedStandard() { return this.score?.applied_standard; },
         get effortGradient() { return this.record?.effort_gradient ?? this.score?.effort_gradient; },
+        get tokenizerReport() {
+            const saved = this.record?.tokenizer_report ?? this.score?.tokenizer_report;
+            return this.viewMode === "history" ? saved : this.liveTokenizer ?? saved;
+        },
         get gradientAvailable() { return Boolean(this.currentSuite && this.supportsReasoning && !this.probing); },
         get gradientEnabled() { return this.gradientAvailable && this.effortGradientCheck; },
         get gradientEffortOptions() {
@@ -652,6 +670,9 @@ window.sanityDashboard = function () {
             const detected = this.effectiveModel === this.detectedModel ? this.detectedEffort : null;
             const effort = detected || this.effectiveModelOption?.default_reasoning_level;
             return effort ? `默认强度（${effort}）` : "默认强度";
+        },
+        get lowEffortSelected() {
+            return this.supportsReasoning && LOW_EFFORTS.has(String(this.reasoningEffort || "").toLowerCase());
         },
         get effortOptions() {
             const levels = this.effectiveModelOption?.supported_reasoning_levels;
@@ -837,6 +858,9 @@ window.sanityDashboard = function () {
         signedScore(value) { return Number.isFinite(value) ? `${value > 0 ? "+" : ""}${this.fmt(value, 1)}` : "—"; },
         dimensionState(status) { return DIMENSION_STATES[status] ?? DIMENSION_STATES.na; },
         gradientState(status) { return GRADIENT_STATES[status] ?? GRADIENT_STATES.inconclusive; },
+        tokenizerState(status) { return TOKENIZER_STATES[status] ?? TOKENIZER_STATES.inconclusive; },
+        tokenizerDimension(dimension) { return TOKENIZER_DIMENSIONS[dimension] ?? dimension; },
+        tokenizerStreamMode(mode) { return TOKENIZER_STREAM_MODES[mode] ?? TOKENIZER_STREAM_MODES.unknown; },
         standardSource(source) { return STANDARD_SOURCES[source] ?? "—"; },
         telemetryLabel(mode) { return TELEMETRY_MODES[mode] ?? mode; },
         time(date, showDate = false) { return shortTime(date, showDate); },
@@ -969,19 +993,34 @@ window.sanityDashboard = function () {
             this.selectedModel = this.agent === "codex" ? this.config.codex_model ?? "" : "";
         },
         async refreshAgents() {
-            try { this.agents = await api("/api/agents"); } catch (error) {
+            try {
+                this.agents = await api("/api/agents");
+                this.syncDefaultEffort();
+            } catch (error) {
                 this.reportError(error, "加载软件状态失败");
+            }
+        },
+        syncDefaultEffort() {
+            if (!this.supportsReasoning) {
+                this.reasoningEffort = "";
+                return;
+            }
+            if ((!this.effortTouched && !this.reasoningEffort)
+                    || (this.reasoningEffort && !this.effortOptions.includes(this.reasoningEffort))) {
+                this.reasoningEffort = preferredDefaultEffort(this.effortOptions);
             }
         },
         switchAgent(id) {
             if (id === this.agent || !AGENTS[id]) return;
             modelSelections.set(this.agent, {
-                selectedModel: this.selectedModel, manualModel: this.manualModel, reasoningEffort: this.reasoningEffort,
+                selectedModel: this.selectedModel, manualModel: this.manualModel,
+                reasoningEffort: this.reasoningEffort, effortTouched: this.effortTouched,
             });
             this.agent = id;
             if (this.viewMode === "history") this.returnLive();
             Object.assign(this, modelSelections.get(id) ?? {
-                selectedModel: id === "codex" ? this.config.codex_model ?? "" : "", manualModel: "", reasoningEffort: "",
+                selectedModel: id === "codex" ? this.config.codex_model ?? "" : "", manualModel: "",
+                reasoningEffort: "high", effortTouched: false,
             });
             this.codexModels = this.agentCatalogs[id] ?? [];
             this.detectedModel = this.detectedEffort = null;
@@ -1026,7 +1065,7 @@ window.sanityDashboard = function () {
             }
         },
         modelChanged() {
-            if (this.reasoningEffort && (!this.supportsReasoning || !this.effortOptions.includes(this.reasoningEffort))) this.reasoningEffort = "";
+            this.syncDefaultEffort();
             this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent, this.modelTracks);
             if (vendorContextReady) this.refreshVendorSuites();
         },
@@ -1515,6 +1554,7 @@ window.sanityDashboard = function () {
             if (this.starting || this.probing || !this.currentSuite || !this.modelValid || !this.seedValid || !this.gradientValid) return;
             this.starting = true;
             this.notice = null;
+            this.liveTokenizer = null;
             try {
                 const record = await api("/api/diagnostics/run", jsonRequest("POST", {
                     suite_id: this.selectedSuite, codex_model: this.effectiveModel, agent_id: this.agent,
@@ -1526,6 +1566,8 @@ window.sanityDashboard = function () {
                         compare_low_effort: this.compareLowEffort, compare_high_effort: this.gradientHigh,
                     }),
                     run_network: true, force_refresh: this.forceRefresh,
+                    run_tokenizer_check: this.config.tokenizer_fingerprint_enabled !== false,
+                    abort_on_tokenizer_mismatch: this.config.tokenizer_abort_on_mismatch !== false,
                 }));
                 if (this.activeId !== record.run_id) this.attachRun(record.run_id, record);
             } catch (error) {
@@ -1562,6 +1604,7 @@ window.sanityDashboard = function () {
             feeds.run.retry = 0;
             this.activeId = runId;
             this.liveRecord = record;
+            this.liveTokenizer = null;
             this.liveCases = [];
             this.progress = null;
             this.cancelling = false;
@@ -1699,6 +1742,15 @@ window.sanityDashboard = function () {
                     if (feed === "run" || !this.activeId) this.liveNetwork = payload;
                     this.addLog("network", `测量完成 · IPPure ${this.fmt(payload.ippure?.purity_score, 1)}%`, timestamp);
                     break;
+                case "tokenizer.started":
+                    this.addLog("benchmark", "正在验证词表指纹…", timestamp);
+                    break;
+                case "tokenizer.completed": {
+                    this.liveTokenizer = payload;
+                    const [label, tone] = this.tokenizerState(payload.status);
+                    this.addLog("benchmark", `词表指纹 · ${label}`, timestamp, tone === "bad" ? "warn" : "info");
+                    break;
+                }
                 case "effort_gradient.phase":
                     this.progress = null;
                     this.liveCases = [];

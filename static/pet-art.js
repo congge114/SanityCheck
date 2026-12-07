@@ -356,6 +356,7 @@
     const ERROR_CODES = new Set(["CODEX_RUNTIME_ERROR", "GATEWAY_THROTTLED_OR_BLOCKED", "PROXY_MISCONFIGURED"]);
     const DEGRADED_CODES = new Set([
         "IP_CLEAN_REASONING_DEGRADED", "IP_RISK_SILENT_DEGRADATION", "SESSION_POISONING_SUSPECTED", "EFFORT_GRADIENT_FLAT",
+        "TOKENIZER_FAMILY_MISMATCH",
     ]);
     const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
     let nextSvgId = 0;
@@ -392,7 +393,7 @@
         if (["failed", "error", "cancelled"].includes(record?.status) || ERROR_CODES.has(code)) {
             return verdict("error", score, detail || (record?.status === "cancelled" ? "诊断已中止。" : "诊断未能完成。"));
         }
-        if (record?.tier === "network" || (!sanity && ipScore !== null)) {
+        if ((record?.tier === "network" || (!sanity && ipScore !== null)) && !DEGRADED_CODES.has(code)) {
             if (ipScore === null) return verdict("error", null, "没有可用的网络评分。");
             const mood = ipScore >= 85 ? "full" : ipScore >= 65 ? "pass" : "degraded";
             return verdict(mood, ipScore, "按网络探测的 IP 综合分判定。");
@@ -401,7 +402,8 @@
         const standard = sanity?.applied_standard ?? record?.applied_standard;
         const passLine = standard?.correctness_pass ?? 75;
         const fullLine = standard?.correctness_full ?? 90;
-        if (code === "HEALTHY" && (grade === "S" || score >= 90 || (bench >= fullLine && score >= 85))) {
+        if ((code === "HEALTHY_FULL_POWER" || code === "HEALTHY")
+                && (grade === "S" || score >= 90 || (bench >= fullLine && score >= 85))) {
             return verdict("full");
         }
         if (!DEGRADED_CODES.has(code) && score >= 70 && bench >= passLine) return verdict("pass");

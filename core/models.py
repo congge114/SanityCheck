@@ -102,6 +102,7 @@ class RoutingConsistencyStatus(StrEnum):
 
 
 class AttributionCode(StrEnum):
+    TOKENIZER_FAMILY_MISMATCH = "TOKENIZER_FAMILY_MISMATCH"
     HEALTHY_FULL_POWER = "HEALTHY_FULL_POWER"
     IP_RISK_SILENT_DEGRADATION = "IP_RISK_SILENT_DEGRADATION"
     IP_CLEAN_REASONING_DEGRADED = "IP_CLEAN_REASONING_DEGRADED"
@@ -597,6 +598,49 @@ class EffortGradientReport(BaseModel):
     summary: str
 
 
+TokenizerFamily = Literal[
+    "openai_o200k", "openai_cl100k", "anthropic_claude", "google_gemini", "deepseek_qwen", "unknown",
+]
+TokenizerProbeStatus = Literal["matched", "mismatch", "spoofed_usage", "inconclusive", "skipped"]
+TokenizerDimension = Literal["digits", "cjk", "whitespace_code", "multilingual"]
+
+
+class TokenizerDimensionMeasurement(BaseModel):
+    dimension: TokenizerDimension
+    char_count: Count
+    input_tokens: Count
+    delta_tokens: int
+    ratio: float
+
+
+class TokenizerStreamEvidence(BaseModel):
+    digit_chunks: Count = 0
+    single_digit_ratio: Confidence = 0.0
+    multi_digit_ratio: Confidence = 0.0
+    digit_mode: Literal["single_digit", "grouped_digits", "unknown"] = "unknown"
+
+
+class TokenizerFingerprintReport(BaseModel):
+    probed_at: datetime = Field(default_factory=utc_now)
+    agent_id: AgentId
+    claimed_model: str | None = None
+    expected_family: TokenizerFamily
+    expected_family_label: str
+    detected_family: TokenizerFamily = "unknown"
+    detected_family_label: str = "未知"
+    status: TokenizerProbeStatus = "inconclusive"
+    confidence: Confidence = 0.0
+    aborted_benchmark: bool = False
+    baseline_input_tokens: Count = 0
+    measurements: list[TokenizerDimensionMeasurement] = Field(default_factory=list)
+    family_distances: dict[str, float] = Field(default_factory=dict)
+    stream_evidence: TokenizerStreamEvidence | None = None
+    duration_ms: Milliseconds = 0.0
+    total_tokens: Count = 0
+    summary: str = ""
+    warnings: list[str] = Field(default_factory=list)
+
+
 class SanityScoreResult(BaseModel):
     sanity_score: Score
     grade: Literal["S", "A", "B", "C", "D"]
@@ -622,6 +666,7 @@ class SanityScoreResult(BaseModel):
     dimensions: list[DimensionScore] = Field(default_factory=list)
     applied_standard: AppliedModelStandard | None = None
     effort_gradient: EffortGradientReport | None = None
+    tokenizer_report: TokenizerFingerprintReport | None = None
 
 
 class DiagnosticRunRecord(BaseModel):
@@ -640,6 +685,7 @@ class DiagnosticRunRecord(BaseModel):
     seed: int | None = None
     judge_enabled: bool = False
     effort_gradient: EffortGradientReport | None = None
+    tokenizer_report: TokenizerFingerprintReport | None = None
 
 
 class CodexAuthFileInfo(BaseModel):

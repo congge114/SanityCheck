@@ -101,6 +101,7 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
     -webkit-user-select: none;
 }
 .companion[data-side="left"] .pet-stage { left: 0; right: auto; }
+.companion[data-platform="windows"] .pet-stage { background: rgba(15, 23, 42, 0.015); }
 .companion[data-vside="top"] .pet-stage { top: 0; bottom: auto; }
 .companion[data-edge="clinging"] .pet-status { visibility: hidden; }
 .companion[data-edge="clinging"][data-edge-side="bottom"] .pet-stage { padding-bottom: 0; }
@@ -200,6 +201,10 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
     cursor: grab;
     text-align: left;
     touch-action: none;
+}
+.companion[data-platform="windows"] .floating-grip {
+    background: rgba(15, 23, 42, 0.015);
+    border-radius: 14px;
 }
 .grip {
     width: 8px;

@@ -49,6 +49,8 @@ class AppSettings(BaseModel):
     pet_edge_cling_enabled: bool = True
     pet_edge_cling_delay_sec: int = Field(default=35, ge=10, le=600)
     case_timeout_multiplier: float = Field(default=1.0, ge=0.5, le=4.0)
+    tokenizer_fingerprint_enabled: bool = True
+    tokenizer_abort_on_mismatch: bool = True
     sniffer_upstream_url: str = "https://api.openai.com/v1"
     sniffer_port: int = Field(default=18921, ge=1, le=65535)
     default_agent: AgentId = "codex"

@@ -10,9 +10,9 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.4.3`（10 型号专属分级题库 + 4 档通用能力分级、3 组动态种子题生成器与 9 道高区分度分级题、Gemini 4 档位体系修正、桌宠降智弹窗点击后 1 分钟自动恢复正常）
+  - 最新 Tag：`v3.5.0`（前置 Tokenizer 家族指纹闸门、Windows 桌宠与悬浮窗原生 Win32 拖拽与双屏修复、默认高推理强度与 AGY 满血归因修复）
 - **验证基线**：
-  - `pytest -q`：**776 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**831 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -62,6 +62,22 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.0` — 2026-12-07（Stage 1 前置 Tokenizer 家族指纹闸门、Windows 桌宠/悬浮窗原生拖拽修复与默认高推理强度）
+- **Stage 1 · 前置 Tokenizer 家族指纹闸门**（`probe/tokenizer_fingerprint.py`、`core/models.py`、`core/config.py`、`core/scorer.py`、`core/storage.py`、`api/routes.py`、`static/index.html`、`static/app.js`、`static/styles.css`、`static/companion.js`、`static/pet-art.js`）：
+  - 在 Stage 2 题库评测前自动验证后端词表家族：全 Runner 支持 2~4 维正交差分 `input_tokens` 向量（数字/中文/代码缩进/多语言，覆盖 OpenAI `o200k` / `cl100k`、Anthropic Claude、Google Gemini、DeepSeek/Qwen），`openai_api` 额外叠加 `stream=True` 数字回显分块防伪，可揪出网关伪造 `usage.prompt_tokens` 的套壳中转站（`spoofed_usage` 封顶 20 分、`mismatch` 封顶 35 分，专属归因 `TOKENIZER_FAMILY_MISMATCH`）。
+  - 高置信度跨家族不匹配默认直接中止 Stage 2 题库（设置 → 通用与外观支持独立开关「前置指纹检测」与「不匹配自动中止」），并新增独立接口 `POST /api/probe/tokenizer` 与 SQLite 幂等 `tokenizer_status` 列。
+- **修复 Windows 11 桌宠与悬浮窗无法拖拽及双屏截断**（`core/desktop_shell.py`、`static/companion.html`、`static/companion.css`、`static/companion.js`、`tests/test_companion.py`）：
+  - Windows 端所有移窗操作改用 64 位安全 `HWND` + WinForms UI 线程 `BeginInvoke` 调用 `SetWindowPos(..., SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)`（彻底移除打断捕获的 `SWP_SHOWWINDOW`）。
+  - Windows 端拖拽切换至 Win32 原生 100Hz 指针追踪（`GetCursorPos` + `GetAsyncKeyState`，自动兼容左手鼠标 `SM_SWAPBUTTON`），`pointerdown` 即接管物理左键，彻底免疫 WebView2 `lostpointercapture`；同时为 `.pet-stage` 与 `.floating-grip` 添加 Windows 专属 1.5% 暗色透明热区底衬（零 `#FF0000`）防止 DWM 点穿。
+  - 改用 `SM_*VIRTUALSCREEN` 计算多屏联合逻辑坐标并修复 DPI 缩放换算，支持双屏负坐标区域自由拖放。
+- **默认推理强度升级为 `high`、AGY 归因与满血徽章修复**（`core/scorer.py`、`static/app.js`、`static/index.html`、`static/companion.js`、`static/companion.html`、`static/pet-art.js`、`README.md`、`README_EN.md`）：
+  - 主面板与桌宠默认选中高思考等级（`high`），侧边栏、评测建议与中英文 README 明确提示过低思考等级容易导致分差失真或误判降智。
+  - 修复非 Codex 软件（AGY / Claude Code / API 模型）满血时文案硬编码“Codex 处于满血算力状态”的问题；修复桌宠 `classifyRunVerdict` 误判 `HEALTHY_FULL_POWER` 为「合格」而非「满血」的 Bug。
+- **CI 发布流优化**（`.github/workflows/ci-release.yml`）：移除易排队超时的云端 macOS runner 阻塞，GitHub Actions 专注运行 Windows 全量测试、打包与发布，macOS 包由本机验证后直传合并。
+- **测试验证**：宿主机全量 `pytest -q` **831 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **PASS**，`node --check` 4 份 JS **OK**。
+
+---
 
 ### `v3.4.3` — 2026-12-07（10 型号专属分级题库、4 档能力自适应体系与桌宠降智 1 分钟自动恢复）
 - **10 型号专属题库 + 4 档能力自适应体系**（`core/models.py`、`core/profiles.py`、`probe/case_generator.py`、`probe/suite_loader.py`、`suites/builtin/tier_cases.yaml`、`suites/schema.json`、`api/routes.py`）：

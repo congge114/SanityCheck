@@ -22,8 +22,8 @@ from core.updater import AppUpdater, InstallTarget
 from core.version import is_newer_version, normalize_version, parse_version
 
 ASSET_NAME = "SanityCheck-Windows-x64.zip"
-ASSET_URL = f"https://github.com/congge114/SanityCheck/releases/download/v3.5.0/{ASSET_NAME}"
-SUM_URL = "https://github.com/congge114/SanityCheck/releases/download/v3.5.0/SHA256SUMS.txt"
+ASSET_URL = f"https://github.com/congge114/SanityCheck/releases/download/v9.9.0/{ASSET_NAME}"
+SUM_URL = "https://github.com/congge114/SanityCheck/releases/download/v9.9.0/SHA256SUMS.txt"
 DIGEST = "a" * 64
 
 
@@ -129,7 +129,7 @@ def release(digest=f"sha256:{DIGEST}", **fields):
     asset = {"name": ASSET_NAME, "browser_download_url": ASSET_URL, "size": 512 * 1024}
     if digest is not None:
         asset["digest"] = digest
-    return {"tag_name": "v3.5.0", "name": "SanityCheck 3.5", "assets": [asset], **fields}
+    return {"tag_name": "v9.9.0", "name": "SanityCheck 9.9", "assets": [asset], **fields}
 
 
 def client_factory(handler, options=None):
@@ -154,12 +154,12 @@ def test_release_digest_cache_and_ignore(tmp_path, supported_install):
         status = await app.check_for_updates()
         assert status.state == "available" and status.update_available and status.can_self_update
         assert status.asset_sha256 == DIGEST
-        assert status.latest_version == "3.5.0"
+        assert status.latest_version == "9.9.0"
         assert status.checked_at
         assert await app.check_for_updates() == status
         assert len(requests) == 1
-        assert (await app.set_ignored_version(" v3.5.0 ")).ignored
-        assert config.load().ignored_update_version == "v3.5.0"
+        assert (await app.set_ignored_version(" v9.9.0 ")).ignored
+        assert config.load().ignored_update_version == "v9.9.0"
         assert (await app.check_for_updates(force=True)).ignored
         assert len(requests) == 2
         assert [event["state"] for name, event in events.items if name == "update.status"] == [
@@ -190,9 +190,9 @@ def test_checksum_fallback(tmp_path, supported_install, with_checksums):
 
 
 @pytest.mark.parametrize(("api_code", "with_sums", "redirect"), [
-    (403, True, "https://github.com/congge114/SanityCheck/releases/tag/v3.5.0"),
-    (429, False, "https://github.com/congge114/SanityCheck/releases/tag/v3.5.0"),
-    (403, True, "https://outside.example/releases/tag/v3.5.0"),
+    (403, True, "https://github.com/congge114/SanityCheck/releases/tag/v9.9.0"),
+    (429, False, "https://github.com/congge114/SanityCheck/releases/tag/v9.9.0"),
+    (403, True, "https://outside.example/releases/tag/v9.9.0"),
 ])
 def test_rate_limit_falls_back_to_web_release_and_checksums(
     tmp_path, supported_install, api_code, with_sums, redirect,
@@ -215,7 +215,7 @@ def test_rate_limit_falls_back_to_web_release_and_checksums(
         assert status.state == "error" and "allowlist" in (status.error or "")
         return
     assert status.state == "available" and status.update_available
-    assert status.latest_version == "3.5.0"
+    assert status.latest_version == "9.9.0"
     assert status.asset_url == ASSET_URL
     assert status.asset_sha256 == (DIGEST if with_sums else None)
     assert status.can_self_update is with_sums
@@ -430,10 +430,10 @@ def test_update_rest_flow(tmp_path, supported_install, monkeypatch):
             denied = client.post(f"/api/update/{endpoint}", headers={"Origin": "https://outside.example"}, json={})
             assert denied.status_code == 403
         assert client.post("/api/update/install").status_code == 400
-        assert client.post("/api/update/check").json()["latest_version"] == "3.5.0"
+        assert client.post("/api/update/check").json()["latest_version"] == "9.9.0"
         assert client.post("/api/update/check", json={"force": True}).json()["can_self_update"]
-        assert client.post("/api/update/ignore", json={"version": "v3.5.0"}).json()["ignored"]
-        assert ConfigManager(services.config.path).load().ignored_update_version == "v3.5.0"
+        assert client.post("/api/update/ignore", json={"version": "v9.9.0"}).json()["ignored"]
+        assert ConfigManager(services.config.path).load().ignored_update_version == "v9.9.0"
         assert not client.post("/api/update/ignore", json={}).json()["ignored"]
         assert client.post("/api/update/ignore", json={"version": "invalid version"}).status_code == 422
         services._active = SimpleNamespace(record=SimpleNamespace(status="running"))

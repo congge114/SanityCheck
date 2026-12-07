@@ -309,7 +309,7 @@ svg { vertical-align: middle; }
 .gradient-toggle .chip { margin-left: auto; }
 .gradient-efforts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 
-.standard-preview, .vendor-bar, .result-standard, .dimension-panel, .gradient-result, .suite-standards {
+.standard-preview, .vendor-bar, .result-standard, .dimension-panel, .gradient-result, .tokenizer-result, .suite-standards {
     border: 1px solid var(--border-hairline);
     border-radius: var(--radius-md);
     background: var(--surface-inset);
@@ -829,7 +829,7 @@ svg { vertical-align: middle; }
 .result-standard strong { font-size: 12.5px; color: var(--text-primary); }
 
 .dimension-panel { padding: 14px; container-type: inline-size; }
-.dimension-panel h3, .gradient-result h3, .suite-standards h3 { font-size: 13px; font-weight: 620; color: var(--text-primary); }
+.dimension-panel h3, .gradient-result h3, .tokenizer-result h3, .suite-standards h3 { font-size: 13px; font-weight: 620; color: var(--text-primary); }
 .dimension-layout {
     display: grid;
     grid-template-columns: minmax(150px, 0.75fr) minmax(255px, 1fr);
@@ -852,10 +852,14 @@ svg { vertical-align: middle; }
 .dimension-table td:nth-child(3) { white-space: nowrap; }
 .dimension-table .chip { font-size: 11px; padding-inline: 6px; }
 .dimension-table .dimension-evidence { padding-top: 0; color: var(--text-muted); overflow-wrap: anywhere; }
-.gradient-result { padding: 12px 14px; display: grid; gap: 6px; }
-.gradient-result-head, .gradient-result-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
-.gradient-result-metrics, .gradient-result p { color: var(--text-secondary); font-size: 12px; }
-.gradient-result-metrics strong { color: var(--text-primary); }
+.gradient-result, .tokenizer-result { padding: 12px 14px; display: grid; gap: 6px; }
+.gradient-result-head, .gradient-result-metrics, .tokenizer-result-head, .tokenizer-result-metrics {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+}
+.gradient-result-metrics, .gradient-result p, .tokenizer-result-metrics, .tokenizer-result p {
+    color: var(--text-secondary); font-size: 12px;
+}
+.gradient-result-metrics strong, .tokenizer-result-metrics strong { color: var(--text-primary); }
 @container (max-width: 435px) {
     .dimension-layout { grid-template-columns: minmax(0, 1fr); }
     .radar-stage { height: 164px; }
