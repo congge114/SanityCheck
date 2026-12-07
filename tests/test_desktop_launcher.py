@@ -76,7 +76,9 @@ def test_desktop_window_starts_on_main_thread_and_joins_server(
     listener.getsockname.return_value = ("127.0.0.1", 18920)
     monkeypatch.setattr(launcher, "_bind_listener", Mock(return_value=nullcontext(listener)))
     monkeypatch.setattr(launcher, "_set_windows_loop_policy", policy)
+    import core.desktop_shell as desktop_shell
     monkeypatch.setattr(launcher, "is_windows", lambda: windows)
+    monkeypatch.setattr(desktop_shell, "is_windows", lambda: windows)
     monkeypatch.setattr(launcher, "is_macos", lambda: gui == "cocoa")
 
     webview = ModuleType("webview")
@@ -100,7 +102,7 @@ def test_desktop_window_starts_on_main_thread_and_joins_server(
         call(
             "SanityCheck Companion", f"{base_url}/companion", width=476, height=524, x=936, y=300,
             min_size=(120, 64), resizable=False, hidden=True, frameless=True, easy_drag=False, shadow=False,
-            on_top=True, transparent=True, background_color="#000000", js_api=ANY,
+            on_top=True, transparent=not windows, background_color="#000000", js_api=ANY,
         ),
     ]
     controller = app.state.desktop_shell

@@ -386,8 +386,8 @@
                             && Number.isFinite(element.offsetWidth) && element.offsetWidth > 0 && element.offsetHeight > 0) {
                             return [element.offsetLeft, element.offsetTop, element.offsetWidth, element.offsetHeight];
                         }
-                        const { x, y, width, height } = element.getBoundingClientRect();
-                        return [x, y, width, height];
+                        const rect = element.getBoundingClientRect?.();
+                        return rect ? [rect.x, rect.y, rect.width, rect.height] : [0, 0, 0, 0];
                     }).filter(([, , width, height]) => width > 0 && height > 0);
                     if (hitSending) return;
                     hitSending = true;
