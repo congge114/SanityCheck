@@ -10,9 +10,9 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.4.0`（跨平台应用内自动更新 + GitHub Actions 双平台自动 CI / Release 打包）
+  - 最新 Tag：`v3.4.1`（自更新免 GitHub API 限流回退通道 + 跨平台应用内自动更新 + GitHub Actions 双平台自动 CI / Release）
 - **验证基线**：
-  - `pytest -q`：**684 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**687 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过；Windows CI 云端全量 689/689 通过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -62,6 +62,14 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.4.1` — 2026-12-07（自更新免 GitHub API 限流回退通道与 Windows 静态资源加固）
+- **应用内更新免 API 限流回退通道**（`core/updater.py`、`core/version.py`、`tests/test_updater.py`）：
+  - 当共享代理出口 IP 触发 `api.github.com` 匿名 `403` / `429` 速率限制时，自动无感回退至 `github.com/congge114/SanityCheck/releases/latest` 的 302 跳转解析最新版本号，并拉取同版本 `SHA256SUMS.txt` 校验对应平台安装包（仍严格遵守 HTTPS 白名单域名、重定向逐跳检查与强制 SHA-256 校验，不消耗 GitHub API 配额）。
+- **Windows 端构建与运行时细节同步**：包含 `.gitattributes` 锁定离线 vendor JS 字节、`app.py` 显式注册 `.webp`/`.js`/`.css` MIME 类型及 `GH_REPO` 云端自动发布修复。
+- **测试验证**：宿主机全量 `pytest -q` **687 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**。
+
+---
 
 ### `v3.4.0` — 2026-12-07（跨平台应用内自动更新 + GitHub Actions 双平台自动构建发布）
 - **唯一版本源与跨平台安全自更新引擎**（`core/version.py`、`core/updater.py`、`sanitycheck.spec`）：
@@ -408,7 +416,7 @@
 ```bash
 PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3
 
-# 1. 全量单元测试（当前基线：684 passed）
+# 1. 全量单元测试（当前基线：687 passed）
 $PY -m pytest -q
 
 # 2. 打包前检查（当前基线：11/11 PASS）

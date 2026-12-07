@@ -555,7 +555,12 @@ class AppUpdater:
         self, client: httpx.AsyncClient, settings: AppSettings, secrets: set[str],
     ) -> UpdateStatus:
         api_url = GITHUB_RELEASES_API if self._repo == GITHUB_REPO else f"https://api.github.com/repos/{self._repo}/releases/latest"
-        release = json.loads(await _read_metadata(client, api_url))
+        try:
+            release = json.loads(await _read_metadata(client, api_url))
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code in {403, 429}:
+                return await self._web_release_status(client, settings, secrets)
+            raise
         if not isinstance(release, dict):
             raise ValueError("Invalid GitHub release metadata")
         status = UpdateStatus(
@@ -615,6 +620,75 @@ class AppUpdater:
             return status
         if status.asset_size is not None and status.asset_size > _MAX_DOWNLOAD:
             status.self_update_reason = "更新安装包超过 300 MiB"
+            return status
+        target = await asyncio.to_thread(detect_install_target)
+        status.can_self_update = target.supported
+        status.self_update_reason = target.reason
+        return status
+
+    async def _web_release_status(
+        self, client: httpx.AsyncClient, settings: AppSettings, secrets: set[str],
+    ) -> UpdateStatus:
+        web_latest = GITHUB_RELEASES_WEB if self._repo == GITHUB_REPO else f"https://github.com/{self._repo}/releases/latest"
+        if not _is_allowed_update_url(web_latest):
+            raise ValueError("Update URL is outside the GitHub allowlist")
+        response = await client.get(web_latest, follow_redirects=False)
+        status = UpdateStatus(
+            current_version=self._current_version, state="up_to_date",
+            checked_at=datetime.now(timezone.utc).isoformat(),
+        )
+        if response.status_code not in _REDIRECTS:
+            response.raise_for_status()
+            return status
+        location = response.headers.get("location")
+        if not location or any(char.isspace() or ord(char) < 32 for char in location):
+            raise ValueError("Invalid update redirect")
+        redirected = urljoin(str(response.url), location)
+        if not _is_allowed_update_url(redirected):
+            raise ValueError("Update URL is outside the GitHub allowlist")
+        match = re.search(r"/releases/tag/([^/?#]+)$", urlsplit(redirected).path)
+        if match is None:
+            return status
+        raw_tag = unquote(match[1])
+        if any(char in raw_tag for char in ("/", "\\", "\0")) or ".." in raw_tag:
+            raise ValueError("Invalid GitHub release version")
+        version = normalize_version(raw_tag)
+        if version is None:
+            raise ValueError("Invalid GitHub release version")
+        status.latest_version = version
+        if not is_newer_version(version, self._current_version):
+            return status
+        status.state = "available"
+        status.update_available = True
+        status.ignored = version == normalize_version(settings.ignored_update_version)
+        status.release_name = f"SanityCheck {raw_tag}"
+        status.release_url = redirected
+        asset_name = expected_asset_name()
+        if not asset_name:
+            status.self_update_reason = "此平台没有可用的更新安装包"
+            return status
+        status.asset_name = asset_name
+        download_base = f"https://github.com/{self._repo}/releases/download/{raw_tag}"
+        asset_url = f"{download_base}/{asset_name}"
+        checksum_url = f"{download_base}/SHA256SUMS.txt"
+        if not _is_allowed_update_url(asset_url) or not _is_allowed_update_url(checksum_url):
+            status.self_update_reason = "更新下载地址不在 GitHub 白名单内"
+            return status
+        status.asset_url = asset_url
+        try:
+            checksums = await _read_metadata(client, checksum_url)
+            status.asset_sha256 = _listed_digest(checksums, asset_name)
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                status.self_update_reason = "此安装包缺少有效的 SHA-256 摘要"
+                return status
+            status.self_update_reason = _error_text(exc, settings, secrets)
+            return status
+        except (ValueError, httpx.HTTPError) as exc:
+            status.self_update_reason = _error_text(exc, settings, secrets)
+            return status
+        if status.asset_sha256 is None:
+            status.self_update_reason = "此安装包缺少有效的 SHA-256 摘要"
             return status
         target = await asyncio.to_thread(detect_install_target)
         status.can_self_update = target.supported

@@ -33,7 +33,7 @@ def test_semver():
     assert is_newer_version("3.5.0", "3.5.0-rc.10")
     assert is_newer_version("3.5.0-rc.10", "3.5.0-rc.9")
     assert is_newer_version("3.5.0-rc.alpha", "3.5.0-rc.10")
-    assert not is_newer_version("3.4.0+new-build")
+    assert not is_newer_version("3.4.1+new-build")
     for value in ("", "3.4", "03.4.0", "3.4.0-01", "3.4.0+", "3.4.0-rc..2"):
         assert parse_version(value) is None
         assert not is_newer_version(value)
@@ -187,6 +187,38 @@ def test_checksum_fallback(tmp_path, supported_install, with_checksums):
     assert status.can_self_update is with_checksums
     assert status.asset_sha256 == (DIGEST if with_checksums else None)
     assert bool(status.self_update_reason) is not with_checksums
+
+
+@pytest.mark.parametrize(("api_code", "with_sums", "redirect"), [
+    (403, True, "https://github.com/congge114/SanityCheck/releases/tag/v3.5.0"),
+    (429, False, "https://github.com/congge114/SanityCheck/releases/tag/v3.5.0"),
+    (403, True, "https://outside.example/releases/tag/v3.5.0"),
+])
+def test_rate_limit_falls_back_to_web_release_and_checksums(
+    tmp_path, supported_install, api_code, with_sums, redirect,
+):
+    def handler(request):
+        url = str(request.url)
+        if url == updater.GITHUB_RELEASES_API:
+            return httpx.Response(api_code, json={"message": "API rate limit exceeded"})
+        if url == updater.GITHUB_RELEASES_WEB:
+            return httpx.Response(302, headers={"location": redirect})
+        if url == SUM_URL:
+            if with_sums:
+                return httpx.Response(200, text=f"{DIGEST.upper()}  {ASSET_NAME}\n")
+            return httpx.Response(404)
+        raise AssertionError(f"Unexpected request: {url}")
+
+    app = AppUpdater(tmp_path, ConfigManager(tmp_path / "settings.json"), client_factory=client_factory(handler))
+    status = asyncio.run(app.check_for_updates())
+    if "outside.example" in redirect:
+        assert status.state == "error" and "allowlist" in (status.error or "")
+        return
+    assert status.state == "available" and status.update_available
+    assert status.latest_version == "3.5.0"
+    assert status.asset_url == ASSET_URL
+    assert status.asset_sha256 == (DIGEST if with_sums else None)
+    assert status.can_self_update is with_sums
 
 
 @pytest.mark.parametrize("flag", ["draft", "prerelease"])
