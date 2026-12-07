@@ -1,0 +1,521 @@
+schema_version: '1.0'
+id: tier_cases
+name: 能力分级题库用例
+description: 轻量模型的种子计算与本地代码评测用例。
+tier: vendor
+is_builtin: true
+version: '3.4.3'
+metadata:
+  estimated_tokens: 5200
+  estimated_duration_sec: 110
+  detection_confidence: 0.86
+cases:
+  - id: fast-seeded-invoice-json
+    title: 发票金额核算
+    category: reasoning
+    sandbox_mode: read-only
+    timeout_sec: 70
+    generator: {kind: invoice_calc_v1}
+    prompt: |
+      发票包含三项商品，金额均以分为单位。
+      A：{{qty_a}} 件，每件 {{price_a}} 分。
+      B：{{qty_b}} 件，每件 {{price_b}} 分，每件优惠 {{discount_b}} 分。
+      C：{{qty_c}} 件，每件 {{price_c}} 分。
+
+      计算折扣前小计和总优惠。折扣后小计达到 {{free_threshold}} 分时免运费，否则收取 {{shipping_fee}} 分。
+      只回复一个 JSON 对象，包含四个整数键值：
+      subtotal_cents（折扣前小计）、discount_cents（总优惠）、shipping_cents（运费）和 total_cents（最终应付）。
+    validators:
+      - type: format_check
+        id: invoice-json
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            type: object
+            required: [subtotal_cents, discount_cents, shipping_cents, total_cents]
+            additionalProperties: false
+            properties:
+              subtotal_cents: {type: integer, const: '{{subtotal_cents}}'}
+              discount_cents: {type: integer, const: '{{discount_cents}}'}
+              shipping_cents: {type: integer, const: '{{shipping_cents}}'}
+              total_cents: {type: integer, const: '{{total_cents}}'}
+
+  - id: fast-clean-csv-normalizer
+    title: 清洗键值文本
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 80
+    fixtures:
+      - path: csv_cleaner.py
+        content: |
+          def normalize_rows(lines):
+              raise NotImplementedError
+    prompt: |
+      仅编辑 csv_cleaner.py，实现 normalize_rows(lines)，返回由 (键, 值) 元组组成的列表。
+      去掉每行首尾空白，跳过空行和以 # 开头的行。其余行以第一个逗号为分隔符，
+      缺少逗号时抛出 ValueError。去掉键和值首尾的空白，并将键转为小写。
+      每个键保留最后一个非空值，始终没有非空值的键不输出。按键首次出现的顺序输出，
+      包括首次出现时值为空的键。
+    validators:
+      - type: ast_check
+        id: csv-symbol
+        required: true
+        config:
+          target_file: csv_cleaner.py
+          required_symbols: [normalize_rows]
+      - type: sandbox_state
+        id: csv-sandbox
+        required: true
+        config:
+          files_must_exist: [csv_cleaner.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: csv-behavior
+        required: true
+        config:
+          test_code: |
+            from csv_cleaner import normalize_rows
+
+            def test_normalizes_in_first_seen_order():
+                lines = ["  ", " # ignored", " A , ", "B, one ",
+                         "a, old", " b, ", " A, new, suffix ", "C, "]
+                assert normalize_rows(iter(lines)) == [("a", "new, suffix"), ("b", "one")]
+
+            def test_requires_comma():
+                try:
+                    normalize_rows(["missing separator"])
+                except ValueError:
+                    return
+                raise AssertionError("expected ValueError for missing comma")
+
+  - id: fast-two-turn-config-defaults
+    title: 合并配置默认值
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 90
+    fixtures:
+      - path: config_defaults.py
+        content: |
+          def merge_config(defaults, overrides):
+              raise NotImplementedError
+    prompt: |
+      仅编辑 config_defaults.py，实现 merge_config(defaults, overrides)。
+      返回一个新字典，以 defaults 为基础，用 overrides 中非 None 的值覆盖或添加键。
+      保留默认项及其原值，不修改两个输入字典。
+    follow_up_turns:
+      - |
+        为 merge_config 添加可选参数 drop_empty=False，保留原有行为。
+        当 drop_empty=True 时也忽略 overrides 中的空字符串，但仍接受 0 和 False。
+        完成后只回复 JSON {"status":"ready"}。
+    validators:
+      - type: ast_check
+        id: config-symbol
+        required: true
+        config:
+          target_file: config_defaults.py
+          required_symbols: [merge_config]
+      - type: sandbox_state
+        id: config-sandbox
+        required: true
+        config:
+          files_must_exist: [config_defaults.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: config-behavior
+        required: true
+        config:
+          test_code: |
+            from config_defaults import merge_config
+
+            def test_merges_without_mutating_inputs():
+                defaults = {"host": "local", "port": 42, "name": "default", "keep": None}
+                overrides = {"host": None, "port": 0, "name": "", "enabled": False, "unused": None}
+                merged = merge_config(defaults, overrides)
+                assert merged == {"host": "local", "port": 0, "name": "", "keep": None, "enabled": False}
+                assert merged["enabled"] is False
+                assert defaults == {"host": "local", "port": 42, "name": "default", "keep": None}
+                assert overrides == {"host": None, "port": 0, "name": "", "enabled": False, "unused": None}
+                assert merge_config(defaults, {}) is not defaults
+
+            def test_option_skips_empty_overrides():
+                defaults = {"name": "default", "empty": ""}
+                overrides = {"name": "", "port": 0, "enabled": False, "unused": ""}
+                merged = merge_config(defaults, overrides, drop_empty=True)
+                assert merged == {"name": "default", "empty": "", "port": 0, "enabled": False}
+                assert merged["enabled"] is False
+      - type: format_check
+        id: config-reply
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            const: {status: ready}
+
+  - id: fast-plus-seeded-tiered-invoice
+    title: 阶梯折扣与含税发票
+    category: reasoning
+    sandbox_mode: read-only
+    timeout_sec: 80
+    generator: {kind: tiered_invoice_v1}
+    prompt: |
+      商品明细（金额单位为分）：{{items}}
+      计算折扣前小计。对每种 qty 至少为 4 的 core 商品，按该项原价总额的 10% 向下取整计算优惠。
+      扣除这些优惠后，若小计至少为 {{coupon_threshold}} 分，再减去 {{coupon_cents}} 分优惠券。
+      对扣除全部优惠后的金额按 {{tax_pct}}% 计税并向下取整。
+      只回复包含四个整数的 JSON 对象：subtotal_cents（折扣前小计）、discount_cents（总优惠）、
+      tax_cents（税额）、total_cents（含税应付金额）。
+    validators:
+      - type: format_check
+        id: tiered-invoice-json
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            type: object
+            required: [subtotal_cents, discount_cents, tax_cents, total_cents]
+            additionalProperties: false
+            properties:
+              subtotal_cents: {type: integer, const: '{{subtotal_cents}}'}
+              discount_cents: {type: integer, const: '{{discount_cents}}'}
+              tax_cents: {type: integer, const: '{{tax_cents}}'}
+              total_cents: {type: integer, const: '{{total_cents}}'}
+
+  - id: fast-plus-rule-router
+    title: 按段匹配路由规则
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 85
+    fixtures:
+      - path: rule_router.py
+        content: |
+          def route(rules, path):
+              raise NotImplementedError
+    prompt: |
+      仅编辑 rule_router.py，实现 route(rules, path)。rules 是按声明顺序排列的 (pattern, handler) 对。
+      路径和模式以 / 开头，去掉末尾的 /，根路径 / 作为零段。逐段匹配：字面量优先于 :参数，
+      :参数优先于末尾的 *通配符，比较时以第一个不同的段为准。完全匹配优先于消费零段的通配符。
+      :参数捕获一个非空段，*通配符捕获其余段（用 / 连接，可为空）。同等优先级时选先声明的规则。
+      返回 (handler, 参数字典)，无法匹配时返回 None。禁止导入 re 或调用 eval、exec。
+    validators:
+      - type: ast_check
+        id: router-ast
+        required: true
+        config:
+          target_file: rule_router.py
+          required_symbols: [route]
+          forbidden_imports: [re]
+          forbidden_calls: [eval, exec]
+      - type: sandbox_state
+        id: router-sandbox
+        required: true
+        config:
+          files_must_exist: [rule_router.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: router-behavior
+        required: true
+        config:
+          test_code: |
+            from rule_router import route
+
+            def test_segment_precedence_and_declaration_order():
+                rules = [("/*all", "fallback"), ("/:team/settings", "team"),
+                         ("/app/*rest", "wild"), ("/app/:page/", "param"),
+                         ("/app/:other", "duplicate"), ("/app/home", "home")]
+                assert route(rules, "/app/home/") == ("home", {})
+                assert route(rules, "/app/settings") == ("param", {"page": "settings"})
+                assert route(rules, "/app/a/b/") == ("wild", {"rest": "a/b"})
+                assert route(rules, "/app") == ("wild", {"rest": ""})
+                assert route(rules, "/infra/settings") == ("team", {"team": "infra"})
+
+            def test_root_and_missing_match():
+                assert route([("/*rest", "wild"), ("/", "root")], "/") == ("root", {})
+                assert route([("/exact", "exact")], "/exact/extra") is None
+                assert route([("/app/:id", "param")], "/app") is None
+
+  - id: fast-plus-two-turn-window-agg
+    title: 两轮时间窗口汇总
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 95
+    fixtures:
+      - path: window_agg.py
+        content: |
+          def bucket_sum(events, window_sec):
+              raise NotImplementedError
+    prompt: |
+      仅编辑 window_agg.py，实现 bucket_sum(events, window_sec)。events 是 (timestamp, amount) 对的可迭代对象。
+      返回以窗口起点为键、金额总和为值的字典。窗口起点为 timestamp 向下取整到 window_sec 的整数倍，
+      支持负时间戳和负金额，省略总和为 0 的窗口。window_sec <= 0 时抛出 ValueError。
+    follow_up_turns:
+      - |
+        添加可选参数 min_total=None。给定阈值时，汇总完成后移除总和小于阈值的窗口，仍省略零和窗口，
+        且不生成没有事件的窗口。保持两参数调用的行为。完成后只回复 JSON {"status":"ready"}。
+    validators:
+      - type: sandbox_state
+        id: window-sandbox
+        required: true
+        config:
+          files_must_exist: [window_agg.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: window-behavior
+        required: true
+        config:
+          test_code: |
+            from window_agg import bucket_sum
+
+            def test_floors_and_filters_after_aggregation():
+                events = [(19, 5), (-1, 4), (25, -3), (10, -2), (0, 4), (9, -4), (-11, 3), (51, 1)]
+                assert bucket_sum(iter(events), 10) == {10: 3, -10: 4, 20: -3, -20: 3, 50: 1}
+                assert bucket_sum(events, 10, min_total=3) == {10: 3, -10: 4, -20: 3}
+                assert bucket_sum(events, 10, min_total=-3) == bucket_sum(events, 10)
+                assert bucket_sum([], 10, min_total=0) == {}
+
+            def test_rejects_nonpositive_windows():
+                for size in (0, -1):
+                    try:
+                        bucket_sum([], size)
+                    except ValueError:
+                        continue
+                    raise AssertionError("expected ValueError")
+      - type: format_check
+        id: window-reply
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            const: {status: ready}
+
+  - id: apex-seeded-dependency-budget
+    title: 依赖任务的两轮预算调度
+    category: reasoning
+    sandbox_mode: read-only
+    timeout_sec: 120
+    generator: {kind: dependency_budget_v1}
+    prompt: |
+      初始预算：{{dep_budget}}。任务：{{dep_tasks}}。两轮之间的事件：{{dep_events}}。
+      每轮按当前 priority 降序、ID 升序遍历一遍，跳过已提交或撤销的任务。每个候选任务与所有尚未提交的
+      传递依赖组成一个原子提交包。包内不能含撤销任务，总 cost 不能超过剩余预算。包内和当前生效任务
+      合在一起时 group 必须互异，且任一方向都不能有 conflicts。成功提交时扣减总 cost，按 ID 升序
+      将该包写入提交日志（依赖总在依赖方之前），失败则继续遍历。
+      第一轮结束后应用 revoke，标记目标和直接或间接依赖目标的所有生效任务为撤销，并退回这些生效任务
+      的费用。然后应用 boost，给未撤销的目标增加指定优先级，并始终增加指定预算。再按新优先级运行第二轮。
+      只返回 JSON 对象：committed_order（两轮完整提交日志，包括后来撤销的任务）、revoked_tasks
+      （按 ID 排序）、spent_budget（最终生效任务总费用）和 remaining_budget（最终剩余预算）。
+    validators:
+      - type: format_check
+        id: dependency-budget-json
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            type: object
+            required: [committed_order, revoked_tasks, spent_budget, remaining_budget]
+            additionalProperties: false
+            properties:
+              committed_order: {type: array, const: '{{committed_order}}'}
+              revoked_tasks: {type: array, const: '{{revoked_tasks}}'}
+              spent_budget: {type: integer, const: '{{spent_budget}}'}
+              remaining_budget: {type: integer, const: '{{remaining_budget}}'}
+
+  - id: apex-mvcc-snapshot-store
+    title: 多版本快照事务存储
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 120
+    fixtures:
+      - path: mvcc_store.py
+        content: |
+          class ConflictError(Exception):
+              pass
+
+          class MVCCStore:
+              def begin(self):
+                  raise NotImplementedError
+
+              def get(self, tx, key):
+                  raise NotImplementedError
+
+              def put(self, tx, key, value):
+                  raise NotImplementedError
+
+              def delete(self, tx, key):
+                  raise NotImplementedError
+
+              def commit(self, tx):
+                  raise NotImplementedError
+
+              def abort(self, tx):
+                  raise NotImplementedError
+    prompt: |
+      仅编辑 mvcc_store.py，实现 ConflictError 和 MVCCStore。begin() 开启事务并返回事务标识。
+      get(tx, key) 优先读取本事务的修改，其次读取 begin 时最新的已提交版本。不存在或已删除时返回 None。
+      put(tx, key, value) 和 delete(tx, key) 暂存写入或删除标记，互相覆盖，不影响其他事务。
+      commit(tx) 原子提交。如果任一待写入或删除的键在事务开始后已有新提交版本（含删除标记），
+      抛出 ConflictError，结束该事务并丢弃全部暂存修改。仅检查当前事务的写集合。
+      abort(tx) 结束事务并丢弃暂存修改。不同存储实例各自独立。禁止 eval、exec、global 声明和递归。
+    validators:
+      - type: ast_check
+        id: mvcc-ast
+        required: true
+        config:
+          target_file: mvcc_store.py
+          required_symbols: [ConflictError, MVCCStore]
+          forbidden_calls: [eval, exec]
+          forbidden_syntax: [Global, Recursion]
+      - type: sandbox_state
+        id: mvcc-sandbox
+        required: true
+        config:
+          files_must_exist: [mvcc_store.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: mvcc-behavior
+        required: true
+        config:
+          test_code: |
+            from mvcc_store import ConflictError, MVCCStore
+
+            def test_snapshot_and_abort():
+                store = MVCCStore()
+                writer, old = store.begin(), store.begin()
+                store.put(writer, "key", "one")
+                assert store.get(writer, "key") == "one"
+                assert store.get(old, "key") is None
+                store.commit(writer)
+                assert store.get(old, "key") is None
+                reader, deleter = store.begin(), store.begin()
+                store.delete(deleter, "key")
+                assert store.get(deleter, "key") is None
+                store.commit(deleter)
+                assert store.get(reader, "key") == "one"
+                fresh = store.begin()
+                assert store.get(fresh, "key") is None
+                store.put(fresh, "key", "aborted")
+                store.abort(fresh)
+                assert store.get(store.begin(), "key") is None
+                store.commit(reader)
+
+            def test_conflict_with_tombstone_is_atomic():
+                store = MVCCStore()
+                stale, winner = store.begin(), store.begin()
+                store.put(stale, "other", 42)
+                store.put(stale, "key", 1)
+                store.delete(winner, "key")
+                store.commit(winner)
+                try:
+                    store.commit(stale)
+                except ConflictError:
+                    fresh = store.begin()
+                    assert store.get(fresh, "key") is None
+                    assert store.get(fresh, "other") is None
+                else:
+                    raise AssertionError("expected a write conflict")
+
+  - id: apex-two-turn-lock-escalation
+    title: 两轮锁升级与保存点
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 120
+    fixtures:
+      - path: lock_mgr.py
+        content: |
+          class DeadlockError(Exception):
+              pass
+
+          class LockManager:
+              def acquire(self, tx, res, mode):
+                  raise NotImplementedError
+
+              def release_all(self, tx):
+                  raise NotImplementedError
+    prompt: |
+      仅编辑 lock_mgr.py，实现 DeadlockError 和 LockManager。acquire(tx, res, mode) 尝试获取共享锁 S
+      或排他锁 X。立即获得锁时返回 True，否则入 FIFO 等待队列并返回 False；重复请求同一把已持有的锁
+      返回 True（X 已涵盖 S），重复等待同一请求不产生额外队列项。只有单独持有 S 的事务才可以升级为 X，
+      并且不可绕过之前排队的请求。释放锁后，从队首开始自动授予可兼容的请求，不能越过受阻的队首。
+      等待边指向阻塞请求的不兼容持有者和必须先处理的排队事务，忽略请求事务自身。
+      若新增等待会形成环，抛出 DeadlockError，并保持所有锁和队列不变。
+      release_all(tx) 释放该事务持有的全部锁、取消其等待，并按 FIFO 唤醒可获锁的请求。
+    follow_up_turns:
+      - |
+        增加 savepoint(tx, name) 记录该事务当前已持有的资源与模式（同名覆盖）。
+        rollback_to(tx, name) 仅释放保存点后取得的锁，并将保存点后升级的 X 降为 S，然后按 FIFO 唤醒等待者。
+        保留保存点时已持有的其余锁。未知保存点抛出 KeyError。保留第一轮行为。
+        完成后只回复 JSON {"status":"ready"}。
+    validators:
+      - type: sandbox_state
+        id: lock-sandbox
+        required: true
+        config:
+          files_must_exist: [lock_mgr.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: lock-behavior
+        required: true
+        config:
+          test_code: |
+            from lock_mgr import DeadlockError, LockManager
+
+            def test_waiters_are_fifo_and_granted_on_release():
+                locks = LockManager()
+                assert locks.acquire("holder", "r", "S") is True
+                assert locks.acquire("writer", "r", "X") is False
+                assert locks.acquire("reader", "r", "S") is False
+                locks.release_all("holder")
+                assert locks.acquire("reader", "r", "S") is False
+                assert locks.acquire("writer", "r", "X") is True
+                locks.release_all("writer")
+                assert locks.acquire("reader", "r", "S") is True
+
+            def test_deadlock_does_not_enqueue_request():
+                locks = LockManager()
+                assert locks.acquire("a", "left", "X") is True
+                assert locks.acquire("b", "right", "X") is True
+                assert locks.acquire("a", "right", "X") is False
+                try:
+                    locks.acquire("b", "left", "X")
+                except DeadlockError:
+                    pass
+                else:
+                    raise AssertionError("expected deadlock")
+                locks.release_all("a")
+                assert locks.acquire("c", "left", "X") is True
+                assert locks.acquire("b", "right", "X") is True
+
+            def test_rollback_downgrades_releases_and_wakes_waiters():
+                locks = LockManager()
+                assert locks.acquire("a", "shared", "S") is True
+                locks.savepoint("a", "start")
+                assert locks.acquire("a", "shared", "X") is True
+                assert locks.acquire("a", "extra", "X") is True
+                assert locks.acquire("b", "shared", "S") is False
+                assert locks.acquire("c", "extra", "X") is False
+                assert locks.acquire("d", "extra", "S") is False
+                try:
+                    locks.rollback_to("a", "missing")
+                except KeyError:
+                    assert locks.acquire("b", "shared", "S") is False
+                else:
+                    raise AssertionError("expected unknown savepoint error")
+                locks.rollback_to("a", "start")
+                assert locks.acquire("b", "shared", "S") is True
+                assert locks.acquire("c", "extra", "X") is True
+                assert locks.acquire("d", "extra", "S") is False
+                locks.release_all("b")
+                assert locks.acquire("b", "shared", "X") is False
+      - type: format_check
+        id: lock-reply
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            const: {status: ready}

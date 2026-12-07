@@ -24,18 +24,25 @@ def loader(tmp_path: Path) -> SuiteLoader:
 
 
 @pytest.mark.parametrize(("model", "family", "mode"), [
+    ("gpt-6.2-astra", "openai_flagship", "tokens_and_duration"),
+    ("gpt-6.2-sol", "openai_flagship", "tokens_and_duration"),
+    ("gpt-6.1-terra", "openai_balanced", "tokens_and_duration"),
+    ("gpt-6.1-luna", "openai_fast", "tokens_and_duration"),
+    ("gpt-5.6-luna", "openai_fast", "tokens_and_duration"),
     ("gpt-5.4", "openai_flagship", "tokens_and_duration"),
     ("o3", "openai_flagship", "tokens_and_duration"),
     ("gpt-5-mini", "openai_fast", "tokens_and_duration"),
     ("gpt-5.4-mini", "openai_fast", "tokens_and_duration"),
     ("gpt-5", "openai_balanced", "tokens_and_duration"),
+    ("claude-fable-5-2", "claude_opus", "duration_or_density"),
+    ("claude-mythos-5-2", "claude_opus", "duration_or_density"),
     ("anthropic/CLAUDE_OPUS-5-5", "claude_opus", "duration_or_density"),
     ("claude-sonnet-4-5", "claude_sonnet", "duration_or_density"),
     ("claude-haiku", "claude_haiku", "none"),
     ("gemini-2.5-pro", "gemini_pro", "tokens_and_duration"),
-    ("gemini-4-neon", "gemini_pro", "tokens_and_duration"),
-    ("gemini-4-hydrogen", "gemini_pro", "tokens_and_duration"),
-    ("gemini-4-carbon", "gemini_balanced", "tokens_and_duration"),
+    ("gemini-4-carbon", "gemini_pro", "tokens_and_duration"),
+    ("gemini-4-neon", "gemini_balanced", "tokens_and_duration"),
+    ("gemini-4-hydrogen", "gemini_flash", "tokens_and_duration"),
     ("gemini-2.5-flash", "gemini_flash", "tokens_and_duration"),
 ])
 def test_builtin_matrix(model: str, family: str, mode: str) -> None:
@@ -178,13 +185,14 @@ def test_standards_api(tmp_path: Path, loader: SuiteLoader) -> None:
 
 @pytest.mark.parametrize(("model", "effort", "profile"), [
     *((f"gemini-4-{family}-{effort}", effort, "fast_lightweight" if effort == "low" else "flagship_reasoning")
-      for family in ("neon", "hydrogen") for effort in _EFFORTS[:-1]),
-    ("gemini-4-carbon-low", "low", "fast_lightweight"),
-    ("gemini-4-carbon-medium", "medium", "balanced_coding"),
-    ("gemini-4-carbon-high", "high", "flagship_reasoning"),
+      for family in ("carbon", "neon") for effort in _EFFORTS[:-1]),
+    ("gemini-4-hydrogen-low", "low", "fast_lightweight"),
+    ("gemini-4-hydrogen-medium", "medium", "fast_lightweight"),
+    ("gemini-4-hydrogen-high", "high", "flagship_reasoning"),
+    ("gpt-6.1-terra-medium", "medium", "balanced_coding"),
     ("claude-opus-5-5-high", "high", "flagship_reasoning"),
     ("claude-sonnet-5-5-low", "low", "fast_lightweight"),
-    ("google/GEMINI_4_NEON_XHIGH", "xhigh", "flagship_reasoning"),
+    ("google/GEMINI_4_CARBON_XHIGH", "xhigh", "flagship_reasoning"),
 ])
 def test_reasoning_effort_inferred_from_model(model: str, effort: str, profile: str) -> None:
     assert infer_effort_from_slug(model) == effort
@@ -198,7 +206,8 @@ def test_reasoning_effort_inferred_from_model(model: str, effort: str, profile: 
 def test_explicit_effort_overrides_model_slug(explicit: str, matched: str) -> None:
     _, rule = resolve_model_standard("auto", "gemini_cli", "gemini-4-carbon-xhigh", explicit)
     assert rule.matched_effort == matched
-    assert resolve_model_profile("auto", "gemini_cli", "gemini-4-carbon-xhigh", " medium ").id == "balanced_coding"
+    assert resolve_model_profile("auto", "gemini_cli", "gemini-4-carbon-xhigh", " low ").id == "fast_lightweight"
+    assert resolve_model_profile("auto", "codex", "gpt-6.1-terra-xhigh", " medium ").id == "balanced_coding"
 
 
 def test_codex_max_slug_defaults_to_medium() -> None:
@@ -210,8 +219,8 @@ def test_codex_max_slug_defaults_to_medium() -> None:
 
 
 @pytest.mark.parametrize(("model", "effort", "source"), [
-    ("gemini-4-neon-high", "high", "suite"), ("gemini-4-hydrogen-xhigh", "xhigh", "suite"),
-    ("gemini-4-neon-low", "low", "builtin"),
+    ("gemini-4-carbon-xhigh", "xhigh", "suite"), ("gemini-4-neon-high", "high", "suite"),
+    ("gemini-4-carbon-low", "low", "builtin"),
 ])
 def test_frontier_gemini_models_match_suite_rule(loader: SuiteLoader, model: str, effort: str, source: str) -> None:
     _, standard = resolve_model_standard("auto", "gemini_cli", model, None, loader.get_suite("frontier"))

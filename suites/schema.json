@@ -850,6 +850,22 @@
       "default": null,
       "title": "Vendor Id"
     },
+    "capability_band": {
+      "anyOf": [
+        {"type": "string", "enum": ["fast", "balanced", "flagship", "apex"]},
+        {"type": "null"}
+      ],
+      "default": null,
+      "title": "Capability Band"
+    },
+    "model_track": {
+      "anyOf": [
+        {"type": "string", "minLength": 1, "maxLength": 48},
+        {"type": "null"}
+      ],
+      "default": null,
+      "title": "Model Track"
+    },
     "version": {
       "default": "1.0.0",
       "title": "Version",

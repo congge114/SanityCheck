@@ -259,6 +259,7 @@
                 <div class="vendor-bar">
                     <div class="vendor-bar-head">
                         <strong x-text="activeVendorInfo.name"></strong>
+                        <span class="chip info" x-show="effectiveModelTrack">型号专属</span>
                         <span class="chip info" x-show="vendorOverride !== 'auto'">手动指定</span>
                         <span class="chip good" x-show="vendorOverride === 'auto' && detectedVendor?.matched_by === 'model'">自动识别</span>
                         <span class="chip dim" x-show="vendorOverride === 'auto' && detectedVendor?.matched_by === 'agent_default'">软件默认</span>
@@ -269,6 +270,20 @@
                         <template x-for="vendor in vendors" :key="vendor.vendor_id">
                             <option :value="vendor.vendor_id" x-text="vendor.name"></option>
                         </template>
+                    </select>
+                    <select class="control select-control vendor-select" aria-label="型号专属与通用能力分级题库" x-model="bandOverride" @change="bandOverrideChanged()">
+                        <option value="auto" x-text="autoModelTrack ? '自动专属 · ' + detectedVendor.model_track_label : '自动分级 · ' + detectedBandShortName + '题库'"></option>
+                        <optgroup label="型号专属题库">
+                            <template x-for="track in modelTracks" :key="track.track_id">
+                                <option :value="'track:' + track.track_id" x-text="track.label"></option>
+                            </template>
+                        </optgroup>
+                        <optgroup label="通用能力分级">
+                            <option value="apex">顶配旗舰 · 极限压测</option>
+                            <option value="flagship">主力旗舰 · 高区分度</option>
+                            <option value="balanced">均衡标准 · 主力通用</option>
+                            <option value="fast">轻量专属 · 轻量校准</option>
+                        </optgroup>
                     </select>
                 </div>
                 <div class="suite-nav">
@@ -1027,7 +1042,7 @@
                                     <span class="chip" :class="updateBadge[1]" role="status" aria-live="polite" x-text="updateBadge[0]"></span>
                                 </div>
                                 <p class="update-meta">
-                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.4.2')"></b></span>
+                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.4.3')"></b></span>
                                     <span x-show="updateState?.latest_version"> · 最新 <b class="mono" x-text="'v' + updateState?.latest_version"></b></span>
                                     <span x-show="updateState?.checked_at" x-text="' · 上次检查 ' + time(updateState?.checked_at, true)"></span>
                                 </p>

@@ -12,7 +12,7 @@ metadata:
   estimated_duration_sec: 240
   detection_confidence: 0.98
 model_standards:
-- model_pattern: 'gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
+- model_pattern: '*astra*|gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
   effort: xhigh
   label: Frontier · OpenAI 旗舰 (xhigh)
   correctness_pass: 89
@@ -22,7 +22,7 @@ model_standards:
   min_reasoning_tokens: 700
   min_reasoning_duration_ms: 3500
   recommended_tier: frontier
-- model_pattern: 'gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
+- model_pattern: '*astra*|gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
   effort: high
   label: Frontier · OpenAI 旗舰 (high)
   correctness_pass: 85
@@ -32,7 +32,7 @@ model_standards:
   min_reasoning_tokens: 450
   min_reasoning_duration_ms: 2200
   recommended_tier: frontier
-- model_pattern: 'gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
+- model_pattern: '*astra*|gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*'
   effort: medium
   label: Frontier · OpenAI 旗舰 (medium)
   correctness_pass: 80
@@ -42,7 +42,7 @@ model_standards:
   min_reasoning_tokens: 150
   min_reasoning_duration_ms: 800
   recommended_tier: frontier
-- model_pattern: '*claude-opus*|*opus*'
+- model_pattern: '*claude-fable*|*fable*|*claude-mythos*|*mythos*|*claude-opus*|*opus*'
   effort: xhigh
   label: Frontier · Claude Opus (xhigh)
   correctness_pass: 90
@@ -52,7 +52,7 @@ model_standards:
   reasoning_telemetry_mode: duration_or_density
   min_reasoning_duration_ms: 3400
   recommended_tier: frontier
-- model_pattern: '*claude-opus*|*opus*'
+- model_pattern: '*claude-fable*|*fable*|*claude-mythos*|*mythos*|*claude-opus*|*opus*'
   effort: high
   label: Frontier · Claude Opus (high)
   correctness_pass: 88
@@ -62,7 +62,7 @@ model_standards:
   reasoning_telemetry_mode: duration_or_density
   min_reasoning_duration_ms: 2000
   recommended_tier: frontier
-- model_pattern: '*claude-opus*|*opus*'
+- model_pattern: '*claude-fable*|*fable*|*claude-mythos*|*mythos*|*claude-opus*|*opus*'
   effort: medium
   label: Frontier · Claude Opus (medium)
   correctness_pass: 85
@@ -102,7 +102,7 @@ model_standards:
   reasoning_telemetry_mode: duration_or_density
   min_reasoning_duration_ms: 650
   recommended_tier: frontier
-- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*|*gemini*neon*'
   effort: xhigh
   label: Frontier · Gemini Pro (xhigh)
   correctness_pass: 88
@@ -112,7 +112,7 @@ model_standards:
   min_reasoning_tokens: 550
   min_reasoning_duration_ms: 2800
   recommended_tier: frontier
-- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*|*gemini*neon*'
   effort: high
   label: Frontier · Gemini Pro (high)
   correctness_pass: 85
@@ -122,7 +122,7 @@ model_standards:
   min_reasoning_tokens: 400
   min_reasoning_duration_ms: 2100
   recommended_tier: frontier
-- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*|*gemini*neon*'
   effort: medium
   label: Frontier · Gemini Pro (medium)
   correctness_pass: 79

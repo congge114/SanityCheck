@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.4-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.4.3-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-701%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-776%20Passed-10B981"/>
 </p>
 
 ---
@@ -33,8 +33,8 @@
 
 ## 核心特性
 
-### 1. OpenAI / Claude / Gemini「模型 × 推理强度」二维标准矩阵与题库级自定义标准
-- **按模型与强度动态定标**：内置覆盖 **OpenAI（旗舰 / 均衡 / 轻量）**、**Claude（Opus / Sonnet / Haiku）**、**Gemini（Pro / Flash）** × 各推理强度（`low / medium / high / xhigh / max`）的专属达标线、满血线与思考遥测策略（Claude 自动采用 `duration_or_density` 模式，避免因未暴露 OpenAI 式思考 Token 而误判）。
+### 1. 10 型号专属分级题库 + 4 档能力自适应矩阵
+- **按具体型号与推理强度动态定标**：内置 4 档能力阶梯（`apex / flagship / balanced / fast`）与 **10 套独立型号专属题库**（覆盖 **GPT-6.2 Astra / GPT-6.2 Sol / GPT-6.1 Terra / GPT-6.1 Luna / GPT-5.6 Luna**、**Claude Fable 5.2 (Mythos 5.2) / Claude Opus**、**Gemini 4 Carbon / Neon / Hydrogen**，每型号含 `lite / standard / deep / ultra` 4 档），自动识别当前模型匹配对应难度题库，并支持一键跨型号对测（满血轻量模型做专属题可拿高分，跨级做强模型题则明显拉开分差）。
 - **题库级多模型标准（`model_standards`）**：任何内置或自定义导入的题库都可声明最多 32 条 `model_standards`（采用安全 glob 匹配，支持 `|` 组合与精确强度匹配），优先级为：**题库自定义标准 > 内置模型矩阵 > 通用评判画像**。
 - 左侧边栏实时预览当前「软件 + 模型 + 强度 + 题库」命中的标准与达标/满血目标；题库管理抽屉支持预览所有标准规则并导出自带三家模型标准示例的 YAML / JSON 模板。
 

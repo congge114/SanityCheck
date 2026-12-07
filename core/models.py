@@ -54,6 +54,7 @@ class GatewayStatus(StrEnum):
 
 
 AgentId = Literal["codex", "claude_code", "gemini_cli", "openai_api"]
+CapabilityBand = Literal["fast", "balanced", "flagship", "apex"]
 
 
 class ModelVendorInfo(BaseModel):
@@ -64,6 +65,13 @@ class ModelVendorInfo(BaseModel):
     example_models: list[str] = Field(default_factory=list)
 
 
+class ModelTrackInfo(BaseModel):
+    track_id: str
+    label: str
+    vendor_id: str
+    capability_band: CapabilityBand
+
+
 class VendorDetectionResult(BaseModel):
     vendor_id: str
     name: str
@@ -71,6 +79,9 @@ class VendorDetectionResult(BaseModel):
     matched_by: Literal["model", "agent_default", "manual", "fallback"]
     model_family: str
     recommended_tier: Literal["lite", "standard", "deep", "ultra"] = "standard"
+    capability_band: CapabilityBand = "balanced"
+    model_track: str | None = None
+    model_track_label: str | None = None
 
 
 class AgentStatusItem(BaseModel):
@@ -427,6 +438,8 @@ class BenchmarkSuite(BaseModel):
     cases: list[BenchmarkCase]
     model_standards: list[ModelStandardRule] = Field(default_factory=list, max_length=32)
     vendor_id: str | None = None
+    capability_band: CapabilityBand | None = None
+    model_track: str | None = None
 
     @model_serializer(mode="wrap", when_used="json")
     def _serialize(self, handler: SerializerFunctionWrapHandler):
@@ -434,6 +447,10 @@ class BenchmarkSuite(BaseModel):
         data = handler(self)
         if self.vendor_id is None:
             data.pop("vendor_id", None)
+        if self.capability_band is None:
+            data.pop("capability_band", None)
+        if self.model_track is None:
+            data.pop("model_track", None)
         return data
 
 

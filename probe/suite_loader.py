@@ -12,11 +12,11 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from core.models import (
-    AgentId, AstValidatorSpec, BenchmarkCase, BenchmarkSuite, FormatValidatorSpec, LlmJudgeValidatorSpec,
+    AgentId, AstValidatorSpec, BenchmarkCase, BenchmarkSuite, CapabilityBand, FormatValidatorSpec, LlmJudgeValidatorSpec,
     SandboxStateValidatorSpec, SuiteMetadata, UnitTestValidatorSpec, VisionCaptchaValidatorSpec,
 )
 from core.paths import get_builtin_suites_dir, get_custom_suites_dir, get_suites_dir
-from core.profiles import MODEL_VENDOR_MAP, VALID_VENDOR_IDS
+from core.profiles import MODEL_TRACK_MAP, MODEL_VENDOR_MAP, VALID_MODEL_TRACKS, VALID_VENDOR_IDS
 from probe.case_generator import CaseTemplateEngine
 from probe.codex_runner import case_path_parts, safe_resolve_under_sandbox, sandbox_path_parts
 
@@ -31,8 +31,13 @@ _VENDOR_TIERS: dict[VendorTier, tuple[int, str, float]] = {
     "ultra": (8, "极限压测", 0.99),
 }
 _LEGACY_RESERVED = {*_BUILTINS, "template"}
-_RESERVED = {*_LEGACY_RESERVED, "vendor_cases",
-             *(f"{vendor}_{tier}" for vendor in VALID_VENDOR_IDS for tier in _VENDOR_TIERS)}
+_RESERVED = {
+    *_LEGACY_RESERVED, "vendor_cases", "tier_cases",
+    *(f"{vendor}_{tier}" for vendor in VALID_VENDOR_IDS for tier in _VENDOR_TIERS),
+    *(f"{vendor}_{band}_{tier}" for vendor in VALID_VENDOR_IDS
+      for band in ("fast", "flagship", "apex") for tier in _VENDOR_TIERS),
+    *(f"model_{track_id}_{tier}" for track_id in VALID_MODEL_TRACKS for tier in _VENDOR_TIERS),
+}
 
 _VENDOR_SIGNATURES = {
     "deepseek": ("deepseek-seeded-ledger-verify", "deepseek-iterative-interval-index"),
@@ -116,7 +121,211 @@ _VENDOR_ANCHORS = {
         "ultra-async-singleflight", "ultra-deep-context-audit",
     ),
 }
-_ANCHOR_IDS = {case_id for anchor_ids in _VENDOR_ANCHORS.values() for case_id in anchor_ids}
+_FAST_BAND_SEQUENCE = (
+    "fast-seeded-invoice-json", "merge-intervals", "api-tool-single-file-fix",
+    "fast-two-turn-config-defaults", "fast-clean-csv-normalizer", "codex-sliding-rate-limiter",
+    "warehouse-balance", "reservation-cache",
+)
+_FLAGSHIP_ANCHORS = {
+    "openai": (
+        "codex-seeded-ledger-audit", "frontier-surgical-refactor",
+        "frontier-anti-sycophancy", "frontier-conflicting-spec-audit",
+        "codex-two-turn-protocol-patch", "ultra-async-singleflight",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "anthropic": (
+        "frontier-seeded-scheduler", "claude-cross-module-rollback",
+        "claude-anti-sycophancy-contract", "claude-two-turn-spec-evolution",
+        "frontier-conflicting-spec-audit", "claude-surgical-stream-dedup",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "google": (
+        "gemini-seeded-scheduler-trace", "gemini-iterative-dag-engine",
+        "gemini-conflict-doc-synthesis", "gemini-two-turn-query-patch",
+        "frontier-surgical-refactor", "frontier-conflicting-spec-audit",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "deepseek": (
+        "frontier-surgical-refactor", "codex-two-turn-protocol-patch",
+        "frontier-anti-sycophancy", "frontier-conflicting-spec-audit",
+        "ultra-async-singleflight", "ultra-incremental-dag",
+    ),
+    "qwen": (
+        "frontier-surgical-refactor", "claude-two-turn-spec-evolution",
+        "gemini-conflict-doc-synthesis", "frontier-conflicting-spec-audit",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "glm": (
+        "claude-cross-module-rollback", "api-two-turn-state-machine",
+        "frontier-anti-sycophancy", "frontier-conflicting-spec-audit",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "kimi": (
+        "frontier-surgical-refactor", "claude-two-turn-spec-evolution",
+        "frontier-conflicting-spec-audit", "gemini-conflict-doc-synthesis",
+        "ultra-deep-context-audit", "ultra-three-turn-query",
+    ),
+    "minimax": (
+        "claude-surgical-stream-dedup", "codex-two-turn-protocol-patch",
+        "frontier-surgical-refactor", "frontier-anti-sycophancy",
+        "ultra-async-singleflight", "ultra-incremental-dag",
+    ),
+    "doubao": (
+        "frontier-surgical-refactor", "api-two-turn-state-machine",
+        "frontier-anti-sycophancy", "frontier-conflicting-spec-audit",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "xai": (
+        "gemini-iterative-dag-engine", "gemini-two-turn-query-patch",
+        "frontier-surgical-refactor", "frontier-conflicting-spec-audit",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "mistral": (
+        "claude-surgical-stream-dedup", "claude-two-turn-spec-evolution",
+        "frontier-surgical-refactor", "frontier-conflicting-spec-audit",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+    "meta": (
+        "claude-cross-module-rollback", "api-two-turn-state-machine",
+        "frontier-anti-sycophancy", "frontier-conflicting-spec-audit",
+        "ultra-async-singleflight", "ultra-three-turn-query",
+    ),
+    "generic": (
+        "api-seeded-ledger-json", "frontier-surgical-refactor",
+        "frontier-anti-sycophancy", "api-two-turn-state-machine",
+        "frontier-conflicting-spec-audit", "gemini-iterative-dag-engine",
+        "ultra-async-singleflight", "ultra-deep-context-audit",
+    ),
+}
+_APEX_ANCHORS = {
+    "openai": (
+        "ultra-dynamic-ledger", "ultra-async-singleflight",
+        "apex-seeded-dependency-budget", "apex-two-turn-lock-escalation",
+        "apex-mvcc-snapshot-store", "frontier-anti-sycophancy",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "anthropic": (
+        "frontier-seeded-scheduler", "ultra-async-singleflight",
+        "apex-seeded-dependency-budget", "apex-two-turn-lock-escalation",
+        "apex-mvcc-snapshot-store", "claude-anti-sycophancy-contract",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "google": (
+        "gemini-seeded-scheduler-trace", "ultra-async-singleflight",
+        "apex-seeded-dependency-budget", "apex-two-turn-lock-escalation",
+        "apex-mvcc-snapshot-store", "gemini-conflict-doc-synthesis",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "deepseek": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "frontier-surgical-refactor",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "qwen": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "frontier-surgical-refactor",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "glm": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "claude-cross-module-rollback",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "kimi": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "gemini-conflict-doc-synthesis",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "minimax": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "frontier-surgical-refactor",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "doubao": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "frontier-anti-sycophancy",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "xai": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "gemini-iterative-dag-engine",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "mistral": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "claude-surgical-stream-dedup",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "meta": (
+        "ultra-async-singleflight", "frontier-conflicting-spec-audit",
+        "ultra-deep-context-audit", "claude-cross-module-rollback",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "generic": (
+        "ultra-dynamic-ledger", "ultra-async-singleflight",
+        "apex-seeded-dependency-budget", "apex-two-turn-lock-escalation",
+        "apex-mvcc-snapshot-store", "frontier-conflicting-spec-audit",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+}
+_MODEL_TRACK_SEQUENCES = {
+    "gpt_6_2_astra": (
+        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
+        "ultra-dynamic-ledger", "apex-two-turn-lock-escalation",
+        "frontier-surgical-refactor", "ultra-async-singleflight",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "gpt_6_2_sol": (
+        "codex-seeded-ledger-audit", "frontier-surgical-refactor",
+        "frontier-anti-sycophancy", "frontier-conflicting-spec-audit",
+        "codex-two-turn-protocol-patch", "apex-mvcc-snapshot-store",
+        "ultra-async-singleflight", "ultra-three-turn-query",
+    ),
+    "gpt_6_1_terra": (
+        "fast-plus-seeded-tiered-invoice", "codex-sliding-rate-limiter",
+        "fast-plus-rule-router", "codex-two-turn-protocol-patch",
+        "api-tool-single-file-fix", "frontier-surgical-refactor",
+        "ultra-async-singleflight", "ultra-incremental-dag",
+    ),
+    "gpt_6_1_luna": (
+        "fast-plus-seeded-tiered-invoice", "fast-plus-rule-router",
+        "fast-clean-csv-normalizer", "fast-plus-two-turn-window-agg",
+        "merge-intervals", "codex-sliding-rate-limiter",
+        "warehouse-balance", "reservation-cache",
+    ),
+    "gpt_5_6_luna": (
+        "fast-seeded-invoice-json", "fast-clean-csv-normalizer",
+        "merge-intervals", "fast-two-turn-config-defaults",
+        "api-tool-single-file-fix", "codex-sliding-rate-limiter",
+        "warehouse-balance", "reservation-cache",
+    ),
+    "claude_fable_5_2": (
+        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
+        "claude-cross-module-rollback", "apex-two-turn-lock-escalation",
+        "claude-anti-sycophancy-contract", "ultra-deep-context-audit",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "claude_opus_5_5": _FLAGSHIP_ANCHORS["anthropic"],
+    "gemini_4_carbon": (
+        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
+        "gemini-iterative-dag-engine", "apex-two-turn-lock-escalation",
+        "gemini-conflict-doc-synthesis", "ultra-deep-context-audit",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "gemini_4_neon": _FLAGSHIP_ANCHORS["google"],
+    "gemini_4_hydrogen": (
+        "fast-plus-seeded-tiered-invoice", "fast-plus-rule-router",
+        "api-tool-single-file-fix", "fast-plus-two-turn-window-agg",
+        "fast-clean-csv-normalizer", "merge-intervals",
+        "warehouse-balance", "reservation-cache",
+    ),
+}
+_ANCHOR_IDS = {
+    case_id for anchor_ids in (*_VENDOR_ANCHORS.values(), *_FLAGSHIP_ANCHORS.values(), *_APEX_ANCHORS.values(),
+                              *_MODEL_TRACK_SEQUENCES.values(), _FAST_BAND_SEQUENCE)
+    for case_id in anchor_ids
+    if not case_id.startswith(("fast-", "apex-"))
+}
 _EXTENSIONS = {".yaml", ".yml", ".json"}
 _MAX_BYTES = 2 * 1024 * 1024
 _ID_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
@@ -331,17 +540,35 @@ class SuiteLoader:
             raise _error(["id"], "Built-in suite does not match 'vendor_cases'")
         return {case.id: case for case in suite.cases}
 
+    def _load_tier_cases_map(self) -> dict[str, BenchmarkCase]:
+        suite = self._load_path(self.builtin_dir / "tier_cases.yaml", custom=False)
+        if suite.id != "tier_cases" or suite.tier != "vendor" or not suite.is_builtin:
+            raise _error(["id"], "Built-in suite does not match 'tier_cases'")
+        return {case.id: case for case in suite.cases}
+
     def _load_anchor_cases_map(self) -> dict[str, BenchmarkCase]:
         return {case.id: case for suite_id in _BUILTINS for case in self.get_suite(suite_id).cases
                 if case.id in _ANCHOR_IDS}
 
-    def _vendor_case_sequence(self, vendor_id: str) -> list[BenchmarkCase]:
+    def _vendor_case_sequence(
+        self, vendor_id: str, capability_band: CapabilityBand | None = None,
+    ) -> list[BenchmarkCase]:
         if vendor_id not in VALID_VENDOR_IDS:
             raise KeyError(vendor_id)
-        anchors = self._load_anchor_cases_map()
-        signatures = self._load_vendor_cases_map() if vendor_id in _VENDOR_SIGNATURES else {}
-        cases_by_id = {**anchors, **signatures}
-        case_ids = (*_VENDOR_SIGNATURES.get(vendor_id, ()), *_VENDOR_ANCHORS[vendor_id])
+        cases_by_id = self._load_anchor_cases_map()
+        if capability_band in ("fast", "apex"):
+            cases_by_id.update(self._load_tier_cases_map())
+        if capability_band == "fast":
+            case_ids = _FAST_BAND_SEQUENCE
+        else:
+            signatures = _VENDOR_SIGNATURES.get(vendor_id, ())
+            if signatures:
+                cases_by_id.update(self._load_vendor_cases_map())
+            anchors = (
+                _APEX_ANCHORS if capability_band == "apex" else
+                _FLAGSHIP_ANCHORS if capability_band == "flagship" else _VENDOR_ANCHORS
+            )
+            case_ids = (*signatures, *anchors[vendor_id])
         missing = set(case_ids) - cases_by_id.keys()
         if missing:
             raise _error(["cases"], f"Missing built-in vendor cases: {', '.join(sorted(missing))}")
@@ -349,9 +576,31 @@ class SuiteLoader:
 
     def _compose_vendor_suite(
         self, vendor_id: str, tier: VendorTier, sequence: list[BenchmarkCase],
+        capability_band: CapabilityBand | None = None, model_track: str | None = None,
     ) -> BenchmarkSuite:
         count, label, confidence = _VENDOR_TIERS[tier]
         vendor = MODEL_VENDOR_MAP[vendor_id]
+        band = capability_band or "balanced"
+        suite_id = f"{vendor_id}_{tier}"
+        name = f"{vendor.short_name} · {label}"
+        description = f"{vendor.name}的种子推演与本地代码评测。"
+        if band == "fast":
+            suite_id = f"{vendor_id}_fast_{tier}"
+            name = f"{vendor.short_name} 轻量 · {label}"
+            description = f"{vendor.name}轻量专属校准题库，准确区分轻量模型满血与降智。"
+        elif band == "flagship":
+            suite_id = f"{vendor_id}_flagship_{tier}"
+            name = f"{vendor.short_name} 旗舰 · {label}"
+            description = f"{vendor.name}主力旗舰高区分度题库，弱模型替换或降智会显著掉分。"
+        elif band == "apex":
+            suite_id = f"{vendor_id}_apex_{tier}"
+            name = f"{vendor.short_name} 顶配 · {label}"
+            description = f"{vendor.name}顶级旗舰极限压测题库，面向超旗舰推演与深度跨级检验。"
+        if model_track is not None:
+            track = MODEL_TRACK_MAP[model_track]
+            suite_id = f"model_{model_track}_{tier}"
+            name = f"{track.label} 专属 · {label}"
+            description = f"{track.label}的种子推演与本地代码评测。"
         cases = [case.model_copy(deep=True) for case in sequence[:count]]
         for case in cases:
             case.validators = [spec for spec in case.validators if spec.type != "llm_judge"]
@@ -364,24 +613,54 @@ class SuiteLoader:
             for case in cases
         )
         return BenchmarkSuite(
-            id=f"{vendor_id}_{tier}", name=f"{vendor.short_name} · {label}",
-            description=f"{vendor.name}的种子推演与本地代码评测。",
+            id=suite_id, name=name, capability_band=band, model_track=model_track,
+            description=description,
             tier=tier, version="3.2.0", vendor_id=vendor_id, is_builtin=True,
             metadata=SuiteMetadata(estimated_duration_sec=duration, estimated_tokens=tokens,
                                    detection_confidence=confidence),
             cases=cases,
         )
 
-    def list_vendor_suites(self, vendor_id: str) -> list[BenchmarkSuite]:
-        cases = self._vendor_case_sequence(vendor_id)
-        return [self._compose_vendor_suite(vendor_id, tier, cases) for tier in _VENDOR_TIERS]
+    def list_vendor_suites(
+        self, vendor_id: str, capability_band: CapabilityBand | None = None,
+    ) -> list[BenchmarkSuite]:
+        cases = self._vendor_case_sequence(vendor_id, capability_band)
+        return [self._compose_vendor_suite(vendor_id, tier, cases, capability_band) for tier in _VENDOR_TIERS]
 
-    def get_vendor_suite(self, vendor_id: str, tier: VendorTier) -> BenchmarkSuite:
-        return self._compose_vendor_suite(vendor_id, tier, self._vendor_case_sequence(vendor_id))
+    def get_vendor_suite(
+        self, vendor_id: str, tier: VendorTier, capability_band: CapabilityBand | None = None,
+    ) -> BenchmarkSuite:
+        cases = self._vendor_case_sequence(vendor_id, capability_band)
+        return self._compose_vendor_suite(vendor_id, tier, cases, capability_band)
 
-    def list_all_suites(self, agent_id: AgentId | None = None, vendor_id: str | None = None) -> list[BenchmarkSuite]:
+    def _model_track_case_sequence(self, track_id: str) -> list[BenchmarkCase]:
+        case_ids = _MODEL_TRACK_SEQUENCES[track_id]
+        cases_by_id = self._load_anchor_cases_map()
+        cases_by_id.update(self._load_tier_cases_map())
+        missing = set(case_ids) - cases_by_id.keys()
+        if missing:
+            raise _error(["cases"], f"Missing built-in model track cases: {', '.join(sorted(missing))}")
+        return [cases_by_id[case_id] for case_id in case_ids]
+
+    def list_model_track_suites(self, track_id: str) -> list[BenchmarkSuite]:
+        track = MODEL_TRACK_MAP[track_id]
+        cases = self._model_track_case_sequence(track_id)
+        return [self._compose_vendor_suite(track.vendor_id, tier, cases, track.capability_band, track_id)
+                for tier in _VENDOR_TIERS]
+
+    def get_model_track_suite(self, track_id: str, tier: VendorTier) -> BenchmarkSuite:
+        track = MODEL_TRACK_MAP[track_id]
+        cases = self._model_track_case_sequence(track_id)
+        return self._compose_vendor_suite(track.vendor_id, tier, cases, track.capability_band, track_id)
+
+    def list_all_suites(
+        self, agent_id: AgentId | None = None, vendor_id: str | None = None,
+        capability_band: CapabilityBand | None = None, model_track: str | None = None,
+    ) -> list[BenchmarkSuite]:
+        if model_track is not None:
+            return [*self.list_model_track_suites(model_track), *(suite for _, suite in self._custom_suites())]
         if vendor_id is not None:
-            return [*self.list_vendor_suites(vendor_id), *(suite for _, suite in self._custom_suites())]
+            return [*self.list_vendor_suites(vendor_id, capability_band), *(suite for _, suite in self._custom_suites())]
         suites = [*(self.get_suite(suite_id) for suite_id in _BUILTINS),
                   *(suite for _, suite in self._custom_suites())]
         if agent_id is None:
@@ -399,9 +678,15 @@ class SuiteLoader:
                 raise _error(["id"], f"Built-in suite does not match {key!r}")
             return suite
         vendor_id, _, tier = key.rpartition("_")
-        if vendor_id in VALID_VENDOR_IDS and tier in _VENDOR_TIERS:
-            return self.get_vendor_suite(vendor_id, tier)
-        if key == "vendor_cases":
+        if tier in _VENDOR_TIERS:
+            if vendor_id.startswith("model_") and (track_id := vendor_id[6:]) in VALID_MODEL_TRACKS:
+                return self.get_model_track_suite(track_id, tier)
+            if vendor_id in VALID_VENDOR_IDS:
+                return self.get_vendor_suite(vendor_id, tier)
+            vendor_id, _, band = vendor_id.rpartition("_")
+            if vendor_id in VALID_VENDOR_IDS and band in ("fast", "flagship", "apex"):
+                return self.get_vendor_suite(vendor_id, tier, band)
+        if key in {"vendor_cases", "tier_cases"}:
             raise KeyError(suite_id)
         for _, suite in self._custom_suites():
             if suite.id.casefold() == key:

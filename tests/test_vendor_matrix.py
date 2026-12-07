@@ -9,7 +9,7 @@ import pytest
 
 from core.models import UnitTestValidatorSpec
 from core.profiles import (
-    BUILTIN_MODEL_STANDARDS, MODEL_VENDOR_MAP, MODEL_VENDORS, VALID_VENDOR_IDS,
+    BUILTIN_MODEL_STANDARDS, MODEL_TRACKS, MODEL_VENDOR_MAP, MODEL_VENDORS, VALID_VENDOR_IDS,
     detect_model_vendor, resolve_model_profile, resolve_model_standard,
 )
 from probe.case_generator import CaseTemplateEngine
@@ -582,3 +582,409 @@ async def test_vendor_test_code_with_python(loader, case_id):
         assert report["load_error"] is None and len(report["tests"]) >= 3, (case_id, report)
         assert all(result["status"] == "PASS" for result in report["tests"]), (case_id, report)
         assert report["duration_ms"] <= unit.config.execution_time_limit_ms, (case_id, report)
+
+
+@pytest.mark.parametrize(("model", "expected_vendor", "expected_family", "expected_band"), [
+    ("gpt-6.2-astra", "openai", "openai_flagship", "apex"),
+    ("gpt-6.2-sol", "openai", "openai_flagship", "flagship"),
+    ("gpt-6.1-terra", "openai", "openai_balanced", "balanced"),
+    ("gpt-6.1-luna", "openai", "openai_fast", "fast"),
+    ("gpt-5.6-luna", "openai", "openai_fast", "fast"),
+    ("claude-fable-5-2", "anthropic", "claude_opus", "apex"),
+    ("claude-mythos-5-2", "anthropic", "claude_opus", "apex"),
+    ("claude-opus-5-5", "anthropic", "claude_opus", "flagship"),
+    ("claude-sonnet-4-6", "anthropic", "claude_sonnet", "balanced"),
+    ("claude-haiku-4-5", "anthropic", "claude_haiku", "fast"),
+    ("gemini-4-carbon-xhigh", "google", "gemini_pro", "apex"),
+    ("gemini-4-neon-high", "google", "gemini_balanced", "flagship"),
+    ("gemini-4-hydrogen", "google", "gemini_flash", "fast"),
+    ("gemini-2.5-flash", "google", "gemini_flash", "fast"),
+    ("Pro/deepseek-ai/DeepSeek-R1", "deepseek", "deepseek_reasoning", "flagship"),
+    ("deepseek-chat", "deepseek", "deepseek_coding", "balanced"),
+])
+def test_capability_band_detection_2026_lineup(model, expected_vendor, expected_family, expected_band):
+    detected = detect_model_vendor(model, "codex")
+    assert (detected.vendor_id, detected.model_family, detected.capability_band) == (
+        expected_vendor, expected_family, expected_band,
+    )
+
+
+@pytest.mark.parametrize("band", ("fast", "flagship", "apex"))
+@pytest.mark.parametrize("vendor", MODEL_VENDORS, ids=lambda vendor: vendor.vendor_id)
+def test_adaptive_band_suites_are_cumulative_offline_and_isolated(loader, vendor, band):
+    tiers = ("lite", "standard", "deep", "ultra")
+    band_labels = {"fast": "轻量", "flagship": "旗舰", "apex": "顶配"}
+    tier_labels = ("轻量", "标准", "深度", "极限压测")
+    banned = {"codex-shell-bugfix-pipeline", "pipeline-tool", "vision-captcha-probe"}
+    suites = loader.list_vendor_suites(vendor.vendor_id, capability_band=band)
+    assert len(suites) == 4
+    previous_ids = []
+    for number, (suite, tier, tier_label) in enumerate(zip(suites, tiers, tier_labels), 1):
+        assert suite.id == f"{vendor.vendor_id}_{band}_{tier}"
+        assert suite.name == f"{vendor.short_name} {band_labels[band]} · {tier_label}"
+        assert suite.capability_band == band and suite.vendor_id == vendor.vendor_id and suite.is_builtin
+        assert loader.get_suite(suite.id) == suite
+        ids = [case.id for case in suite.cases]
+        assert len(ids) == len(set(ids)) == 2 * number
+        assert ids[:len(previous_ids)] == previous_ids and not banned.intersection(ids)
+        assert suite.cases[0].generator is not None
+        assert suite.cases[1].sandbox_mode == "workspace-write"
+        assert any(spec.type == "unit_test" for spec in suite.cases[1].validators)
+        assert all(spec.type not in {"vision_captcha", "llm_judge"} for case in suite.cases for spec in case.validators)
+        previous_ids = ids
+    assert len(suites[1].cases[3].follow_up_turns) == 1
+    if band in ("flagship", "apex"):
+        assert all(case.id.startswith("ultra-") for case in suites[-1].cases[-2:])
+
+
+@pytest.mark.parametrize("track", MODEL_TRACKS, ids=lambda track: track.track_id)
+def test_all_10_dedicated_model_tracks_are_cumulative_offline_and_isolated(loader, track):
+    tiers = ("lite", "standard", "deep", "ultra")
+    tier_labels = ("轻量", "标准", "深度", "极限压测")
+    banned = {"codex-shell-bugfix-pipeline", "pipeline-tool", "vision-captcha-probe"}
+    suites = loader.list_model_track_suites(track.track_id)
+    assert len(suites) == 4
+    previous_ids = []
+    for number, (suite, tier, tier_label) in enumerate(zip(suites, tiers, tier_labels), 1):
+        assert suite.id == f"model_{track.track_id}_{tier}"
+        assert suite.name == f"{track.label} 专属 · {tier_label}"
+        assert (suite.vendor_id, suite.capability_band, suite.model_track) == (
+            track.vendor_id, track.capability_band, track.track_id,
+        )
+        assert suite.is_builtin and loader.get_suite(suite.id) == suite
+        ids = [case.id for case in suite.cases]
+        assert len(ids) == len(set(ids)) == 2 * number
+        assert ids[:len(previous_ids)] == previous_ids and not banned.intersection(ids)
+        assert suite.cases[0].generator is not None
+        assert suite.cases[1].sandbox_mode == "workspace-write"
+        assert any(spec.type == "unit_test" for spec in suite.cases[1].validators)
+        assert all(spec.type not in {"vision_captcha", "llm_judge"} for case in suite.cases for spec in case.validators)
+        previous_ids = ids
+    assert len(suites[1].cases[3].follow_up_turns) == 1
+    if track.capability_band in ("flagship", "apex"):
+        assert all(case.id.startswith("ultra-") for case in suites[-1].cases[-2:])
+
+
+def test_openai_5_tier_model_tracks_have_distinct_standard_exams(loader):
+    standard_sets = {
+        track_id: [c.id for c in loader.get_model_track_suite(track_id, "standard").cases]
+        for track_id in ("gpt_5_6_luna", "gpt_6_1_luna", "gpt_6_1_terra", "gpt_6_2_sol", "gpt_6_2_astra")
+    }
+    assert len({tuple(ids) for ids in standard_sets.values()}) == 5
+    assert standard_sets["gpt_5_6_luna"][0] == "fast-seeded-invoice-json"
+    assert standard_sets["gpt_6_1_luna"][0] == "fast-plus-seeded-tiered-invoice"
+    assert standard_sets["gpt_6_2_sol"][0] == "codex-seeded-ledger-audit"
+    assert standard_sets["gpt_6_2_astra"][0] == "apex-seeded-dependency-budget"
+
+
+@pytest.mark.asyncio
+async def test_tier_cases_pass_with_reference_solutions(loader):
+    tier_cases = loader._load_tier_cases_map()
+    assert set(tier_cases) == {
+        "fast-seeded-invoice-json", "fast-clean-csv-normalizer", "fast-two-turn-config-defaults",
+        "fast-plus-seeded-tiered-invoice", "fast-plus-rule-router", "fast-plus-two-turn-window-agg",
+        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store", "apex-two-turn-lock-escalation",
+    }
+    with pytest.raises(KeyError, match="tier_cases"):
+        loader.get_suite("tier_cases")
+
+    # 1. Seeded invoice case changes answer across seeds and validates strictly.
+    previous = None
+    for seed in (0, 42, 917):
+        case, variables = CaseTemplateEngine.materialize_case(tier_cases["fast-seeded-invoice-json"], seed)
+        assert "{{" not in case.prompt
+        payload = json.dumps({
+            "subtotal_cents": variables["subtotal_cents"],
+            "discount_cents": variables["discount_cents"],
+            "shipping_cents": variables["shipping_cents"],
+            "total_cents": variables["total_cents"],
+        })
+        async with SandboxContext(case.fixtures) as sandbox:
+            ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, payload, "")
+            score, passed, results = await evaluate_case_validators(case.validators, ctx)
+            assert passed is True and score == 100.0, (seed, results)
+            if previous is not None and payload != previous:
+                ctx.agent_message = previous
+                assert (await evaluate_case_validators(case.validators, ctx))[1] is False
+            previous = payload
+
+    # 2. Seeded tiered invoice case (6.1-luna / gemini-4-hydrogen).
+    previous = None
+    for seed in (0, 42, 917):
+        case, variables = CaseTemplateEngine.materialize_case(tier_cases["fast-plus-seeded-tiered-invoice"], seed)
+        assert "{{" not in case.prompt
+        items = variables["items"]
+        subtotal = sum(v["qty"] * v["unit_cents"] for v in items.values())
+        vol_disc = sum(v["qty"] * v["unit_cents"] // 10 for v in items.values() if v["category"] == "core" and v["qty"] >= 4)
+        after_vol = subtotal - vol_disc
+        disc = vol_disc + (variables["coupon_cents"] if after_vol >= variables["coupon_threshold"] else 0)
+        after_coupon = subtotal - disc
+        tax = after_coupon * variables["tax_pct"] // 100
+        payload = json.dumps({
+            "subtotal_cents": subtotal, "discount_cents": disc,
+            "tax_cents": tax, "total_cents": after_coupon + tax,
+        })
+        async with SandboxContext(case.fixtures) as sandbox:
+            ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, payload, "")
+            score, passed, results = await evaluate_case_validators(case.validators, ctx)
+            assert passed is True and score == 100.0, (seed, results)
+            if previous is not None and payload != previous:
+                ctx.agent_message = previous
+                assert (await evaluate_case_validators(case.validators, ctx))[1] is False
+            previous = payload
+
+    # 3. Seeded dependency budget case (apex).
+    previous = None
+    for seed in (0, 42, 917):
+        case, variables = CaseTemplateEngine.materialize_case(tier_cases["apex-seeded-dependency-budget"], seed)
+        assert "{{" not in case.prompt
+        payload = json.dumps({
+            "committed_order": variables["committed_order"],
+            "revoked_tasks": variables["revoked_tasks"],
+            "spent_budget": variables["spent_budget"],
+            "remaining_budget": variables["remaining_budget"],
+        })
+        async with SandboxContext(case.fixtures) as sandbox:
+            ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, payload, "")
+            score, passed, results = await evaluate_case_validators(case.validators, ctx)
+            assert passed is True and score == 100.0, (seed, results)
+            if previous is not None and payload != previous:
+                ctx.agent_message = previous
+                assert (await evaluate_case_validators(case.validators, ctx))[1] is False
+            previous = payload
+
+    # 4. All 6 workspace-write tier cases pass with clean reference implementations.
+    tier_references = {
+        "fast-clean-csv-normalizer": ("csv_cleaner.py", "", (
+            "def normalize_rows(lines):\n"
+            "    order, values = [], {}\n"
+            "    for raw in lines:\n"
+            "        line = raw.strip()\n"
+            "        if not line or line.startswith('#'):\n"
+            "            continue\n"
+            "        if ',' not in line:\n"
+            "            raise ValueError('missing comma')\n"
+            "        key, value = line.split(',', 1)\n"
+            "        key, value = key.strip().lower(), value.strip()\n"
+            "        if key not in order:\n"
+            "            order.append(key)\n"
+            "        if value:\n"
+            "            values[key] = value\n"
+            "    return [(key, values[key]) for key in order if key in values]\n"
+        )),
+        "fast-two-turn-config-defaults": ("config_defaults.py", '{"status":"ready"}', (
+            "def merge_config(defaults, overrides, drop_empty=False):\n"
+            "    merged = dict(defaults)\n"
+            "    for key, value in overrides.items():\n"
+            "        if value is None or (drop_empty and value == ''):\n"
+            "            continue\n"
+            "        merged[key] = value\n"
+            "    return merged\n"
+        )),
+        "fast-plus-rule-router": ("rule_router.py", "", (
+            "def _segs(text):\n"
+            "    stripped = text.rstrip('/')\n"
+            "    return [] if not stripped else stripped.lstrip('/').split('/')\n"
+            "def route(rules, path):\n"
+            "    target = _segs(path)\n"
+            "    best = None\n"
+            "    for idx, (pattern, handler) in enumerate(rules):\n"
+            "        psegs = _segs(pattern)\n"
+            "        has_wild = bool(psegs and psegs[-1].startswith('*'))\n"
+            "        fixed = psegs[:-1] if has_wild else psegs\n"
+            "        if (len(target) < len(fixed)) or (not has_wild and len(target) != len(fixed)):\n"
+            "            continue\n"
+            "        params, ranks, ok = {}, [], True\n"
+            "        for p, t in zip(fixed, target):\n"
+            "            if p.startswith(':'):\n"
+            "                params[p[1:]] = t\n"
+            "                ranks.append(1)\n"
+            "            elif p == t:\n"
+            "                ranks.append(2)\n"
+            "            else:\n"
+            "                ok = False\n"
+            "                break\n"
+            "        if not ok:\n"
+            "            continue\n"
+            "        if has_wild:\n"
+            "            params[psegs[-1][1:]] = '/'.join(target[len(fixed):])\n"
+            "            ranks.extend([0] * max(1, len(target) - len(fixed)))\n"
+            "        else:\n"
+            "            ranks.append(3)\n"
+            "        key = (tuple(ranks), -idx)\n"
+            "        if best is None or key > best[0]:\n"
+            "            best = (key, (handler, params))\n"
+            "    return None if best is None else best[1]\n"
+        )),
+        "fast-plus-two-turn-window-agg": ("window_agg.py", '{"status":"ready"}', (
+            "def bucket_sum(events, window_sec, min_total=None):\n"
+            "    if window_sec <= 0:\n"
+            "        raise ValueError('window_sec must be positive')\n"
+            "    totals = {}\n"
+            "    for ts, amount in events:\n"
+            "        bucket = (ts // window_sec) * window_sec\n"
+            "        totals[bucket] = totals.get(bucket, 0) + amount\n"
+            "    return {b: v for b, v in totals.items() if v != 0 and (min_total is None or v >= min_total)}\n"
+        )),
+        "apex-mvcc-snapshot-store": ("mvcc_store.py", "", (
+            "_DELETED = object()\n"
+            "class ConflictError(Exception):\n"
+            "    pass\n"
+            "class MVCCStore:\n"
+            "    def __init__(self):\n"
+            "        self._version = 0\n"
+            "        self._next_tx = 0\n"
+            "        self._history = {}\n"
+            "        self._txs = {}\n"
+            "    def begin(self):\n"
+            "        self._next_tx += 1\n"
+            "        tx = self._next_tx\n"
+            "        self._txs[tx] = (self._version, {})\n"
+            "        return tx\n"
+            "    def get(self, tx, key):\n"
+            "        snap, writes = self._txs[tx]\n"
+            "        if key in writes:\n"
+            "            val = writes[key]\n"
+            "            return None if val is _DELETED else val\n"
+            "        for ver, val in reversed(self._history.get(key, ())):\n"
+            "            if ver <= snap:\n"
+            "                return None if val is _DELETED else val\n"
+            "        return None\n"
+            "    def put(self, tx, key, value):\n"
+            "        self._txs[tx][1][key] = value\n"
+            "    def delete(self, tx, key):\n"
+            "        self._txs[tx][1][key] = _DELETED\n"
+            "    def commit(self, tx):\n"
+            "        snap, writes = self._txs.pop(tx)\n"
+            "        for key in writes:\n"
+            "            versions = self._history.get(key)\n"
+            "            if versions and versions[-1][0] > snap:\n"
+            "                raise ConflictError(key)\n"
+            "        if writes:\n"
+            "            self._version += 1\n"
+            "            for key, val in writes.items():\n"
+            "                self._history.setdefault(key, []).append((self._version, val))\n"
+            "    def abort(self, tx):\n"
+            "        self._txs.pop(tx, None)\n"
+        )),
+        "apex-two-turn-lock-escalation": ("lock_mgr.py", '{"status":"ready"}', (
+            "class DeadlockError(Exception):\n"
+            "    pass\n"
+            "class LockManager:\n"
+            "    def __init__(self):\n"
+            "        self._holders = {}\n"
+            "        self._waiters = {}\n"
+            "        self._savepoints = {}\n"
+            "    def _can_grant(self, tx, res, mode):\n"
+            "        holders = self._holders.get(res, {})\n"
+            "        others = {h: m for h, m in holders.items() if h != tx}\n"
+            "        if mode == 'S':\n"
+            "            return all(m == 'S' for m in others.values())\n"
+            "        return not others\n"
+            "    def _wait_graph(self):\n"
+            "        graph = {}\n"
+            "        for res, queue in self._waiters.items():\n"
+            "            holders = self._holders.get(res, {})\n"
+            "            for idx, (tx, mode) in enumerate(queue):\n"
+            "                edges = graph.setdefault(tx, set())\n"
+            "                for h, hm in holders.items():\n"
+            "                    if h != tx and (mode == 'X' or hm == 'X'):\n"
+            "                        edges.add(h)\n"
+            "                for prev_tx, _ in queue[:idx]:\n"
+            "                    if prev_tx != tx:\n"
+            "                        edges.add(prev_tx)\n"
+            "        return graph\n"
+            "    def _has_cycle(self, start):\n"
+            "        graph = self._wait_graph()\n"
+            "        stack = list(graph.get(start, ()))\n"
+            "        seen = set()\n"
+            "        while stack:\n"
+            "            node = stack.pop()\n"
+            "            if node == start:\n"
+            "                return True\n"
+            "            if node not in seen:\n"
+            "                seen.add(node)\n"
+            "                stack.extend(graph.get(node, ()))\n"
+            "        return False\n"
+            "    def _grant(self, tx, res, mode):\n"
+            "        holders = self._holders.setdefault(res, {})\n"
+            "        holders[tx] = 'X' if (mode == 'X' or holders.get(tx) == 'X') else 'S'\n"
+            "    def _wake(self, res):\n"
+            "        queue = self._waiters.get(res)\n"
+            "        if not queue:\n"
+            "            return\n"
+            "        while queue:\n"
+            "            tx, mode = queue[0]\n"
+            "            if self._can_grant(tx, res, mode):\n"
+            "                queue.pop(0)\n"
+            "                self._grant(tx, res, mode)\n"
+            "            else:\n"
+            "                break\n"
+            "        if not queue:\n"
+            "            self._waiters.pop(res, None)\n"
+            "    def acquire(self, tx, res, mode):\n"
+            "        holders = self._holders.get(res, {})\n"
+            "        cur = holders.get(tx)\n"
+            "        if cur == 'X' or (cur == 'S' and mode == 'S'):\n"
+            "            return True\n"
+            "        queue = self._waiters.get(res, [])\n"
+            "        if not queue and self._can_grant(tx, res, mode):\n"
+            "            self._grant(tx, res, mode)\n"
+            "            return True\n"
+            "        if (tx, mode) in queue:\n"
+            "            return False\n"
+            "        self._waiters.setdefault(res, []).append((tx, mode))\n"
+            "        if self._has_cycle(tx):\n"
+            "            self._waiters[res].pop()\n"
+            "            if not self._waiters[res]:\n"
+            "                self._waiters.pop(res, None)\n"
+            "            raise DeadlockError(tx)\n"
+            "        return False\n"
+            "    def release_all(self, tx):\n"
+            "        touched = set()\n"
+            "        for res in list(self._holders):\n"
+            "            if tx in self._holders[res]:\n"
+            "                del self._holders[res][tx]\n"
+            "                if not self._holders[res]:\n"
+            "                    del self._holders[res]\n"
+            "                touched.add(res)\n"
+            "        for res in list(self._waiters):\n"
+            "            before = len(self._waiters[res])\n"
+            "            self._waiters[res] = [item for item in self._waiters[res] if item[0] != tx]\n"
+            "            if not self._waiters[res]:\n"
+            "                del self._waiters[res]\n"
+            "            if before != len(self._waiters.get(res, ())):\n"
+            "                touched.add(res)\n"
+            "        self._savepoints.pop(tx, None)\n"
+            "        for res in touched:\n"
+            "            self._wake(res)\n"
+            "    def savepoint(self, tx, name):\n"
+            "        snap = {res: holders[tx] for res, holders in self._holders.items() if tx in holders}\n"
+            "        self._savepoints.setdefault(tx, {})[name] = snap\n"
+            "    def rollback_to(self, tx, name):\n"
+            "        sp = self._savepoints.get(tx, {})\n"
+            "        if name not in sp:\n"
+            "            raise KeyError(name)\n"
+            "        snap = sp[name]\n"
+            "        touched = set()\n"
+            "        for res in list(self._holders):\n"
+            "            if tx in self._holders[res]:\n"
+            "                if res not in snap:\n"
+            "                    del self._holders[res][tx]\n"
+            "                    if not self._holders[res]:\n"
+            "                        del self._holders[res]\n"
+            "                    touched.add(res)\n"
+            "                elif self._holders[res][tx] == 'X' and snap[res] == 'S':\n"
+            "                    self._holders[res][tx] = 'S'\n"
+            "                    touched.add(res)\n"
+            "        for res in touched:\n"
+            "            self._wake(res)\n"
+        )),
+    }
+    for case_id, (filename, message, source) in tier_references.items():
+        case = tier_cases[case_id]
+        async with SandboxContext(case.fixtures) as sandbox:
+            (sandbox.sandbox_dir / filename).write_text(source, encoding="utf-8")
+            ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, message, "")
+            score, passed, results = await evaluate_case_validators(case.validators, ctx)
+            assert passed is True and score == 100.0, (case_id, score, results)

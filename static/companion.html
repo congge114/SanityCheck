@@ -61,7 +61,7 @@
              :aria-hidden="panelClosing ? 'true' : null" :inert="panelClosing"
              :aria-label="mode === 'pet' ? '桌宠对话' : '悬浮窗控制'" aria-keyshortcuts="Escape"
              @animationend="queueHitRects()"
-             @pointerdown="panelActivity()" @input="panelActivity()"
+             @pointerdown="onPanelPointerDown()" @input="panelActivity()"
              @change="panelActivity()" @keydown="panelActivity()">
         <svg class="speech-tail" x-show="mode === 'pet'" viewBox="0 0 23 22" aria-hidden="true">
             <path d="M0 1h18q-2 11 4 20Q9 17 2 3Z"></path>

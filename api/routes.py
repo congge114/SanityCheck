@@ -19,12 +19,12 @@ from core.events import EventBus
 from core.models import (
     AgentId, AgentStatusItem, AppliedModelStandard, BenchmarkReport, BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus,
     CodexAuthResetResult, CodexModelsResponse, DiagnosticRunRecord, ModelStandardRule, NetworkProbeReport,
-    ModelVendorInfo, SnifferMetricEvent, SnifferStatus, VendorDetectionResult, utc_now,
+    ModelTrackInfo, ModelVendorInfo, SnifferMetricEvent, SnifferStatus, VendorDetectionResult, utc_now,
 )
 from core.notifier import send_notification
 from core.paths import get_data_dir
 from core.profiles import (
-    BUILTIN_MODEL_STANDARDS, MODEL_PROFILES, MODEL_VENDORS, VALID_VENDOR_IDS,
+    BUILTIN_MODEL_STANDARDS, MODEL_PROFILES, MODEL_TRACKS, MODEL_VENDORS, VALID_MODEL_TRACKS, VALID_VENDOR_IDS,
     ModelProfileId, ModelProfileSpec, detect_model_vendor, resolve_model_standard,
 )
 from core.proxy_detect import ProxyDetector
@@ -510,6 +510,7 @@ class StandardsResponse(BaseModel):
 class VendorsResponse(BaseModel):
     vendors: list[ModelVendorInfo]
     detected: VendorDetectionResult | None = None
+    model_tracks: list[ModelTrackInfo] = Field(default_factory=list)
 
 
 @router.get("/vendors")
@@ -523,7 +524,7 @@ async def vendors(
     detected = None
     if any(value is not None for value in (model, agent_id, vendor_id)):
         detected = detect_model_vendor(model, agent_id, vendor_id)
-    return VendorsResponse(vendors=list(MODEL_VENDORS), detected=detected)
+    return VendorsResponse(vendors=list(MODEL_VENDORS), detected=detected, model_tracks=list(MODEL_TRACKS))
 
 
 @router.get("/standards")
@@ -701,15 +702,29 @@ async def list_suites(
     agent_id: AgentId | None = None,
     vendor_id: str | None = None,
     model: str | None = None,
+    capability_band: Literal["auto", "fast", "balanced", "flagship", "apex"] | None = None,
+    model_track: str | None = None,
 ) -> list[BenchmarkSuite]:
-    if vendor_id is not None and vendor_id != "auto":
-        if vendor_id not in VALID_VENDOR_IDS:
-            raise HTTPException(422, "Invalid vendor_id")
-    elif model is not None or vendor_id == "auto":
+    if vendor_id not in (None, "auto") and vendor_id not in VALID_VENDOR_IDS:
+        raise HTTPException(422, "Invalid vendor_id")
+    if model_track not in (None, "auto") and model_track not in VALID_MODEL_TRACKS:
+        raise HTTPException(422, "Invalid model_track")
+    if capability_band == "auto":
+        detected = detect_model_vendor(model, agent_id, None if vendor_id in (None, "auto") else vendor_id)
+        capability_band = detected.capability_band
+        if vendor_id in (None, "auto"):
+            vendor_id = detected.vendor_id
+            if model_track in (None, "auto"):
+                model_track = detected.model_track
+    elif vendor_id in (None, "auto") and (capability_band is not None or model is not None or vendor_id == "auto"):
         vendor_id = detect_model_vendor(model, agent_id).vendor_id
     loader = _services(request).suites
     try:
+        if model_track not in (None, "auto"):
+            return await asyncio.to_thread(loader.list_all_suites, model_track=model_track)
         if vendor_id is not None:
+            if capability_band is not None:
+                return await asyncio.to_thread(loader.list_all_suites, vendor_id=vendor_id, capability_band=capability_band)
             return await asyncio.to_thread(loader.list_all_suites, vendor_id=vendor_id)
         return await asyncio.to_thread(loader.list_all_suites, agent_id=agent_id)
     except SuiteValidationError as exc:
@@ -754,7 +769,7 @@ async def get_suite(request: Request, suite_id: str) -> BenchmarkSuite:
 async def delete_suite(request: Request, suite_id: str) -> Response:
     services = _services(request)
     async with services._suite_lock:
-        if suite_id.casefold() == "vendor_cases":
+        if suite_id.casefold() in {"vendor_cases", "tier_cases"}:
             raise HTTPException(403, "Built-in suites cannot be deleted")
         suite = await _get_suite(services, suite_id)
         if suite.is_builtin:

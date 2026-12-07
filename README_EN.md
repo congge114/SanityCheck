@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.4-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.4.3-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
   <img alt="Offline UI" src="https://img.shields.io/badge/Frontend-100%25%20Offline%20SPA-38BDF8"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-701%20Passed-10B981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-776%20Passed-10B981"/>
 </p>
 
 ---
@@ -33,8 +33,8 @@ When engineering with local **Codex CLI / Claude Code / Gemini CLI / OpenAI-comp
 
 ## Key Features
 
-### 1. OpenAI / Claude / Gemini 2D Model × Effort Standards & Suite-Level Overrides
-- **Model- and Effort-Aware Baselines**: Built-in standards across **OpenAI (Flagship / Balanced / Fast)**, **Claude (Opus / Sonnet / Haiku)**, and **Gemini (Pro / Flash)** × reasoning efforts (`low / medium / high / xhigh / max`), with tailored pass/full targets and telemetry modes (Claude defaults to `duration_or_density` so missing OpenAI-style reasoning tokens never cause false alarms).
+### 1. 10 Dedicated Per-Model Benchmark Tracks & 4-Band Adaptive Matrix
+- **Model- and Capability-Aware Exams**: Ships a 4-band capability ladder (`apex / flagship / balanced / fast`) and **10 dedicated per-model tracks** (**GPT-6.2 Astra / GPT-6.2 Sol / GPT-6.1 Terra / GPT-6.1 Luna / GPT-5.6 Luna**, **Claude Fable 5.2 (Mythos 5.2) / Claude Opus**, **Gemini 4 Carbon / Neon / Hydrogen** × 4 tiers each), auto-matching the active model while supporting one-click cross-model exam testing.
 - **Suite-Level `model_standards`**: Any built-in or imported custom suite can define up to 32 `model_standards` rules using safe glob matching (`|`-delimited patterns, zero user regex / ReDoS risk). Resolution priority: **Suite Custom Standard > Built-In Matrix > Legacy Profile**.
 - Live standard preview pill in the sidebar updates as you switch agent, model, effort, profile, or suite; the Suite Manager drawer renders each suite's `model_standards` table and exports YAML/JSON templates pre-filled with OpenAI, Claude, and Gemini standard examples.
 

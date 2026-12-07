@@ -140,7 +140,7 @@ def test_health_config_suites_templates_and_custom_crud(api_client) -> None:
     assert client.get("/api/config").json()["notifications_enabled"] is False
     assert client.put("/api/config", json={"sniffer_port": -1}).status_code == 422
     assert [suite["id"] for suite in client.get("/api/suites").json()] == ["lite", "standard", "deep", "frontier", "ultra", "codex_suite", "claude_suite", "gemini_suite", "openai_api_suite"]
-    assert all("vendor_id" not in suite for suite in client.get("/api/suites").json())
+    assert all("vendor_id" not in suite and "capability_band" not in suite and "model_track" not in suite for suite in client.get("/api/suites").json())
     assert client.get("/api/suites/deep").json()["tier"] == "deep"
     assert client.get("/api/suites/missing").status_code == 404
     assert client.delete("/api/suites/lite").status_code == 403
@@ -167,6 +167,7 @@ def test_vendors_registry_and_detection(api_client) -> None:
     assert response.status_code == 200
     body = response.json()
     assert len(body["vendors"]) == 13 and body["detected"] is None
+    assert len(body["model_tracks"]) == 10
     assert {vendor["vendor_id"] for vendor in body["vendors"]} == {
         "openai", "anthropic", "google", "deepseek", "qwen", "glm", "kimi", "minimax",
         "doubao", "xai", "mistral", "meta", "generic",
@@ -204,6 +205,38 @@ def test_fused_vendor_suites_and_standards(api_client) -> None:
     assert client.delete("/api/suites/deepseek_standard").status_code == 403
     assert client.get("/api/suites/vendor_cases").status_code == 404
     assert client.delete("/api/suites/vendor_cases").status_code == 403
+    assert client.get("/api/suites/tier_cases").status_code == 404
+    assert client.delete("/api/suites/tier_cases").status_code == 403
+    for params, expected_prefix, expected_band, expected_track in (
+        ({"model": "gpt-5.6-luna", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_5_6_luna", "fast", "gpt_5_6_luna"),
+        ({"model": "gpt-6.1-luna", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_1_luna", "fast", "gpt_6_1_luna"),
+        ({"model": "gpt-6.1-terra", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_1_terra", "balanced", "gpt_6_1_terra"),
+        ({"model": "gpt-6.2-sol", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_2_sol", "flagship", "gpt_6_2_sol"),
+        ({"model": "gpt-6.2-astra", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_2_astra", "apex", "gpt_6_2_astra"),
+        ({"model": "claude-fable-5-2", "capability_band": "auto"}, "model_claude_fable_5_2", "apex", "claude_fable_5_2"),
+        ({"model": "gemini-4-carbon-xhigh", "capability_band": "auto"}, "model_gemini_4_carbon", "apex", "gemini_4_carbon"),
+        ({"model": "gemini-4-hydrogen", "capability_band": "auto"}, "model_gemini_4_hydrogen", "fast", "gemini_4_hydrogen"),
+        # Unlisted models fall back seamlessly to 4-band vendor suites.
+        ({"model": "o4-mini", "agent_id": "codex", "capability_band": "auto"}, "openai_fast", "fast", None),
+        ({"model": "deepseek-r1", "capability_band": "auto"}, "deepseek_flagship", "flagship", None),
+        # Manual cross-model & cross-band overrides.
+        ({"model": "gpt-6.1-luna", "agent_id": "codex", "capability_band": "flagship"}, "openai_flagship", "flagship", None),
+        ({"model": "gpt-6.1-luna", "agent_id": "codex", "model_track": "gpt_6_2_sol"}, "model_gpt_6_2_sol", "flagship", "gpt_6_2_sol"),
+        ({"model": "gpt-6.1-luna", "agent_id": "codex", "model_track": "gpt_6_2_astra"}, "model_gpt_6_2_astra", "apex", "gpt_6_2_astra"),
+    ):
+        band_resp = client.get("/api/suites", params=params)
+        assert band_resp.status_code == 200
+        band_suites = band_resp.json()
+        assert [s["id"] for s in band_suites] == [f"{expected_prefix}_{t}" for t in ("lite", "standard", "deep", "ultra")]
+        assert all(s["capability_band"] == expected_band for s in band_suites)
+        if expected_track is None:
+            assert all("model_track" not in s for s in band_suites)
+        else:
+            assert all(s["model_track"] == expected_track for s in band_suites)
+    assert client.get("/api/suites", params={"model_track": "unknown_track"}).status_code == 422
+    assert client.delete("/api/suites/openai_fast_standard").status_code == 403
+    assert client.delete("/api/suites/openai_apex_standard").status_code == 403
+    assert client.delete("/api/suites/model_gpt_6_2_astra_standard").status_code == 403
     standards = client.get("/api/standards", params={"model": "deepseek-r1", "agent_id": "codex"})
     assert standards.status_code == 200
     assert standards.json()["detected_vendor"]["vendor_id"] == "deepseek"
@@ -216,10 +249,10 @@ def test_dashboard_static_files(api_client) -> None:
     for url, markers in (
         ("/", ("SanityCheck", "多域名分流一致性", "认证缓存体检", "疑似跳过思考", "筛选历史软件",
                "四维降智雷达", "双强度梯度校验", "suite-standard-table", 'list="relay-model-presets"',
-               'id="relay-model-presets"', 'class="vendor-bar"', 'x-model="vendorOverride"')),
+               'id="relay-model-presets"', 'class="vendor-bar"', 'x-model="vendorOverride"', 'x-model="bandOverride"')),
         ("/static/app.js", ("/ws/events", "/api/codex/auth/status", "/api/codex/auth/reset", 'vision_captcha: "VIS"',
                             "/api/agents", "/api/standards", "effort_gradient_check", "effort_gradient.phase", 'type: "radar"',
-                            "/api/vendors", "vendorOverride", "FUSED_TIER_LABELS")),
+                            "/api/vendors", "vendorOverride", "bandOverride", "FUSED_TIER_LABELS", "CAPABILITY_BAND_SHORT")),
         ("/static/styles.css", (".app-shell", ".domain-routing", ".auth-cache-card", ".agent-switch",
                                ".dimension-layout", ".standard-preview", ".gradient-result", ".vendor-bar")),
         ("/static/vendor/chart.umd.min.js", ("Chart.js v4.4.9",)),

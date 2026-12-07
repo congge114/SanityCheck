@@ -134,10 +134,126 @@ def _schedule_state(rng: random.Random, params: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _invoice_calc(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    if params:
+        raise ValueError("Unknown generator parameter")
+    qty_a = rng.randint(2, 5)
+    qty_b = rng.randint(2, 5)
+    qty_c = rng.randint(1, 4)
+    price_a = rng.randint(8, 35) * 10
+    price_b = rng.randint(8, 35) * 10
+    price_c = rng.randint(8, 35) * 10
+    discount_b = rng.randint(1, 5) * 10
+    subtotal_cents = qty_a * price_a + qty_b * price_b + qty_c * price_c
+    discount_cents = qty_b * discount_b
+    after = subtotal_cents - discount_cents
+    free_threshold = (after // 100 + rng.choice((-1, 1))) * 100
+    shipping_fee = rng.randint(3, 7) * 10
+    shipping_cents = 0 if after >= free_threshold else shipping_fee
+    return {
+        "qty_a": qty_a, "qty_b": qty_b, "qty_c": qty_c,
+        "price_a": price_a, "price_b": price_b, "price_c": price_c, "discount_b": discount_b,
+        "subtotal_cents": subtotal_cents, "discount_cents": discount_cents, "after": after,
+        "free_threshold": free_threshold, "shipping_fee": shipping_fee, "shipping_cents": shipping_cents,
+        "total_cents": after + shipping_cents,
+    }
+
+
+def _tiered_invoice(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    if params:
+        raise ValueError("Unknown generator parameter")
+    items = {
+        name: {"qty": rng.randint(2, 6), "unit_cents": rng.randrange(80, 321, 10), "category": category}
+        for name, category in zip("ABCD", ("core", "addon", "core", "addon"), strict=True)
+    }
+    subtotal = sum(item["qty"] * item["unit_cents"] for item in items.values())
+    volume_discount = sum(item["qty"] * item["unit_cents"] // 10 for item in items.values()
+                          if item["category"] == "core" and item["qty"] >= 4)
+    after_volume = subtotal - volume_discount
+    coupon_cents = rng.randrange(50, 151, 10)
+    coupon_threshold = after_volume + rng.choice((-100, 0, 100))
+    discount = volume_discount + (coupon_cents if after_volume >= coupon_threshold else 0)
+    after_coupon = subtotal - discount
+    tax_pct = rng.choice((5, 8))
+    tax = after_coupon * tax_pct // 100
+    return {
+        "items": items, "coupon_cents": coupon_cents, "coupon_threshold": coupon_threshold, "tax_pct": tax_pct,
+        "subtotal_cents": subtotal, "discount_cents": discount, "tax_cents": tax, "total_cents": after_coupon + tax,
+    }
+
+
+def _dependency_budget(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    if params:
+        raise ValueError("Unknown generator parameter")
+    names = [f"T{index}" for index in range(1, 8)]
+    tasks = {
+        name: {
+            "cost": rng.randint(2, 7),
+            "priority": rng.randint(1, 9),
+            "group": f"G{rng.randint(1, 4)}",
+            "requires": sorted(rng.sample(names[:index], rng.randint(0, min(index, 2)))),
+            "conflicts": sorted(rng.sample(names[:index], rng.randint(0, min(index, 1)))),
+        }
+        for index, name in enumerate(names)
+    }
+    budget = remaining = rng.randint(12, 20)
+    dependencies: dict[str, set[str]] = {}
+    for name, task in tasks.items():
+        required = set(task["requires"])
+        dependencies[name] = required.union(*(dependencies[dep] for dep in required))
+
+    active: set[str] = set()
+    revoked: set[str] = set()
+    order: list[str] = []
+    priorities = {name: task["priority"] for name, task in tasks.items()}
+
+    def commit_pass() -> None:
+        nonlocal remaining
+        for name in sorted(names, key=lambda name: (-priorities[name], name)):
+            if name in active or name in revoked:
+                continue
+            bundle = (dependencies[name] | {name}) - active
+            if bundle & revoked:
+                continue
+            cost = sum(tasks[item]["cost"] for item in bundle)
+            if cost > remaining:
+                continue
+            combined = active | bundle
+            if len({tasks[item]["group"] for item in combined}) != len(combined):
+                continue
+            if any(combined.intersection(tasks[item]["conflicts"]) for item in combined):
+                continue
+            active.update(bundle)
+            order.extend(sorted(bundle))  # Earlier IDs always precede their dependents.
+            remaining -= cost
+
+    commit_pass()
+    revoke_target = rng.choice(sorted(active) or names)
+    revoked = {revoke_target} | {name for name in active if revoke_target in dependencies[name]}
+    remaining += sum(tasks[name]["cost"] for name in active & revoked)
+    active.difference_update(revoked)
+
+    boost_target = rng.choice(names)
+    delta, topup = rng.randint(2, 6), rng.randint(2, 7)
+    if boost_target not in revoked:
+        priorities[boost_target] += delta
+    remaining += topup
+    commit_pass()
+    return {
+        "dep_budget": budget, "dep_tasks": tasks,
+        "dep_events": [["revoke", revoke_target], ["boost", boost_target, delta, topup]],
+        "committed_order": order, "revoked_tasks": sorted(revoked),
+        "spent_budget": budget + topup - remaining, "remaining_budget": remaining,
+    }
+
+
 GENERATOR_REGISTRY: dict[str, Callable[[random.Random, dict[str, Any]], dict[str, Any]]] = {
     "ledger_matrix_v1": _ledger,
     "dag_params_v1": _dag,
     "schedule_state_v1": _schedule_state,
+    "invoice_calc_v1": _invoice_calc,
+    "tiered_invoice_v1": _tiered_invoice,
+    "dependency_budget_v1": _dependency_budget,
 }
 
 

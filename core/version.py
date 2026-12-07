@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-APP_VERSION = "3.4.2"
+APP_VERSION = "3.4.3"
 GITHUB_REPO = "congge114/SanityCheck"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_WEB = f"https://github.com/{GITHUB_REPO}/releases/latest"

@@ -19,7 +19,7 @@ metadata:
   estimated_duration_sec: 210
   detection_confidence: 0.98
 model_standards:
-- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*'
   effort: xhigh
   label: Gemini 专测 · Gemini Pro (xhigh)
   correctness_pass: 88
@@ -30,7 +30,7 @@ model_standards:
   min_reasoning_duration_ms: 2800
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*'
   effort: high
   label: Gemini 专测 · Gemini Pro (high)
   correctness_pass: 85
@@ -41,7 +41,7 @@ model_standards:
   min_reasoning_duration_ms: 2100
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*'
   effort: medium
   label: Gemini 专测 · Gemini Pro (medium)
   correctness_pass: 79
@@ -52,7 +52,7 @@ model_standards:
   min_reasoning_duration_ms: 800
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*'
   effort: low
   label: Gemini 专测 · Gemini Pro (low)
   correctness_pass: 72
@@ -63,7 +63,7 @@ model_standards:
   min_reasoning_duration_ms: 0
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini-4-carbon*'
+- model_pattern: '*gemini*neon*'
   effort: xhigh
   label: Gemini 专测 · Gemini 均衡 (xhigh)
   correctness_pass: 82
@@ -74,7 +74,7 @@ model_standards:
   min_reasoning_duration_ms: 1600
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini-4-carbon*'
+- model_pattern: '*gemini*neon*'
   effort: high
   label: Gemini 专测 · Gemini 均衡 (high)
   correctness_pass: 80
@@ -85,7 +85,7 @@ model_standards:
   min_reasoning_duration_ms: 1100
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini-4-carbon*'
+- model_pattern: '*gemini*neon*'
   effort: medium
   label: Gemini 专测 · Gemini 均衡 (medium)
   correctness_pass: 75
@@ -96,7 +96,7 @@ model_standards:
   min_reasoning_duration_ms: 500
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini*flash*'
+- model_pattern: '*gemini*flash*|*gemini*hydrogen*'
   effort: high
   label: Gemini 专测 · Gemini Flash (high)
   correctness_pass: 73
@@ -107,7 +107,7 @@ model_standards:
   min_reasoning_duration_ms: 450
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini*flash*'
+- model_pattern: '*gemini*flash*|*gemini*hydrogen*'
   effort: medium
   label: Gemini 专测 · Gemini Flash (medium)
   correctness_pass: 67

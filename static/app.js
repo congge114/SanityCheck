@@ -41,6 +41,7 @@ const TIERS = {
     custom: ["Custom", "自定义题库"],
 };
 const FUSED_TIER_LABELS = { lite: "轻量", standard: "标准", deep: "深度", ultra: "极限压测" };
+const CAPABILITY_BAND_SHORT = { fast: "轻量", balanced: "均衡", flagship: "旗舰", apex: "顶配" };
 const LEGACY_VENDOR_NAMES = {
     codex_suite: "Codex 专属评测", claude_suite: "Claude 专属评测",
     gemini_suite: "Gemini 专属评测", openai_api_suite: "OpenAI API 专属评测",
@@ -49,7 +50,7 @@ const AGENT_DEFAULT_VENDORS = { codex: "openai", claude_code: "anthropic", gemin
 // Keep the leaf and path patterns in the order used in core/profiles.py.
 const MODEL_VENDOR_PATTERNS = [
     ["deepseek", "*deepseek*", "deepseek-ai/*"],
-    ["anthropic", "*claude*|*opus*|*sonnet*|*haiku*", "anthropic/*"],
+    ["anthropic", "*claude*|*fable*|*mythos*|*opus*|*sonnet*|*haiku*", "anthropic/*"],
     ["google", "*gemini*|*gemma*", "google/*|vertex*gemini*"],
     ["qwen", "*qwen*|*qwq*|*qvq*", "qwen/*|alibaba/*"],
     ["glm", "*glm*|*chatglm*", "zai-org/*|zhipu*/*"],
@@ -59,8 +60,54 @@ const MODEL_VENDOR_PATTERNS = [
     ["xai", "*grok*", "x-ai/*|xai/*"],
     ["mistral", "*mistral*|*devstral*|*codestral*|*magistral*|*mixtral*", "mistralai/*"],
     ["meta", "*llama*", "meta-llama/*"],
-    ["openai", "gpt-*|chatgpt-*|*codex*|o1|o1-*|o3|o3-*|o4|o4-*", "openai/*"],
+    ["openai", "gpt-*|chatgpt-*|*codex*|*astra*|*-sol|*-sol-*|*-terra|*-terra-*|*-luna|*-luna-*|o1|o1-*|o3|o3-*|o4|o4-*", "openai/*"],
 ].map(([id, leaf, path]) => [id, modelVendorPattern(leaf), modelVendorPattern(path)]);
+// Match the same aliases and precedence as MODEL_TRACK_SPECS.
+const MODEL_TRACK_PATTERNS = [
+    ["gpt_6_2_astra", "*astra*"],
+    ["gpt_6_2_sol", "*6.2-sol*"],
+    ["gpt_6_1_terra", "*6.1-terra*"],
+    ["gpt_6_1_luna", "*6.1-luna*"],
+    ["gpt_5_6_luna", "*5.6-luna*"],
+    ["claude_fable_5_2", "*fable*|*mythos*"],
+    ["claude_opus_5_5", "*opus*"],
+    ["gemini_4_carbon", "*gemini*carbon*"],
+    ["gemini_4_neon", "*gemini*neon*"],
+    ["gemini_4_hydrogen", "*gemini*hydrogen*"],
+].map(([id, pattern]) => [id, modelVendorPattern(pattern)]);
+// Keep these patterns in model-standard family order, including apex and Terra exceptions.
+const MODEL_CAPABILITY_PATTERNS = [
+    ["apex", "*astra*|*fable*|*mythos*|*gemini*carbon*"],
+    ["flagship", "*opus*"],
+    ["balanced", "*sonnet*"],
+    ["fast", "*haiku*"],
+    ["flagship", "*gemini*pro*|*gemini*neon*"],
+    ["fast", "*gemini*flash*|*gemini*hydrogen*"],
+    ["flagship", "*deepseek*r1*|*deepseek*reasoner*|*deepseek*thinking*|*deepseek*speciale*"],
+    ["balanced", "*deepseek*"],
+    ["fast", "*qwen*turbo*|*qwen*flash*|*qwen*-7b*|*qwen*-8b*|*qwen*-14b*|*qwen*mini*"],
+    ["flagship", "*qwen3*max*|*qwen3*coder*|*qwen*coder*max*|*qwen*thinking*|*qwq*|*qvq*"],
+    ["balanced", "*qwen*"],
+    ["fast", "*glm*air*|*glm*flash*|*glm*lite*"],
+    ["flagship", "*glm-5*|*glm-4.7*|*glm-4.6*|*glm-4.5*|*glm-z1*|*glm*thinking*"],
+    ["balanced", "*glm*|*chatglm*"],
+    ["flagship", "*kimi-k2*|*kimi*thinking*"],
+    ["balanced", "*kimi*|*moonshot*"],
+    ["flagship", "*minimax-m2*|*minimax-m1*|*minimax*reasoning*"],
+    ["balanced", "*minimax*|*abab*"],
+    ["fast", "*doubao*lite*|*doubao*mini*|*doubao*flash*"],
+    ["flagship", "*doubao*seed*code*|*doubao*seed-2*|*doubao*seed-1.6*|*doubao*thinking*|*seed-code*|*seed-thinking*"],
+    ["balanced", "*doubao*|*seed-1.*|*seed-2.*"],
+    ["fast", "*grok*mini*|*grok*fast*"],
+    ["flagship", "*grok*|*devstral*|*magistral*|*mistral-large*|*codestral*"],
+    ["balanced", "*mistral*|*mixtral*"],
+    ["flagship", "*llama-4*|*llama-3.1-405b*|*llama-3.3-70b*"],
+    ["balanced", "*llama*"],
+    ["fast", "*mini*|*nano*|*luna*|*lite*"],
+    ["balanced", "*terra*"],
+    ["flagship", "gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*"],
+    ["balanced", "gpt-5*|gpt-4.1*|*codex*"],
+].map(([band, pattern]) => [band, modelVendorPattern(pattern)]);
 const ASCII_CASE_FOLDS = {
     "ß": "ss", "ŉ": "ʼn", "ſ": "s", "ǰ": "j\u030c", "ẖ": "h\u0331", "ẗ": "t\u0308",
     "ẘ": "w\u030a", "ẙ": "y\u030a", "ẚ": "aʾ", "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl",
@@ -195,7 +242,21 @@ function modelVendorPattern(globs) {
     return new RegExp(`^(?:${alternatives.join("|")})(?!.)`, "s");
 }
 
-function inferVendorLocally(model, agent) {
+function inferCapabilityBandLocally(model) {
+    const leaf = (model ?? "").trim().toLowerCase().replaceAll("_", "-").split("/").pop();
+    const base = leaf.replace(/(?::(?:free|thinking))+$/, "");
+    const match = MODEL_CAPABILITY_PATTERNS.find(([, pattern]) => pattern.test(leaf) || pattern.test(base));
+    if (match) return match[0];
+    if (/\b(?:astra|fable|mythos|carbon)\b/.test(leaf)) return "apex";
+    if (/\b(?:mini|flash|haiku|nano|lite|luna|hydrogen|turbo|air|7b|8b|14b)\b/.test(leaf)) return "fast";
+    if (!/\b(?:terra|sonnet)\b/.test(leaf)
+        && /\b(?:o[134]|opus|gpt-6|sol|pro|neon|deepseek-r1|reasoner|qwq|glm-5|glm-4\.7|kimi-k2|minimax-m2|grok-4|devstral|maverick|405b)\b/.test(leaf)) {
+        return "flagship";
+    }
+    return "balanced";
+}
+
+function inferVendorLocally(model, agent, modelTracks = []) {
     // Python's casefold has additional mappings that can affect the ASCII vendor patterns.
     const path = (model ?? "").replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, "")
         .toLowerCase().replace(/[ßŉſǰẖẗẘẙẚﬀﬁﬂﬃﬄﬅﬆ]/g, char => ASCII_CASE_FOLDS[char]).replaceAll("_", "-");
@@ -203,7 +264,11 @@ function inferVendorLocally(model, agent) {
     const base = leaf.replace(/(?::(?:free|thinking))+$/, "");
     const match = MODEL_VENDOR_PATTERNS.find(([, pattern]) => pattern.test(leaf) || pattern.test(base))
         ?? MODEL_VENDOR_PATTERNS.find(([, , pattern]) => pattern.test(path));
-    if (match) return { vendor_id: match[0], matched_by: "model" };
+    if (match) {
+        const trackId = MODEL_TRACK_PATTERNS.find(([, pattern]) => pattern.test(leaf) || pattern.test(base))?.[0];
+        const track = modelTracks.find(item => item.track_id === trackId && item.vendor_id === match[0]);
+        return { vendor_id: match[0], matched_by: "model", model_track: track?.track_id, model_track_label: track?.label };
+    }
     const defaultVendor = path ? null : AGENT_DEFAULT_VENDORS[agent];
     return defaultVendor ? { vendor_id: defaultVendor, matched_by: "agent_default" }
         : { vendor_id: "generic", matched_by: "fallback" };
@@ -271,7 +336,7 @@ window.sanityDashboard = function () {
     let modelEpoch = 0;
     let suiteEpoch = 0;
     let vendorEpoch = 0;
-    let suiteRequestVendorId = null;
+    let suiteRequestKey = null;
     let vendorContextReady = false;
     let selectionEpoch = 0;
     let globalCompletionEpoch = 0;
@@ -306,7 +371,7 @@ window.sanityDashboard = function () {
         standardPreview: null, standardPending: false, standardUnavailable: false,
         effortGradientCheck: false, compareLowEffort: "low", compareHighEffort: "",
         seedInput: "",
-        vendors: [], vendorOverride: "auto", detectedVendor: null, selectedTier: "standard",
+        vendors: [], modelTracks: [], vendorOverride: "auto", bandOverride: "auto", detectedVendor: null, selectedTier: "standard",
         suites: [], selectedSuite: "standard", suiteDetails: Object.create(null), suiteError: "", suiteNotice: "",
         importErrors: [], uploading: false, dragging: false, pendingDelete: null,
         activeId: null, liveRecord: null, liveNetwork: null, liveCases: [], progress: null,
@@ -358,10 +423,13 @@ window.sanityDashboard = function () {
             this.refreshSniffer(true);
             api("/api/profiles").then(profiles => this.profiles = profiles)
                 .catch(error => this.reportError(error, "加载评判画像失败"));
-            const vendors = api("/api/vendors").then(response => this.vendors = response.vendors)
+            const vendors = api("/api/vendors").then(response => {
+                this.vendors = response.vendors;
+                this.modelTracks = response.model_tracks ?? [];
+            })
                 .catch(error => this.reportError(error, "加载模型厂商失败"));
             Promise.all([vendors, this.loadConfig()]).then(() => {
-                this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent);
+                this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent, this.modelTracks);
                 vendorContextReady = true;
                 this.refreshUpdateStatus();
                 if (this.config.auto_check_updates !== false) {
@@ -483,6 +551,7 @@ window.sanityDashboard = function () {
                 ? this.liveCases : this.record?.benchmark_report?.case_results ?? [];
         },
         get effectiveVendorId() {
+            if (this.effectiveModelTrack) return this.effectiveModelTrack.vendor_id;
             return this.vendorOverride !== "auto" ? this.vendorOverride
                 : (this.detectedVendor?.vendor_id ?? inferVendorLocally(this.effectiveModel, this.agent).vendor_id);
         },
@@ -499,7 +568,36 @@ window.sanityDashboard = function () {
                 ?? detected.vendor_id;
         },
         get vendorPresetModels() { return [...new Set(this.vendors.flatMap(vendor => vendor.example_models))]; },
+        get detectedCapabilityBand() {
+            return this.detectedVendor?.capability_band ?? inferCapabilityBandLocally(this.effectiveModel);
+        },
+        get effectiveCapabilityBand() {
+            if (this.effectiveModelTrack) return this.effectiveModelTrack.capability_band;
+            return this.bandOverride === "auto" ? this.detectedCapabilityBand : this.bandOverride;
+        },
+        get autoModelTrack() {
+            return this.vendorOverride === "auto" ? this.detectedVendor?.model_track : undefined;
+        },
+        get effectiveModelTrack() {
+            const id = this.bandOverride.startsWith("track:") ? this.bandOverride.slice(6)
+                : this.bandOverride === "auto" ? this.autoModelTrack : undefined;
+            return this.modelTracks.find(track => track.track_id === id);
+        },
+        get detectedBandShortName() { return CAPABILITY_BAND_SHORT[this.detectedCapabilityBand]; },
         get loadedVendorId() { return this.suites.find(suite => suite.is_builtin && suite.vendor_id)?.vendor_id; },
+        get loadedCapabilityBand() {
+            const suite = this.suites.find(item => item.is_builtin && item.vendor_id);
+            return suite ? (suite.capability_band ?? "balanced") : undefined;
+        },
+        get loadedModelTrack() {
+            return this.suites.find(suite => suite.is_builtin && suite.vendor_id)?.model_track ?? "";
+        },
+        get requestedSuiteKey() {
+            return `${this.effectiveVendorId}:${this.effectiveCapabilityBand}:${this.effectiveModelTrack?.track_id ?? ""}`;
+        },
+        get loadedSuiteKey() {
+            return `${this.loadedVendorId}:${this.loadedCapabilityBand}:${this.loadedModelTrack}`;
+        },
         get visibleSuites() { return this.suites; },
         get currentSuite() { return this.suites.find(suite => suite.id === this.selectedSuite); },
         get choosingManualModel() { return this.selectedModel === MANUAL_MODEL; },
@@ -753,22 +851,34 @@ window.sanityDashboard = function () {
         },
         suiteDrawerLabel(suite) {
             if (!suite.is_builtin) return "自定义";
+            if (suite.model_track) return this.modelTrackTierLabel(suite.model_track, suite.tier);
             if (suite.vendor_id) {
                 const vendor = this.vendors.find(item => item.vendor_id === suite.vendor_id);
-                return `${vendor?.short_name ?? suite.vendor_id} · ${FUSED_TIER_LABELS[suite.tier] ?? suite.tier}`;
+                const band = suite.capability_band;
+                const bandLabel = band === "fast" || band === "flagship" || band === "apex" ? ` ${CAPABILITY_BAND_SHORT[band]}` : "";
+                return `${vendor?.short_name ?? suite.vendor_id}${bandLabel} · ${FUSED_TIER_LABELS[suite.tier] ?? suite.tier}`;
             }
             return suite.tier === "vendor" ? this.suiteTargetLabel(suite) : `内置 · ${this.tierName(suite.tier)}`;
         },
         historyTierLabel(row) {
             const suiteId = row.suite_id ?? "";
-            const separator = suiteId.lastIndexOf("_");
-            if (separator !== -1) {
-                const vendor = this.vendors.find(item => item.vendor_id === suiteId.slice(0, separator));
-                const tier = suiteId.slice(separator + 1);
-                if (vendor && Object.hasOwn(FUSED_TIER_LABELS, tier)) return `${vendor.short_name} · ${FUSED_TIER_LABELS[tier]}`;
+            const trackMatch = /^model_(.+)_(lite|standard|deep|ultra)$/.exec(suiteId);
+            if (trackMatch && this.modelTracks.some(track => track.track_id === trackMatch[1])) {
+                return this.modelTrackTierLabel(trackMatch[1], trackMatch[2]);
+            }
+            const match = /^(.+?)(?:_(fast|flagship|apex))?_(lite|standard|deep|ultra)$/.exec(suiteId);
+            if (match) {
+                const [, vendorId, band, tier] = match;
+                const vendor = this.vendors.find(item => item.vendor_id === vendorId);
+                const bandLabel = band ? ` ${CAPABILITY_BAND_SHORT[band]}` : "";
+                if (vendor) return `${vendor.short_name}${bandLabel} · ${FUSED_TIER_LABELS[tier]}`;
             }
             if (row.tier === "vendor" && Object.hasOwn(LEGACY_VENDOR_NAMES, suiteId)) return LEGACY_VENDOR_NAMES[suiteId];
             return this.tierName(row.tier);
+        },
+        modelTrackTierLabel(trackId, tier) {
+            const track = this.modelTracks.find(item => item.track_id === trackId);
+            return `${track?.label ?? trackId} 专属 · ${FUSED_TIER_LABELS[tier] ?? tier}`;
         },
         suiteHint(suite) { return suite.vendor_id || suite.tier === "vendor" || !suite.is_builtin ? suite.description : TIERS[suite.tier]?.[1]; },
         routeLabel(mode) { return ROUTES[mode] ?? "待检测"; },
@@ -917,10 +1027,14 @@ window.sanityDashboard = function () {
         },
         modelChanged() {
             if (this.reasoningEffort && (!this.supportsReasoning || !this.effortOptions.includes(this.reasoningEffort))) this.reasoningEffort = "";
-            this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent);
+            this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent, this.modelTracks);
             if (vendorContextReady) this.refreshVendorSuites();
         },
         vendorOverrideChanged() {
+            if (this.bandOverride.startsWith("track:")) this.bandOverride = "auto";
+            if (vendorContextReady) this.refreshVendorSuites(true);
+        },
+        bandOverrideChanged() {
             if (vendorContextReady) this.refreshVendorSuites(true);
         },
         get petCharactersList() {
@@ -1229,23 +1343,28 @@ window.sanityDashboard = function () {
         },
 
         refreshVendorSuites(force = false) {
-            const vendorId = this.effectiveVendorId;
-            if (!force && suiteRequestVendorId === vendorId) return;
-            if (force || suiteRequestVendorId !== null || this.loadedVendorId !== vendorId) {
+            const key = this.requestedSuiteKey;
+            if (!force && suiteRequestKey === key) return;
+            if (force || suiteRequestKey !== null || this.loadedSuiteKey !== key) {
                 return this.loadSuites().catch(error => this.reportError(error, "加载题库失败"));
             }
             this.loadBaseline();
         },
         async loadSuites() {
             const epoch = ++suiteEpoch;
-            const vendorId = this.effectiveVendorId;
-            suiteRequestVendorId = vendorId;
-            const params = new URLSearchParams({ vendor_id: this.vendorOverride });
-            if (this.vendorOverride === "auto") {
-                params.set("agent_id", this.agent);
-                if (this.effectiveModel) params.set("model", this.effectiveModel);
+            suiteRequestKey = this.requestedSuiteKey;
+            const params = new URLSearchParams();
+            if (this.bandOverride.startsWith("track:")) {
+                params.set("model_track", this.bandOverride.slice(6));
+            } else {
+                params.set("vendor_id", this.vendorOverride);
+                params.set("capability_band", this.bandOverride);
+                if (this.vendorOverride === "auto" || this.bandOverride === "auto") {
+                    params.set("agent_id", this.agent);
+                    if (this.effectiveModel) params.set("model", this.effectiveModel);
+                }
             }
-            if (this.loadedVendorId && this.loadedVendorId !== vendorId) {
+            if (this.loadedVendorId && this.loadedSuiteKey !== suiteRequestKey) {
                 this.suites = this.suites.filter(suite => !suite.is_builtin);
                 this.loadBaseline();
             }
@@ -1254,15 +1373,15 @@ window.sanityDashboard = function () {
                 if (epoch !== suiteEpoch || disposed) return;
                 this.suites = suites;
                 if (!this.currentSuite) {
-                    const loadedVendor = this.loadedVendorId ?? vendorId;
-                    this.selectedSuite = suites.find(suite => suite.id === `${loadedVendor}_${this.selectedTier}`)?.id
-                        ?? suites.find(suite => suite.id === `${loadedVendor}_standard`)?.id ?? suites[0]?.id ?? "";
+                    const vendorSuites = suites.filter(suite => suite.is_builtin && suite.vendor_id);
+                    this.selectedSuite = vendorSuites.find(suite => suite.tier === this.selectedTier)?.id
+                        ?? vendorSuites.find(suite => suite.tier === "standard")?.id ?? suites[0]?.id ?? "";
                 }
                 this.loadBaseline();
             } catch (error) {
                 if (epoch === suiteEpoch && !disposed) throw error;
             } finally {
-                if (epoch === suiteEpoch) suiteRequestVendorId = null;
+                if (epoch === suiteEpoch) suiteRequestKey = null;
             }
         },
         selectSuite(id) {
@@ -1289,7 +1408,7 @@ window.sanityDashboard = function () {
                         this.standardUnavailable = !response.resolved;
                         if (response.detected_vendor) {
                             this.detectedVendor = response.detected_vendor;
-                            if (this.vendorOverride === "auto" && this.loadedVendorId !== this.effectiveVendorId) {
+                            if (this.loadedSuiteKey !== this.requestedSuiteKey) {
                                 this.refreshVendorSuites();
                             }
                         }

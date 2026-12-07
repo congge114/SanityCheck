@@ -10,7 +10,9 @@
         { id: "lite", label: "轻量", count: 2 }, { id: "standard", label: "标准", count: 4 },
         { id: "deep", label: "深度", count: 6 }, { id: "ultra", label: "极限", count: 8 },
     ];
+    const BAND_LABELS = { fast: "轻量", balanced: "均衡", flagship: "旗舰", apex: "顶配" };
     const IDLE_TO_EDGE_MS = 35000;
+    const DEGRADED_RECOVERY_MS = 60000;
     const WALK_SPEED_PX_PER_SEC = 210;
     const randomDelay = (min, max) => min + Math.random() * (max - min);
     const nearestSide = ({ x, width, screen_width }) => x + width / 2 < screen_width / 2 ? "left" : "right";
@@ -90,7 +92,7 @@
         Alpine.data("sanityCompanion", () => {
             let socket, reconnectTimer, clock, speakTimer, quitTimer, dragFrame;
             let idleActionTimer, runPoseTimer, patHoverTimer, patTimer, chatterTimer, interactTimer;
-            let panelCloseTimer, runChatterTimer, patComboTimer;
+            let panelCloseTimer, runChatterTimer, patComboTimer, degradedResetTimer;
             let edgeTimer, peekTimer, peekEndTimer, autoCollapseTimer, blurTimer, walkFrame, wakeFrame, resolveWakeFrame;
             let walkEpoch = 0, lastClickAt = -Infinity, lastIdlePick = null;
             let animator, hitObserver, hitRoot, lastHitRects;
@@ -209,7 +211,8 @@
                     stopped = true;
                     for (const timer of [reconnectTimer, speakTimer, quitTimer, idleActionTimer,
                         patHoverTimer, patTimer, chatterTimer, interactTimer, edgeTimer, peekTimer, peekEndTimer,
-                        autoCollapseTimer, blurTimer, panelCloseTimer, runChatterTimer, patComboTimer]) clearTimeout(timer);
+                        autoCollapseTimer, blurTimer, panelCloseTimer, runChatterTimer, patComboTimer,
+                        degradedResetTimer]) clearTimeout(timer);
                     clearInterval(clock);
                     clearInterval(runPoseTimer);
                     for (const frame of [dragFrame, walkFrame, wakeFrame]) cancelAnimationFrame(frame);
@@ -299,8 +302,11 @@
                 },
                 get modelExamples() { return [...new Set(this.vendors.flatMap((vendor) => vendor.example_models))]; },
                 get vendorLabel() {
+                    if (this.detectedVendor?.model_track_label) return `${this.detectedVendor.model_track_label} · 专属`;
                     const vendor = this.vendors.find((item) => item.vendor_id === this.detectedVendor?.vendor_id);
-                    return vendor?.short_name || this.detectedVendor?.short_name || "";
+                    const shortName = vendor?.short_name || this.detectedVendor?.short_name || "";
+                    const band = BAND_LABELS[this.detectedVendor?.capability_band];
+                    return shortName && band ? `${shortName} · ${band}` : shortName;
                 },
                 get supportsEffort() {
                     return this.agentCapabilities[this.agent] ?? ["codex", "openai_api"].includes(this.agent);
@@ -549,8 +555,28 @@
                     clearTimeout(patTimer);
                     this.patting = false;
                 },
+                clearDegradedResetTimer() {
+                    clearTimeout(degradedResetTimer);
+                    degradedResetTimer = null;
+                },
+                acknowledgeDegradedVerdict() {
+                    if (stopped || degradedResetTimer != null || this.lastVerdict?.mood !== "degraded") return;
+                    const reaction = this.reaction;
+                    degradedResetTimer = setTimeout(() => {
+                        degradedResetTimer = null;
+                        if (stopped || this.reaction !== reaction || this.busy || this.lastVerdict?.mood !== "degraded") return;
+                        this.lastVerdict = null;
+                        this.lastTitle = "";
+                        if (this.view === "result") this.collapse();
+                    }, DEGRADED_RECOVERY_MS);
+                },
+                onPanelPointerDown() {
+                    if (this.view === "result") this.acknowledgeDegradedVerdict();
+                    this.panelActivity();
+                },
                 backdropPointerDown(event) {
                     if (this.view !== "collapsed" && !event.target.closest(".panel, .pet-stage, .floating-pill")) {
+                        if (this.view === "result") this.acknowledgeDegradedVerdict();
                         this.collapse();
                     }
                 },
@@ -567,7 +593,10 @@
                 onOutsideClick() {
                     const now = Date.now();
                     if (this.view !== "collapsed" && !this.dragging &&
-                        now >= selectGuardUntil && now - verdictOpenedAt >= 500) this.collapse();
+                        now >= selectGuardUntil && now - verdictOpenedAt >= 500) {
+                        if (this.view === "result") this.acknowledgeDegradedVerdict();
+                        this.collapse();
+                    }
                 },
                 panelActivity() {
                     this.touchActivity();
@@ -751,8 +780,10 @@
                 },
                 toggleBubble() {
                     if (this.edgeState !== "none" || this.waking) return this.leaveEdgeCling({ openBubble: true });
-                    if (this.view !== "collapsed") this.collapse();
-                    else this.setView(this.lastVerdict && !this.busy ? "result" : "chat");
+                    if (this.view !== "collapsed") {
+                        if (this.view === "result") this.acknowledgeDegradedVerdict();
+                        this.collapse();
+                    } else this.setView(this.lastVerdict && !this.busy ? "result" : "chat");
                 },
                 async openMainWindow() {
                     lastClickAt = -Infinity;
@@ -1211,6 +1242,7 @@
                         return;
                     }
                     this.pending = "run";
+                    this.clearDegradedResetTimer();
                     this.setRunPhase("network");
                     this.leaveEdgeCling();
                     this.activeAgent = this.agent;
@@ -1221,7 +1253,9 @@
                         reasoning_effort: this.supportsEffort ? this.effort || null : null,
                     };
                     try {
-                        const suites = await request(`/api/suites?${this.modelQuery()}`);
+                        const params = this.modelQuery();
+                        params.set("capability_band", "auto");
+                        const suites = await request(`/api/suites?${params}`);
                         const suite = suites.find((item) => item.is_builtin && item.vendor_id && item.tier === this.tier);
                         if (!suite) throw new Error("当前厂商没有所选档位的题库。");
                         const record = await request("/api/diagnostics/run", "POST", { ...args, suite_id: suite.id });
@@ -1247,6 +1281,7 @@
                 async probeNetwork() {
                     if (this.busy) return;
                     this.pending = "network";
+                    this.clearDegradedResetTimer();
                     this.setRunPhase("network");
                     this.leaveEdgeCling();
                     this.activeAgent = this.agent;
@@ -1321,6 +1356,7 @@
                 trackRun(id, timestamp, record) {
                     if (!id || id === completedRunId) return;
                     if (this.activeRunId !== id) {
+                        this.clearDegradedResetTimer();
                         this.leaveEdgeCling();
                         this.activeRunId = id;
                         this.activeAgent = this.activeModel = null;
@@ -1355,6 +1391,7 @@
                     this.showVerdict(report, report.target_agent, null);
                 },
                 showVerdict(record, agent, model) {
+                    this.clearDegradedResetTimer();
                     const returning = this.waking || this.edgeState !== "none";
                     const wake = this.leaveEdgeCling();
                     this.actionError = "";

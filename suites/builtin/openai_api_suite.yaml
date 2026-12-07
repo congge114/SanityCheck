@@ -96,7 +96,7 @@ model_standards:
   min_reasoning_duration_ms: 650
   reasoning_telemetry_mode: duration_or_density
   recommended_tier: vendor
-- model_pattern: '*gemini*pro*|*gemini-4-neon*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*|*gemini*neon*'
   effort: high
   label: API 专测 · Gemini Pro (high)
   correctness_pass: 85
@@ -107,7 +107,7 @@ model_standards:
   min_reasoning_duration_ms: 2100
   reasoning_telemetry_mode: tokens_and_duration
   recommended_tier: vendor
-- model_pattern: '*gemini*pro*|*gemini-4-neon*'
+- model_pattern: '*gemini*pro*|*gemini*carbon*|*gemini*neon*'
   effort: medium
   label: API 专测 · Gemini Pro (medium)
   correctness_pass: 79

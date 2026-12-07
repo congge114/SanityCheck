@@ -10,9 +10,9 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.4.2`（桌宠四边自由拖拽、顶部倒吊/底部探头、单次连续绘制无横纹与神态优化 + 15 种云端/本地 API 与免 Key 本机 CLI 裁判）
+  - 最新 Tag：`v3.4.3`（10 型号专属分级题库 + 4 档通用能力分级、3 组动态种子题生成器与 9 道高区分度分级题、Gemini 4 档位体系修正、桌宠降智弹窗点击后 1 分钟自动恢复正常）
 - **验证基线**：
-  - `pytest -q`：**701 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**776 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -44,7 +44,7 @@
 | `probe/benchmark.py` | 评测编排引擎、LLM/校验超时解耦、Turn-1 0-token 重试、A/B 梯度校验、用例间冷却 |
 | `probe/validators.py` | 单测校验器与 Windows AppContainer 沙箱（含只读 Python 运行时缓存） |
 | `probe/case_generator.py` | 基于固定种子的动态题目生成器（含 `schedule_state_v1`、`vision_captcha` 纯 stdlib PNG） |
-| `suites/builtin/` | 原 9 套兼容内置题库 + `vendor_cases.yaml`（9 大新增厂商 18 道零 Bash 招牌题）动态组合 13 厂商×4 档（52 套融合题库）+ `template.yaml` & `suites/schema.json` |
+| `suites/builtin/` | 原 9 套兼容内置题库 + `vendor_cases.yaml`（9 大新增厂商 18 道零 Bash 招牌题）+ `tier_cases.yaml`（9 道分级与顶级旗舰专属题），动态组合 10 型号专属题库（×4 档 = 40 套）与 13 厂商×4 能力档×4 档融合题库 + `template.yaml` & `suites/schema.json` |
 | `api/routes.py` | REST API 与 WebSocket 实时事件流（含 `GET /api/vendors`、`GET /api/agents`、`GET /api/standards`、`GET /api/suites`） |
 | `static/` | 离线前端（`index.html`、`app.js`、`styles.css`、`favicon.png`、`vendor/`） |
 | `scripts/build_app.py` / `sanitycheck.spec` | PyInstaller 打包脚本、资源校验（`--check`）、vendored 资源拉取（`--fetch-vendor`） |
@@ -62,6 +62,23 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.4.3` — 2026-12-07（10 型号专属分级题库、4 档能力自适应体系与桌宠降智 1 分钟自动恢复）
+- **10 型号专属题库 + 4 档能力自适应体系**（`core/models.py`、`core/profiles.py`、`probe/case_generator.py`、`probe/suite_loader.py`、`suites/builtin/tier_cases.yaml`、`suites/schema.json`、`api/routes.py`）：
+  - 新增 4 档能力阶梯（`fast` / `balanced` / `flagship` / `apex`）与 **10 套独立型号专属题库**（每型号覆盖 `lite / standard / deep / ultra` 4 档 = 40 套动态组合）：
+    - OpenAI：`GPT-6.2 Astra`（顶级旗舰 `apex`）、`GPT-6.2 Sol`（主力旗舰 `flagship`）、`GPT-6.1 Terra`（均衡 `balanced`）、`GPT-6.1 Luna`（轻量增强 `fast`）、`GPT-5.6 Luna`（轻量 `fast`）
+    - Anthropic：`Claude Fable 5.2` / `Mythos 5.2`（顶级旗舰 `apex`）、`Claude Opus`（主力旗舰 `flagship`）
+    - Google Gemini 4（修正原倒置档位）：`Gemini 4 Carbon`（顶级旗舰 `apex`）、`Gemini 4 Neon`（主力旗舰 `flagship`）、`Gemini 4 Hydrogen`（轻量 `fast`）
+  - 新增 3 组确定性动态种子题目生成器（`invoice_calc_v1`、`tiered_invoice_v1`、`dependency_budget_v1`）与 `suites/builtin/tier_cases.yaml`（9 道分级专属题，覆盖轻量干净账单/CSV/多轮配置、进阶阶梯折扣/路由/滑窗聚合，以及顶级旗舰 DAG 原子依赖预算/MVCC 快照隔离/多轮锁升级），满血轻量模型做专属题可拿 90–100 分，跨级做强模型题则单调拉大分差。
+  - `GET /api/vendors` 新增 `model_tracks` 列表；`GET /api/suites` 支持 `capability_band=auto|fast|balanced|flagship|apex` 与 `model_track=<id>` 自动匹配专属题库并兼容未传参的旧版 9 套静态接口；保留 `tier_cases` 内部题池访问与删除保护（`GET 404` / `DELETE 403`）。
+- **主面板与桌宠自动识别专属题库 & 一键跨档对测**（`static/index.html`、`static/app.js`、`static/companion.js`）：
+  - 厂商题库条新增 `型号专属` 芯片与分级下拉（默认自动匹配当前模型专属题库，支持一键切换 10 个型号专属题库或 4 档通用题库进行跨档降智对比）。
+  - 桌宠一键开测自动请求 `capability_band=auto`，状态栏同步显示 `<型号> · 专属` 或 `<厂商> · <分级>`。
+- **桌宠降智动画与底栏状态点击后 1 分钟自动恢复正常**（`static/companion.html`、`static/companion.js`、`tests/test_companion.py`）：
+  - 评测判定降智（`degraded`）后，用户点击降智弹窗或收起弹窗即启动 60 秒恢复计时器，到期自动清除 `lastVerdict` / `lastTitle`，桌宠立绘与动画回归 `idle` 正常形态，底部状态胶囊同步由「降智 XX.X」恢复为「`<角色名> · 就绪`」。
+- **测试验证**：新增全部 9 道 `tier_cases.yaml` 端到端参考解 100 分验证、10 型号专属题库×4 档与 13 厂商×4 能力档矩阵测试及桌宠 1 分钟自动恢复单测；宿主机全量 `pytest -q` **776 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **PASS**，`node --check` 4 份 JS **OK**。
+
+---
 
 ### `v3.4.2` — 2026-12-07（桌宠四边自由拖拽与顶/底待机、单次连续绘制无横纹、15 种云端/本地与 CLI 裁判）
 - **解除隐形窗口拖拽阻挡 & 四角无滚轮气泡**（`core/desktop_shell.py`、`static/companion.js`、`static/companion.html`、`static/companion.css`）：

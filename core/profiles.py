@@ -7,8 +7,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from core.models import (
-    AgentId, AppliedModelStandard, BenchmarkSuite, ModelStandardRule, ReasoningTelemetryMode,
-    ModelVendorInfo, VendorDetectionResult,
+    AgentId, AppliedModelStandard, BenchmarkSuite, CapabilityBand, ModelStandardRule, ReasoningTelemetryMode,
+    ModelTrackInfo, ModelVendorInfo, VendorDetectionResult,
 )
 
 ModelProfileId = Literal["auto", "flagship_reasoning", "balanced_coding", "fast_lightweight"]
@@ -17,11 +17,11 @@ MODEL_VENDORS: tuple[ModelVendorInfo, ...] = tuple(
     ModelVendorInfo(vendor_id=key, name=name, short_name=short_name, description=description, example_models=examples)
     for key, name, short_name, description, examples in (
         ("openai", "OpenAI", "OpenAI", "GPT、Codex 与 o 系列推理模型。",
-         ["gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini"]),
-        ("anthropic", "Anthropic · Claude", "Claude", "Claude Opus、Sonnet 与 Haiku 系列。",
-         ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"]),
+         ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-luna"]),
+        ("anthropic", "Anthropic · Claude", "Claude", "Claude Fable、Opus、Sonnet 与 Haiku 系列。",
+         ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5"]),
         ("google", "Google · Gemini", "Gemini", "Gemini 与 Gemma 系列。",
-         ["gemini-4-neon-xhigh", "gemini-2.5-pro", "gemini-2.5-flash"]),
+         ["gemini-4-carbon-xhigh", "gemini-4-neon-high", "gemini-4-hydrogen", "gemini-2.5-flash"]),
         ("deepseek", "DeepSeek", "DeepSeek", "R1 推理系列与 V3 编程模型。",
          ["deepseek-r1", "deepseek-reasoner", "deepseek-v3.2", "deepseek-chat"]),
         ("qwen", "Qwen · 通义千问", "Qwen", "通义千问的编程、推理与通用系列。",
@@ -46,9 +46,28 @@ MODEL_VENDORS: tuple[ModelVendorInfo, ...] = tuple(
 MODEL_VENDOR_MAP: dict[str, ModelVendorInfo] = {vendor.vendor_id: vendor for vendor in MODEL_VENDORS}
 VALID_VENDOR_IDS: frozenset[str] = frozenset(MODEL_VENDOR_MAP)
 
+MODEL_TRACK_SPECS: tuple[tuple[str, str, str, CapabilityBand, str], ...] = (
+    ("gpt_6_2_astra", "GPT-6.2 Astra", "openai", "apex", "*gpt-6.2-astra*|*6.2-astra*|*astra*"),
+    ("gpt_6_2_sol", "GPT-6.2 Sol", "openai", "flagship", "*gpt-6.2-sol*|*6.2-sol*"),
+    ("gpt_6_1_terra", "GPT-6.1 Terra", "openai", "balanced", "*gpt-6.1-terra*|*6.1-terra*"),
+    ("gpt_6_1_luna", "GPT-6.1 Luna", "openai", "fast", "*gpt-6.1-luna*|*6.1-luna*"),
+    ("gpt_5_6_luna", "GPT-5.6 Luna", "openai", "fast", "*gpt-5.6-luna*|*5.6-luna*"),
+    ("claude_fable_5_2", "Claude Fable 5.2", "anthropic", "apex", "*fable*|*mythos*"),
+    ("claude_opus_5_5", "Claude Opus", "anthropic", "flagship", "*claude-opus*|*opus*"),
+    ("gemini_4_carbon", "Gemini 4 Carbon", "google", "apex", "*gemini*carbon*"),
+    ("gemini_4_neon", "Gemini 4 Neon", "google", "flagship", "*gemini*neon*"),
+    ("gemini_4_hydrogen", "Gemini 4 Hydrogen", "google", "fast", "*gemini*hydrogen*"),
+)
+MODEL_TRACKS: tuple[ModelTrackInfo, ...] = tuple(
+    ModelTrackInfo(track_id=key, label=label, vendor_id=vendor_id, capability_band=band)
+    for key, label, vendor_id, band, _ in MODEL_TRACK_SPECS
+)
+MODEL_TRACK_MAP = {track.track_id: track for track in MODEL_TRACKS}
+VALID_MODEL_TRACKS = frozenset(MODEL_TRACK_MAP)
+
 _MODEL_VENDOR_PATTERNS = (
     ("deepseek", "*deepseek*", "deepseek-ai/*"),
-    ("anthropic", "*claude*|*opus*|*sonnet*|*haiku*", "anthropic/*"),
+    ("anthropic", "*claude*|*fable*|*mythos*|*opus*|*sonnet*|*haiku*", "anthropic/*"),
     ("google", "*gemini*|*gemma*", "google/*|vertex*gemini*"),
     ("qwen", "*qwen*|*qwq*|*qvq*", "qwen/*|alibaba/*"),
     ("glm", "*glm*|*chatglm*", "zai-org/*|zhipu*/*"),
@@ -58,7 +77,7 @@ _MODEL_VENDOR_PATTERNS = (
     ("xai", "*grok*", "x-ai/*|xai/*"),
     ("mistral", "*mistral*|*devstral*|*codestral*|*magistral*|*mixtral*", "mistralai/*"),
     ("meta", "*llama*", "meta-llama/*"),
-    ("openai", "gpt-*|chatgpt-*|*codex*|o1|o1-*|o3|o3-*|o4|o4-*", "openai/*"),
+    ("openai", "gpt-*|chatgpt-*|*codex*|*astra*|*-sol|*-sol-*|*-terra|*-terra-*|*-luna|*-luna-*|o1|o1-*|o3|o3-*|o4|o4-*", "openai/*"),
 )
 _AGENT_DEFAULT_VENDORS = {"codex": "openai", "claude_code": "anthropic", "gemini_cli": "google"}
 
@@ -91,9 +110,11 @@ MODEL_PROFILES = {
         severe_cap_threshold=35, moderate_cap_threshold=55,
     ),
 }
-_LIGHT = re.compile(r"\b(?:mini|flash|haiku|nano|lite|luna|turbo|air|7b|8b|14b)\b")
+_APEX = re.compile(r"\b(?:astra|fable|mythos|carbon)\b")
+_LIGHT = re.compile(r"\b(?:mini|flash|haiku|nano|lite|luna|hydrogen|turbo|air|7b|8b|14b)\b")
+_BALANCED = re.compile(r"\b(?:terra|sonnet)\b")
 _FLAGSHIP = re.compile(
-    r"\b(?:o[134]|opus|gpt-6|sol|pro|neon|hydrogen|deepseek-r1|reasoner|qwq|glm-5|glm-4\.7|"
+    r"\b(?:o[134]|astra|fable|mythos|opus|gpt-6|sol|pro|carbon|neon|deepseek-r1|reasoner|qwq|glm-5|glm-4\.7|"
     r"kimi-k2|minimax-m2|grok-4|devstral|maverick|405b)\b"
 )
 _EFFORT_SUFFIX = re.compile(r".+-(low|medium|high|xhigh)")
@@ -111,7 +132,7 @@ def resolve_model_profile(
         return MODEL_PROFILES["flagship_reasoning"]
     if effort == "low" or _LIGHT.search(name):
         return MODEL_PROFILES["fast_lightweight"]
-    if _FLAGSHIP.search(name):
+    if _FLAGSHIP.search(name) and not _BALANCED.search(name):
         return MODEL_PROFILES["flagship_reasoning"]
     return MODEL_PROFILES["balanced_coding"]
 
@@ -143,7 +164,7 @@ def _family_standards(
 # before the broader GPT/Codex patterns.
 BUILTIN_MODEL_STANDARDS: tuple[tuple[str, ModelStandardRule], ...] = (
     *_family_standards(
-        "claude_opus", "Claude Opus", "*claude-opus*|*opus*", "duration_or_density", 0.50, 1.60, (
+        "claude_opus", "Claude Opus", "*claude-fable*|*fable*|*claude-mythos*|*mythos*|*claude-opus*|*opus*", "duration_or_density", 0.50, 1.60, (
             ("xhigh/max", 90, 96, 96, 90, 0, 3600, "ultra"),
             ("high", 88, 95, 95, 88, 0, 2300, "deep"),
             ("medium", 87, 94, 94, 85, 0, 900, "deep"),
@@ -164,7 +185,7 @@ BUILTIN_MODEL_STANDARDS: tuple[tuple[str, ModelStandardRule], ...] = (
         ),
     ),
     *_family_standards(
-        "gemini_pro", "Gemini Pro", "*gemini*pro*|*gemini-4-neon*|*gemini-4-hydrogen*",
+        "gemini_pro", "Gemini Pro", "*gemini*pro*|*gemini*carbon*",
         "tokens_and_duration", 0.48, 1.60, (
             ("max", 89, 96, 95, 89, 700, 3600, "ultra"),
             ("xhigh", 87, 95, 94, 87, 550, 2800, "ultra"),
@@ -174,7 +195,7 @@ BUILTIN_MODEL_STANDARDS: tuple[tuple[str, ModelStandardRule], ...] = (
         ),
     ),
     *_family_standards(
-        "gemini_balanced", "Gemini 均衡", "*gemini-4-carbon*", "tokens_and_duration", 0.42, 1.45, (
+        "gemini_balanced", "Gemini 均衡", "*gemini*neon*", "tokens_and_duration", 0.42, 1.45, (
             ("xhigh/max", 82, 91, 90, 82, 320, 1600, "deep"),
             ("high", 80, 89, 88, 80, 220, 1100, "deep"),
             ("medium", 75, 85, 85, 75, 80, 500, "standard"),
@@ -182,7 +203,7 @@ BUILTIN_MODEL_STANDARDS: tuple[tuple[str, ModelStandardRule], ...] = (
         ),
     ),
     *_family_standards(
-        "gemini_flash", "Gemini Flash", "*gemini*flash*", "tokens_and_duration", 0.32, 1.30, (
+        "gemini_flash", "Gemini Flash", "*gemini*flash*|*gemini*hydrogen*", "tokens_and_duration", 0.32, 1.30, (
             ("xhigh/max", 76, 86, 87, 76, 160, 750, "standard"),
             ("high", 73, 84, 85, 74, 90, 450, "standard"),
             ("medium/low", 67, 79, 82, 70, 0, 0, "lite"),
@@ -372,14 +393,14 @@ BUILTIN_MODEL_STANDARDS: tuple[tuple[str, ModelStandardRule], ...] = (
         ),
     ),
     *_family_standards(
-        "openai_fast", "OpenAI 轻量", "*mini*|*nano*", "tokens_and_duration", 0.30, 1.25, (
+        "openai_fast", "OpenAI 轻量", "*mini*|*nano*|*luna*|*lite*", "tokens_and_duration", 0.30, 1.25, (
             ("high/xhigh/max", 73, 84, 85, 74, 0, 0, "standard"),
             ("medium", 69, 81, 83, 71, 0, 0, "lite"),
             ("low", 65, 78, 81, 68, 0, 0, "lite"),
         ),
     ),
     *_family_standards(
-        "openai_flagship", "OpenAI 旗舰", "gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*",
+        "openai_flagship", "OpenAI 旗舰", "*astra*|gpt-5.4*|gpt-5.3*|gpt-5.2*|gpt-6*|o3*|o4*|*codex-max*",
         "tokens_and_duration", 0.50, 1.60, (
             ("max", 90, 97, 96, 90, 900, 4500, "ultra"),
             ("xhigh", 88, 95, 94, 88, 700, 3500, "ultra"),
@@ -389,7 +410,7 @@ BUILTIN_MODEL_STANDARDS: tuple[tuple[str, ModelStandardRule], ...] = (
         ),
     ),
     *_family_standards(
-        "openai_balanced", "OpenAI 均衡", "gpt-5*|gpt-4.1*|*codex*", "tokens_and_duration", 0.45, 1.45, (
+        "openai_balanced", "OpenAI 均衡", "*terra*|gpt-5*|gpt-4.1*|*codex*", "tokens_and_duration", 0.45, 1.45, (
             ("xhigh/max", 83, 92, 91, 83, 360, 1800, "deep"),
             ("high", 81, 90, 89, 81, 260, 1300, "deep"),
             ("medium", 76, 86, 86, 76, 100, 600, "standard"),
@@ -420,15 +441,47 @@ def _matches_model_pattern(model: str | None, pattern: str) -> bool:
     return _match_slug(_model_slug(model), pattern)
 
 
+def resolve_model_track(model: str | None) -> ModelTrackInfo | None:
+    slug = _model_slug((model or "").strip())
+    return next((MODEL_TRACK_MAP[key] for key, _, _, _, pattern in MODEL_TRACK_SPECS
+                 if _match_slug(slug, pattern)), None)
+
+
 def _builtin_model_standard(model: str | None, effort: str) -> tuple[str, ModelStandardRule | None]:
     slug = _model_slug(model)
     base_slug = _GATEWAY_SUFFIX.sub("", slug)
     family = next((name for name, rule in BUILTIN_MODEL_STANDARDS
                    if _match_slug(slug, rule.model_pattern) or _match_slug(base_slug, rule.model_pattern)), "generic")
+    if family == "openai_flagship" and (_match_slug(slug, "*terra*") or _match_slug(base_slug, "*terra*")):
+        family = "openai_balanced"
     builtin_effort = "low" if effort in {"minimal", "none"} else (effort or "medium")
     rule = next((rule for name, rule in BUILTIN_MODEL_STANDARDS
                  if name == family and rule.effort == builtin_effort), None)
     return family, rule
+
+
+_APEX_SLUG_PATTERNS = "*astra*|*fable*|*mythos*|*gemini*carbon*"
+
+
+def resolve_model_capability_band(model: str | None, agent_id: AgentId | None = None) -> CapabilityBand:
+    model = (model or "").strip()
+    slug = _model_slug(model)
+    base_slug = _GATEWAY_SUFFIX.sub("", slug)
+    if _match_slug(slug, _APEX_SLUG_PATTERNS) or _match_slug(base_slug, _APEX_SLUG_PATTERNS):
+        return "apex"
+    family, _ = _builtin_model_standard(model, "")
+    if family.endswith("_fast") or family in {"claude_haiku", "gemini_flash"}:
+        return "fast"
+    if family.endswith("_flagship") or family in {"claude_opus", "gemini_pro", "gemini_balanced", "deepseek_reasoning"}:
+        return "flagship"
+    if family == "generic":
+        if _APEX.search(slug):
+            return "apex"
+        if _LIGHT.search(slug):
+            return "fast"
+        if _FLAGSHIP.search(slug) and not _BALANCED.search(slug):
+            return "flagship"
+    return "balanced"
 
 
 def detect_model_vendor(
@@ -453,6 +506,9 @@ def detect_model_vendor(
             matched_by = "fallback" if vendor_id == "generic" else "agent_default"
 
     vendor = MODEL_VENDOR_MAP[vendor_id]
+    track = resolve_model_track(model)
+    if track is not None and track.vendor_id != vendor_id:
+        track = None
     family, rule = _builtin_model_standard(model, infer_effort_from_slug(model) or "")
     tier = rule.recommended_tier if rule is not None else None
     if tier == "frontier":
@@ -461,6 +517,9 @@ def detect_model_vendor(
         vendor_id=vendor_id, name=vendor.name, short_name=vendor.short_name,
         matched_by=matched_by, model_family=family,
         recommended_tier=tier if tier in {"lite", "standard", "deep", "ultra"} else "standard",
+        capability_band=resolve_model_capability_band(model, agent_id),
+        model_track=track.track_id if track else None,
+        model_track_label=track.label if track else None,
     )
 
 
