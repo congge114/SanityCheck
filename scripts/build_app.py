@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import shutil
 import subprocess
 import sys
 from base64 import b64encode
@@ -190,6 +191,10 @@ def main(argv: list[str] | None = None) -> int:
         "darwin": Path("dist", "SanityCheck.app"),
         "win32": Path("dist", "SanityCheck", "SanityCheck.exe"),
     }.get(sys.platform, Path("dist", "SanityCheck", "SanityCheck"))
+    if sys.platform == "win32":
+        win_config = ROOT / "assets" / "SanityCheck.exe.config"
+        if win_config.is_file():
+            shutil.copyfile(win_config, (ROOT / artifact).with_name(win_config.name))
     print(ROOT / artifact)
     return 0
 

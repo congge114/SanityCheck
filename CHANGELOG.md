@@ -9,9 +9,9 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.5.6`）
+  - 主分支：`main`（最新 Tag：`v3.5.7`）
 - **验证基线**：
-  - `pytest -q`：**847 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**849 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -61,6 +61,16 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.7` — 2026-12-08（修复 Windows WinForms UI 线程 AB-BA 死锁与浏览器下载 Mark of the Web 运行时加载）
+- **修复 Windows WinForms UI 线程 AB-BA 死锁**（`core/desktop_shell.py`、`api/routes.py`、`tests/test_companion.py`）：
+  - 在投递 `_on_win32_main(...)` 前通过 `_win32_hit_region_snapshot()` 拷贝命中区与尺寸快照并作为参数传入 `_prepare_win32_companion_on_ui` / `_sync_win32_hit_region_on_ui` / `_resize`，确保 WinForms UI 线程不再触碰 `self._lock`。
+  - 重构 `show_companion()`、`hide_companion()`、`open_main_window()`，释放 `self._lock` 后再调用会触发同步 `Control.Invoke` 的 `pywebview` 窗口方法；`GET /api/desktop/status` 改为 `await asyncio.to_thread(shell.status)` 避免阻塞事件循环。
+- **随包内置 Windows `.NET` 远程源加载配置**（`assets/SanityCheck.exe.config`、`scripts/build_app.py`、`tests/test_desktop_launcher.py`）：
+  - 新增 `<loadFromRemoteSources enabled="true"/>` 并在 Windows 打包时复制到 `dist/SanityCheck/SanityCheck.exe.config`，防止浏览器下载 zip 解压附带 Mark of the Web（`Zone.Identifier`）导致 `Python.Runtime.Loader.Initialize` 启动失败。
+- **测试验证**：本机 macOS 全量 `pytest -q` **849 passed, 3 skipped**，`scripts/build_app.py --check` **11/11 PASS**，`node --check` 4 份 JS **OK**。
+
+---
 
 ### `v3.5.6` — 2026-12-08（Gemini 酱全套 18 张立绘统一画风重构、新增纯闭眼 `blink.webp` 与上下边缘零抽搐眨眼修复）
 - **Gemini 酱全套 18 张立绘统一画风与头身比重构**（`static/pets/gemini/*.webp`、`static/pet-art.js`、`tests/test_companion.py`、`README.md`、`README_EN.md`）：

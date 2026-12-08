@@ -278,7 +278,15 @@ class DesktopShellController:
         except Exception:
             logger.debug("Could not configure WinForms companion taskbar visibility before show", exc_info=True)
 
-    def _prepare_win32_companion_on_ui(self, native: Any, want_taskbar: bool) -> None:
+    def _win32_hit_region_snapshot(self) -> tuple[list[tuple[float, float, float, float, float, float]], tuple[int, int]]:
+        with self._lock:
+            return list(self._hit_region_specs), (self._bounds[2], self._bounds[3])
+
+    def _prepare_win32_companion_on_ui(
+        self, native: Any, want_taskbar: bool, *,
+        specs: list[tuple[float, float, float, float, float, float]] | None = None,
+        bounds_size: tuple[int, int] | None = None,
+    ) -> None:
         try:
             if hasattr(native, "ShowInTaskbar") and getattr(native, "ShowInTaskbar", None) != want_taskbar:
                 native.ShowInTaskbar = want_taskbar
@@ -312,7 +320,7 @@ class DesktopShellController:
             dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
         except Exception:
             logger.debug("Could not extend DWM frame into companion window", exc_info=True)
-        self._sync_win32_hit_region_on_ui(native)
+        self._sync_win32_hit_region_on_ui(native, specs=specs, bounds_size=bounds_size)
         _safe_call(native, "Invalidate")
         _safe_call(getattr(getattr(native, "browser", None), "webview", None), "Invalidate")
 
@@ -323,7 +331,11 @@ class DesktopShellController:
         if _win32_hwnd(native) is None:
             return
         want_taskbar = not (settings if settings is not None else self._config.load()).companion_hide_taskbar
-        _on_win32_main(native, lambda: self._prepare_win32_companion_on_ui(native, want_taskbar))
+        specs, bounds_size = self._win32_hit_region_snapshot()
+        _on_win32_main(
+            native,
+            lambda: self._prepare_win32_companion_on_ui(native, want_taskbar, specs=specs, bounds_size=bounds_size),
+        )
 
     @staticmethod
     def _win32_webview_controller(webview: Any) -> Any:
@@ -412,26 +424,31 @@ class DesktopShellController:
                     pass
             logger.debug("Could not update Win32 hit region", exc_info=True)
 
-    def _sync_win32_hit_region_on_ui(self, native: Any, *, clear: bool = False) -> None:
+    def _sync_win32_hit_region_on_ui(
+        self, native: Any, *,
+        specs: list[tuple[float, float, float, float, float, float]] | None = None,
+        bounds_size: tuple[int, int] | None = None,
+        clear: bool = False,
+    ) -> None:
         hwnd = _win32_hwnd(native)
         if hwnd is None:
             return
         if clear:
             self._apply_win32_hit_region_on_ui(native, [], 1.0, 1, 1)
             return
-        with self._lock:
-            specs = list(self._hit_region_specs)
-            bounds_size = tuple(self._bounds[2:])
+        # Never acquire self._lock on the WinForms UI thread (avoids AB-BA deadlock with Control.Invoke).
+        resolved_specs = list(self._hit_region_specs) if specs is None else specs
+        resolved_bounds = (self._bounds[2], self._bounds[3]) if bounds_size is None else bounds_size
         scale = self._win32_window_scale(native, hwnd)
         client_size = getattr(native, "ClientSize", None)
-        max_w, max_h = (max(1, round(value * scale)) for value in bounds_size)
+        max_w, max_h = (max(1, round(value * scale)) for value in resolved_bounds)
         for size in (native, client_size):
             width, height = getattr(size, "Width", None), getattr(size, "Height", None)
             if type(width) is int and width > 0:
                 max_w = width
             if type(height) is int and height > 0:
                 max_h = height
-        self._apply_win32_hit_region_on_ui(native, specs, scale, max_w, max_h)
+        self._apply_win32_hit_region_on_ui(native, resolved_specs, scale, max_w, max_h)
 
     def _sync_win32_hit_region(self, *, clear: bool = False) -> None:
         if not is_windows() or self.companion_window is None:
@@ -439,7 +456,11 @@ class DesktopShellController:
         native = getattr(self.companion_window, "native", None)
         if _win32_hwnd(native) is None:
             return
-        _on_win32_main(native, lambda: self._sync_win32_hit_region_on_ui(native, clear=clear))
+        specs, bounds_size = ([], (1, 1)) if clear else self._win32_hit_region_snapshot()
+        _on_win32_main(
+            native,
+            lambda: self._sync_win32_hit_region_on_ui(native, specs=specs, bounds_size=bounds_size, clear=clear),
+        )
 
     def _prepare_gtk_companion(self) -> None:
         # GTK fixes a non-resizable window's initial size as its minimum.
@@ -531,21 +552,24 @@ class DesktopShellController:
                 return {"ok": False, "reason": "companion_unavailable", **self.status()}
             if settings.companion_mode == "off":
                 return {"ok": False, "reason": "companion_disabled", **self.status()}
-            self._apply_on_top(settings, showing=True)
             if not self._companion_visible:
                 self._expanded_mode = "collapsed"
             was_visible = self._companion_visible
             self._companion_visible = True
-            self._start_macos_click_through()
-            try:
-                self._show_native_companion()
-            except Exception:
+            main_window = self.main_window if hide_main else None
+        self._apply_on_top(settings, showing=True)
+        self._start_macos_click_through()
+        try:
+            self._show_native_companion()
+        except Exception:
+            with self._lock:
                 self._companion_visible = was_visible
-                if not was_visible:
-                    self._stop_macos_click_through()
-                raise
-            if hide_main:
-                self.main_window.hide()
+            if not was_visible:
+                self._stop_macos_click_through()
+            raise
+        if main_window is not None:
+            main_window.hide()
+            with self._lock:
                 self._main_hidden = True
         self._sync_bar_visibility(settings)
         self._refresh_tray(settings)
@@ -557,12 +581,13 @@ class DesktopShellController:
         with self._lock:
             if self._quitting or self.companion_window is None:
                 return {"ok": False, **self.status()}
-            self.companion_window.hide()
+            companion_window = self.companion_window
             self._companion_visible = False
             self._expanded_mode = "collapsed"
             self._native_drag_token += 1
             self._drag_origin = None
-            self._stop_macos_click_through()
+        self._stop_macos_click_through()
+        companion_window.hide()
         self._refresh_tray()
         self._sync_bar_visibility()
         self.log_companion_event("hidden")
@@ -576,29 +601,33 @@ class DesktopShellController:
         with self._lock:
             if self._quitting or self.main_window is None:
                 return {"ok": False, **self.status()}
+            main_window = self.main_window
+            companion_window = self.companion_window if hide_companion else None
             if hide_companion:
                 self._native_drag_token += 1
-            if is_macos():
-                self._sync_macos_dock_visibility(hide_dock=False, activate_main=False)
-            self.main_window.show()
-            if is_macos() and getattr(self._webview, "guilib", None) is not None:
-                try:
-                    from PyObjCTools import AppHelper
+                if companion_window is not None:
+                    self._companion_visible = False
+                    self._expanded_mode = "collapsed"
+                    self._drag_origin = None
+        if is_macos():
+            self._sync_macos_dock_visibility(hide_dock=False, activate_main=False)
+        main_window.show()
+        if is_macos() and getattr(self._webview, "guilib", None) is not None:
+            try:
+                from PyObjCTools import AppHelper
 
-                    AppHelper.callAfter(_safe_call, self.main_window, "restore")
-                except Exception:
-                    logger.debug("Could not restore Cocoa window", exc_info=True)
-            else:
-                _safe_call(self.main_window, "restore")
+                AppHelper.callAfter(_safe_call, main_window, "restore")
+            except Exception:
+                logger.debug("Could not restore Cocoa window", exc_info=True)
+        else:
+            _safe_call(main_window, "restore")
+        with self._lock:
             self._main_hidden = False
-            if hide_companion:
-                self._companion_visible = False
-                self._stop_macos_click_through()
-                self.companion_window.hide()
-                self._expanded_mode = "collapsed"
-                self._drag_origin = None
-            if is_macos():
-                self._sync_macos_dock_visibility(hide_dock=False, activate_main=True)
+        if companion_window is not None:
+            self._stop_macos_click_through()
+            companion_window.hide()
+        if is_macos():
+            self._sync_macos_dock_visibility(hide_dock=False, activate_main=True)
         self._refresh_tray()
         if hide_companion:
             self._on_native_close(self._notify_companion_hidden)
@@ -1223,6 +1252,8 @@ class DesktopShellController:
         if hwnd is not None and (w, h) != (old_w, old_h):
             self._bounds = [nx, ny, w, h]
             want_taskbar = not settings.companion_hide_taskbar
+            specs = list(self._hit_region_specs)
+            bounds_size = (w, h)
 
             def resize_win32() -> None:
                 self._sync_win32_hit_region_on_ui(native, clear=True)
@@ -1234,7 +1265,7 @@ class DesktopShellController:
                 except Exception:
                     logger.debug("Could not resize Win32 companion", exc_info=True)
                 finally:
-                    self._prepare_win32_companion_on_ui(native, want_taskbar)
+                    self._prepare_win32_companion_on_ui(native, want_taskbar, specs=specs, bounds_size=bounds_size)
                     self._notify_win32_position_changed_on_ui(native)
 
             _on_win32_main(native, resize_win32)

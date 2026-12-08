@@ -2414,3 +2414,59 @@ def test_windows_pet_animation_effect_hints():
     assert "this.reducedMotionActive = reducedMotion.matches;" in companion_js
     assert ".motion-hint" in companion_css
     assert "#ff0000" not in companion_css.lower()
+
+
+def test_winforms_show_companion_does_not_deadlock_with_ui_thread(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import core.desktop_shell as shell_mod
+
+    monkeypatch.setattr(shell_mod, "is_windows", lambda: True)
+    monkeypatch.setattr(shell_mod, "is_macos", lambda: False)
+    fake_user32 = SimpleNamespace(
+        SetWindowRgn=lambda hwnd, rgn, redraw: 1,
+        GetDpiForWindow=lambda hwnd: 96,
+    )
+    fake_gdi32 = SimpleNamespace(
+        CreateRectRgn=lambda *args: 301,
+        CombineRgn=lambda *args: 1,
+        DeleteObject=lambda *args: 1,
+    )
+    fake_dwmapi = SimpleNamespace(
+        DwmSetWindowAttribute=lambda *args: 0,
+        DwmExtendFrameIntoClientArea=lambda *args: 0,
+    )
+    monkeypatch.setattr(shell_mod, "_win32_user32", lambda: fake_user32)
+    monkeypatch.setattr(shell_mod, "_win32_gdi32", lambda: fake_gdi32)
+    monkeypatch.setattr(shell_mod, "_win32_dwmapi", lambda: fake_dwmapi)
+
+    controller, _, main_win, companion_win = make_shell(tmp_path)
+    companion_win.native = SimpleNamespace(
+        Handle=9001, InvokeRequired=False, scale_factor=1.0, ShowInTaskbar=True,
+        ClientSize=SimpleNamespace(Width=476, Height=524),
+    )
+
+    ui_done = threading.Event()
+    ui_error: list[BaseException] = []
+    original_show = companion_win.show
+
+    def blocking_show() -> None:
+        def ui_thread() -> None:
+            try:
+                controller._prepare_win32_companion_on_ui(companion_win.native, False)
+                assert controller.status()["companion_visible"] is True
+            except BaseException as exc:
+                ui_error.append(exc)
+            finally:
+                ui_done.set()
+
+        thread = threading.Thread(target=ui_thread, daemon=True)
+        thread.start()
+        assert ui_done.wait(timeout=2.0), "AB-BA deadlock detected between show_companion() and WinForms UI thread!"
+        thread.join(timeout=1.0)
+        original_show()
+
+    companion_win.show = blocking_show
+    result = controller.show_companion(hide_main=True)
+    assert result["ok"] is True
+    assert ui_error == []
+    assert main_win.hidden is True

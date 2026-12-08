@@ -714,7 +714,7 @@ async def update_config(request: Request, response: Response, patch: dict[str, A
 async def desktop_status(request: Request) -> dict[str, Any]:
     shell = getattr(request.app.state, "desktop_shell", None)
     if shell is not None:
-        return shell.status()
+        return await asyncio.to_thread(shell.status)
     return {"desktop_mode": False, "main_visible": True, "companion_visible": False, "expanded_mode": "collapsed"}
 
 

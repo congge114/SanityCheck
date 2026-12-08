@@ -246,3 +246,14 @@ def test_build_check_rejects_external_or_unpinned_companion_script(
     assert build_app.main(["--check"]) == 1
     failures = [line for line in capsys.readouterr().out.splitlines() if line.startswith("FAIL")]
     assert len(failures) == 1 and failures[0].startswith("FAIL static/companion.html")
+
+
+def test_windows_exe_config_enables_load_from_remote_sources() -> None:
+    from xml.etree import ElementTree
+
+    config_path = build_app.ROOT / "assets" / "SanityCheck.exe.config"
+    assert config_path.is_file()
+    root = ElementTree.parse(config_path).getroot()
+    remote = root.find("runtime/loadFromRemoteSources")
+    assert root.tag == "configuration"
+    assert remote is not None and remote.get("enabled") == "true"
