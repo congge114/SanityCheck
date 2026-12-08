@@ -109,12 +109,13 @@ def test_macos_apptranslocation_rejected_and_source_mode_supported(tmp_path: Pat
     main_py = tmp_path / "repo" / "main.py"
     main_py.parent.mkdir(parents=True)
     main_py.write_text("print('ok')\n", encoding="utf-8")
+    py_bin = tmp_path / "python3"
     source_mgr = AutoStartManager(
-        system="Darwin", executable="/usr/bin/python3", frozen=False, main_script=main_py, plist_path=plist_path,
+        system="Darwin", executable=py_bin, frozen=False, main_script=main_py, plist_path=plist_path,
     )
     assert source_mgr.set_enabled(True).enabled is True
     parsed = plistlib.loads(plist_path.read_bytes())
-    assert parsed["ProgramArguments"] == ["/usr/bin/python3", str(main_py)]
+    assert parsed["ProgramArguments"] == [str(py_bin), str(main_py)]
     assert parsed["WorkingDirectory"] == str(main_py.parent)
 
 
