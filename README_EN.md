@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.5.7-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.5.8-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>

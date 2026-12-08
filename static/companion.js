@@ -70,6 +70,40 @@
         const distances = edgeDistances(bounds, side, vSide, scale);
         return Object.keys(distances).reduce((nearest, edge) => distances[edge] < distances[nearest] ? edge : nearest);
     }
+
+    function buildSpeechBubblePath(width, height, side, vside, inset = 0) {
+        if (width < 80 || height < 60) return "";
+        const tailHeight = 13;
+        const bottom = height - tailHeight - inset;
+        const radius = Math.min(20, Math.floor((width - 2 * inset) / 4), Math.floor((bottom - inset) / 2));
+        const left = inset;
+        const top = inset;
+        const right = width - inset;
+        const rx = Math.max(inset + radius + 30, right - radius - 2);
+        const lx = Math.max(inset + radius + 6, rx - 28);
+        const tipX = Math.min(right - 7, rx + 11);
+        const tipY = height - inset;
+        const flipX = side === "left";
+        const flipY = vside === "top";
+        const point = (x, y) => [+(flipX ? width - x : x).toFixed(2), +(flipY ? height - y : y).toFixed(2)].join(" ");
+        const arc = (x, y) => `A ${radius} ${radius} 0 0 ${flipX === flipY ? 1 : 0} ${point(x, y)}`;
+        return [
+            `M ${point(left + radius, top)}`,
+            `L ${point(right - radius, top)}`,
+            arc(right, top + radius),
+            `L ${point(right, bottom - radius)}`,
+            arc(right - radius, bottom),
+            `L ${point(rx, bottom)}`,
+            `C ${point(rx + 1.5, bottom + 5)} ${point(tipX - 3, tipY - 3.5)} ${point(tipX, tipY - 1.5)}`,
+            `Q ${point(tipX + 1, tipY + .1)} ${point(tipX - 2.2, tipY - .4)}`,
+            `C ${point(lx + 18, tipY - 1.2)} ${point(lx + 9, bottom + .5)} ${point(lx, bottom)}`,
+            `L ${point(left + radius, bottom)}`,
+            arc(left, bottom - radius),
+            `L ${point(left, top + radius)}`,
+            arc(left + radius, top),
+            "Z",
+        ].join(" ");
+    }
     const petScales = { sm: .85, md: 1, lg: 1.18 };
     const cheerPoses = { codex: "codex_praise", gemini: "gemini_magic", claude: "claude_clawd_cheer" };
     const commonEfforts = ["low", "medium", "high", "xhigh"];
@@ -148,6 +182,7 @@
                 interactPose: null, interactSpeech: "", chatterLine: "", outgoingChatterLine: "", speechSeed: 0,
                 edgeState: "none", edgeSide: null, edgePeeking: false, walkFacing: null,
                 bubbleSide: "right", bubbleVSide: "bottom", lastActiveAt: Date.now(), waking: false,
+                bubbleBoxW: 0, bubbleBoxH: 0, bubblePathD: "", bubbleStrokeD: "", bubbleInnerD: "", bubbleClipPath: "",
 
                 init() {
                     // These callbacks must use Alpine's reactive proxy.
@@ -201,6 +236,10 @@
                         this.clearPat();
                     });
                     this.$watch("characterId", () => { this.interactIndex = 0; });
+                    this.$watch("bubbleSide", () => this.queueHitRects());
+                    this.$watch("bubbleVSide", () => this.queueHitRects());
+                    this.$watch("mode", () => this.queueHitRects());
+                    this.$watch("panelView", () => this.queueHitRects());
                     this.$watch("busy", (busy) => {
                         if (!busy) this.setRunPhase("idle");
                         this.interactPose = null;
@@ -220,7 +259,13 @@
                             if (animationsPaused) animator.pause?.();
                             this.syncAnimator();
                         }
-                        if (window.ResizeObserver) hitObserver = new window.ResizeObserver(() => this.syncHitRects());
+                        if (window.ResizeObserver) {
+                            hitObserver = new window.ResizeObserver(() => {
+                                this.syncBubbleGeometry();
+                                this.syncHitRects();
+                            });
+                        }
+                        this.syncBubbleGeometry();
                         this.syncHitRects();
                     });
                     this.syncWindowSize();
@@ -456,8 +501,9 @@
                 },
                 syncAnimationVisibility() {
                     if (stopped) return;
-                    if (this.mode !== "pet" || document.hidden || (this.desktopMode && !this.companionVisible)) {
-                        this.pauseAnimations();
+                    const shouldResetEdge = this.mode !== "pet" || (this.desktopMode && !this.companionVisible);
+                    if (shouldResetEdge || document.hidden) {
+                        this.pauseAnimations({ resetEdge: shouldResetEdge });
                     } else this.resumeAnimations();
                 },
                 pauseIdleForDrag() {
@@ -467,8 +513,16 @@
                     this.speaking = false;
                     this.clearPat();
                 },
-                pauseAnimations() {
-                    if (animationsPaused) return;
+                pauseAnimations({ resetEdge = true } = {}) {
+                    const keepEdgeCling = !resetEdge && this.edgeState === "clinging" && Boolean(this.edgeSide);
+                    if (animationsPaused) {
+                        if (resetEdge && this.edgeState !== "none") {
+                            this.edgeState = "none";
+                            this.edgeSide = this.walkFacing = null;
+                            this.edgePeeking = this.waking = false;
+                        }
+                        return;
+                    }
                     animationsPaused = true;
                     this.pauseIdleForDrag();
                     for (const timer of [patComboTimer, edgeTimer, peekTimer, peekEndTimer, runChatterTimer]) clearTimeout(timer);
@@ -481,27 +535,51 @@
                     cancelAnimationFrame(walkFrame);
                     cancelAnimationFrame(wakeFrame);
                     resolveWakeFrame?.();
-                    this.edgeState = "none";
-                    this.edgeSide = this.walkFacing = null;
-                    this.edgePeeking = this.waking = false;
+                    if (keepEdgeCling) {
+                        this.walkFacing = null;
+                        this.edgePeeking = this.waking = false;
+                    } else {
+                        this.edgeState = "none";
+                        this.edgeSide = this.walkFacing = null;
+                        this.edgePeeking = this.waking = false;
+                    }
                     animator?.pause?.();
                 },
                 resumeAnimations() {
                     if (!animationsPaused) return;
                     animationsPaused = false;
                     this.syncAnimator();
-                    this.scheduleIdleAction();
                     this.scheduleRunPose();
                     if (this.busy && this.runCaseContext) this.scheduleRunChatter();
-                    this.touchActivity();
+                    if (this.edgeState === "clinging" && this.edgeSide) {
+                        this.schedulePeek();
+                    } else {
+                        this.scheduleIdleAction();
+                        this.touchActivity();
+                    }
                 },
                 queueHitRects() {
                     if (stopped || hitQueued) return;
                     hitQueued = true;
                     this.$nextTick(() => {
                         hitQueued = false;
+                        this.syncBubbleGeometry();
                         this.syncHitRects();
                     });
+                },
+                syncBubbleGeometry() {
+                    if (stopped || this.mode !== "pet" || !this.$root) return;
+                    const panel = this.$root.querySelector?.(".panel");
+                    const width = panel?.offsetWidth || 0;
+                    const height = panel?.offsetHeight || 0;
+                    if (!width || !height) return;
+                    const { bubbleSide, bubbleVSide } = this;
+                    this.bubbleBoxW = width;
+                    this.bubbleBoxH = height;
+                    this.bubblePathD = buildSpeechBubblePath(width, height, bubbleSide, bubbleVSide);
+                    this.bubbleStrokeD = buildSpeechBubblePath(width, height, bubbleSide, bubbleVSide, .625);
+                    this.bubbleInnerD = buildSpeechBubblePath(width, height, bubbleSide, bubbleVSide, 1.5);
+                    this.bubbleClipPath = this.bubblePathD ? `path("${this.bubblePathD}")` : "";
                 },
                 async syncHitRects() {
                     if (stopped || quitting || !this.$root) return;
@@ -994,6 +1072,7 @@
                         this.interactSpeech = "";
                     }
                     this.panelActivity();
+                    this.queueHitRects();
                     this.syncWindowSize();
                 },
                 collapse(restoreFocus = false, reason = "manual") {

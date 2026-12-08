@@ -2470,3 +2470,91 @@ def test_winforms_show_companion_does_not_deadlock_with_ui_thread(tmp_path: Path
     assert result["ok"] is True
     assert ui_error == []
     assert main_win.hidden is True
+
+
+def test_macos_hide_companion_keeps_dock_hidden_when_tray_active(tmp_path: Path, monkeypatch) -> None:
+    import core.desktop_shell as shell_mod
+
+    monkeypatch.setattr(shell_mod, "is_macos", lambda: True)
+    monkeypatch.setattr(shell_mod, "is_windows", lambda: False)
+    controller, _, _, _ = make_shell(tmp_path)
+    dock_calls: list[bool] = []
+    monkeypatch.setattr(
+        controller, "_sync_macos_dock_visibility",
+        lambda *, hide_dock, activate_main=False: dock_calls.append(hide_dock),
+    )
+    monkeypatch.setattr(controller, "_refresh_tray", lambda settings=None: None)
+    controller._tray_icon = object()
+    controller.show_companion(hide_main=True)
+    dock_calls.clear()
+
+    hidden = controller.hide_companion()
+    assert hidden["ok"] is True
+    assert hidden["companion_visible"] is False
+    assert dock_calls[-1] is True
+
+
+def test_space_switch_preserves_edge_cling_and_unified_bubble_markup() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    companion_html = (ROOT / "static" / "companion.html").read_text(encoding="utf-8")
+    companion_css = (ROOT / "static" / "companion.css").read_text(encoding="utf-8")
+    assert "bubble-surface" in companion_html
+    assert "bubble-frame" in companion_html
+    assert "has-unified-shape" in companion_html
+    assert "speech-tail" not in companion_html
+    assert "speech-tail" not in companion_css
+    assert "#ff0000" not in companion_css.casefold()
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not available")
+    script = f"""
+const fs = require("fs");
+const vm = require("vm");
+let registered = null;
+const doc = {{ hidden: false, listeners: {{}}, addEventListener(e, fn) {{ this.listeners[e] = fn; }}, removeEventListener() {{}}, body: {{ classList: {{ toggle() {{}} }}, style: {{ setProperty() {{}} }} }}, documentElement: {{ dataset: {{}}, toggleAttribute() {{}} }} }};
+const win = {{
+  innerWidth: 1200, innerHeight: 800,
+  addEventListener() {{}}, removeEventListener() {{}},
+  matchMedia: () => ({{ matches: false, addEventListener() {{}}, removeEventListener() {{}} }}),
+  SanityPetArt: {{
+    PET_CHARACTERS: {{ codex: {{ id: "codex", name: "Codex", accent: "#5b8def", interactActions: [{{ id: "pat", icon: "x", label: "x" }}] }} }},
+    petId: (id) => id || "codex",
+    getPoseMotion: () => "idle",
+  }},
+}};
+const ctx = vm.createContext({{
+  window: win, globalThis: win, document: doc, location: {{ href: "http://127.0.0.1/", protocol: "http:" }},
+  matchMedia: win.matchMedia,
+  Alpine: {{ data(name, factory) {{ if (name === "sanityCompanion") registered = factory; }} }},
+  setTimeout, clearTimeout, setInterval, clearInterval,
+  requestAnimationFrame: () => 1, cancelAnimationFrame() {{}},
+  URL, CustomEvent: class {{}}, console,
+}});
+vm.runInContext(fs.readFileSync({json.dumps(str(ROOT / "static" / "companion.js"))}, "utf8"), ctx);
+doc.listeners["alpine:init"]?.();
+const vmObj = registered();
+vmObj.config = {{ companion_mode: "pet", pet_character: "codex", pet_edge_cling_enabled: true }};
+vmObj.desktopMode = true;
+vmObj.companionVisible = true;
+vmObj.edgeState = "clinging";
+vmObj.edgeSide = "right";
+doc.hidden = true;
+vmObj.syncAnimationVisibility();
+const duringHidden = {{ edgeState: vmObj.edgeState, edgeSide: vmObj.edgeSide }};
+doc.hidden = false;
+vmObj.syncAnimationVisibility();
+const afterReturn = {{ edgeState: vmObj.edgeState, edgeSide: vmObj.edgeSide }};
+vmObj.companionVisible = false;
+vmObj.syncAnimationVisibility();
+const afterTrayHide = {{ edgeState: vmObj.edgeState, edgeSide: vmObj.edgeSide }};
+console.log(JSON.stringify({{ duringHidden, afterReturn, afterTrayHide }}));
+"""
+    proc = subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
+    result = json.loads(proc.stdout.strip())
+    assert result["duringHidden"] == {"edgeState": "clinging", "edgeSide": "right"}
+    assert result["afterReturn"] == {"edgeState": "clinging", "edgeSide": "right"}
+    assert result["afterTrayHide"] == {"edgeState": "none", "edgeSide": None}

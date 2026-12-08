@@ -791,6 +791,8 @@ class DesktopShellController:
             return
 
         def apply() -> None:
+            if self._quitting:
+                return
             try:
                 import AppKit
                 from webview.platforms.cocoa import BrowserView
@@ -834,8 +836,10 @@ class DesktopShellController:
         if is_macos():
             with self._lock:
                 hide_dock = bool(
-                    current.companion_hide_taskbar and self._companion_visible
-                    and self._main_hidden and not self._quitting
+                    current.companion_hide_taskbar
+                    and self._main_hidden
+                    and not self._quitting
+                    and (self._companion_visible or self._tray_icon is not None)
                 )
             self._sync_macos_dock_visibility(hide_dock=hide_dock, activate_main=activate_main)
         elif is_windows():
@@ -1436,6 +1440,8 @@ class DesktopShellController:
         try:
             import AppKit
 
+            if self._quitting:
+                _safe_call(AppKit.NSApp, "stop_", None)
             event = AppKit.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
                 AppKit.NSEventTypeApplicationDefined, AppKit.NSMakePoint(0, 0), 0, 0, 0, None, 0, 0, 0,
             )

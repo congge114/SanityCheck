@@ -178,7 +178,10 @@ def main(argv: list[str] | None = None) -> None:
             _serve_desktop(listener, args.host, webview)
         else:
             _set_windows_loop_policy()
-            asyncio.run(_serve(listener, args.host, args.mode == "browser"))
+            try:
+                asyncio.run(_serve(listener, args.host, args.mode == "browser"))
+            except KeyboardInterrupt:
+                pass
 
 
 def _has_stuck_pywebview_bridge_threads() -> bool:

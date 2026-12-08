@@ -394,7 +394,7 @@
                     <b x-text="updateBusy ? updateStageText : ('发现新版本 v' + (updateState?.latest_version || ''))"></b>
                 </span>
                 <span class="mono update-bar-ver" x-show="!updateBusy && updateState?.current_version"
-                      x-text="'当前 v' + updateState.current_version"></span>
+                      x-text="'当前 v' + (updateState?.current_version || '')"></span>
                 <span class="update-bar-reason" x-show="!updateBusy && !updateState?.can_self_update && updateState?.self_update_reason"
                       x-text="updateState?.self_update_reason"></span>
                 <div class="update-progress-wrap" x-show="updateBusy">

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import logging
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -8,10 +10,12 @@ from typing import Any, Literal
 from unicodedata import category
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from core.models import AgentId
 from core.paths import get_settings_path
+
+logger = logging.getLogger(__name__)
 
 
 JudgeProvider = Literal[
@@ -104,11 +108,35 @@ class ConfigManager:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path if path is not None else get_settings_path()
 
+    def _backup_corrupt_file(self) -> Path | None:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        for idx in range(100):
+            suffix = f".corrupt.{stamp}" if idx == 0 else f".corrupt.{stamp}.{idx}"
+            candidate = self.path.with_name(self.path.name + suffix)
+            if not candidate.exists():
+                try:
+                    os.replace(self.path, candidate)
+                    return candidate
+                except OSError:
+                    return None
+        return None
+
     def load(self) -> AppSettings:
-        try:
-            return AppSettings.model_validate_json(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return AppSettings()
+        with self._lock:
+            try:
+                raw = self.path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return AppSettings()
+            except UnicodeDecodeError as exc:
+                backup = self._backup_corrupt_file()
+                logger.warning("Corrupt settings file %s backed up to %s (%s); using defaults", self.path, backup, exc)
+                return AppSettings()
+            try:
+                return AppSettings.model_validate_json(raw)
+            except (ValidationError, ValueError) as exc:
+                backup = self._backup_corrupt_file()
+                logger.warning("Invalid settings file %s backed up to %s (%s); using defaults", self.path, backup, exc)
+                return AppSettings()
 
     def save(self, settings: AppSettings) -> AppSettings:
         with self._lock:

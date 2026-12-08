@@ -9,7 +9,7 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.5.7`）
+  - 主分支：`main`（最新 Tag：`v3.5.8`）
 - **验证基线**：
   - `pytest -q`：**849 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
@@ -61,6 +61,15 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.8` — 2026-12-09（一体式桌宠气泡窗、切桌面保留扒边状态、损坏配置自动备份恢复与 QA 加固）
+- **损坏 `settings.json` 自动备份与默认恢复**（`core/config.py`、`tests/test_api_ws.py`）：`ConfigManager.load()` 在锁内捕获截断或非法 JSON/编码异常，自动将原文件备份为 `settings.json.corrupt.<时间戳>` 并平滑回退默认配置，不再阻断设置读写与诊断启动。
+- **一体式桌宠气泡窗与切桌面状态修复**（`static/companion.html`、`static/companion.css`、`static/companion.js`、`core/desktop_shell.py`、`tests/test_companion.py`）：
+  - 升级为单路径连续毛玻璃气泡与弯曲尾巴（零接缝、无滚轮、随角色动态配色、双行规整页脚、Windows 透明 WebView2 毛玻璃可读性优化），修复 `:style` 覆盖 `x-show` 导致首屏误显与 `390px` 窄视口裁切问题。
+  - 修复切换 macOS 空间 / Windows 虚拟桌面时 `document.hidden` 清空扒边状态导致桌宠弹回，以及 macOS 隐藏到托盘时 Dock 图标复现；强化 macOS 退出路径的 `_quitting` 守卫与 `NSApp.stop_(None)`。
+- **细节与中断退出修复**（`static/index.html`、`main.py`）：修复仪表盘初始 `updateState = null` 时读取 `current_version` 的 Alpine 报错；`--no-browser` 模式优雅捕获 `KeyboardInterrupt` 并返回退出码 `0`。
+
+---
 
 ### `v3.5.7` — 2026-12-08（修复 Windows WinForms UI 线程 AB-BA 死锁与浏览器下载 Mark of the Web 运行时加载）
 - **修复 Windows WinForms UI 线程 AB-BA 死锁**（`core/desktop_shell.py`、`api/routes.py`、`tests/test_companion.py`）：
