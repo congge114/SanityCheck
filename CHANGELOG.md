@@ -9,10 +9,10 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.5.5`）
+  - 主分支：`main`（最新 Tag：`v3.5.6`）
 - **验证基线**：
   - `pytest -q`：**847 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
-  - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
+  - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
   - 依赖完整的 Python 路径：`/Library/Frameworks/Python.framework/Versions/3.15/bin/python3`（系统默认 `python3` 未装 `fastapi` / `pywebview` / `PyInstaller`）
@@ -61,6 +61,17 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.6` — 2026-12-08（Gemini 酱全套 18 张立绘统一画风重构、新增纯闭眼 `blink.webp` 与上下边缘零抽搐眨眼修复）
+- **Gemini 酱全套 18 张立绘统一画风与头身比重构**（`static/pets/gemini/*.webp`、`static/pet-art.js`、`tests/test_companion.py`、`README.md`、`README_EN.md`）：
+  - 以还原原版 CrossPet 柔光厚涂与星芒高领风格、对齐 Codex 酱 / Claude 酱 ~2.0 头身比为统一基准，重绘 Gemini 全部 17 张立绘（`idle / full / chat / pat / pass / thinking / running / hum / stretch / yawn / error / degraded / dragging / edge_left / edge_left_peek / edge_right / edge_right_peek`），彻底消除原版不同动作间头身比、衣领与随机头冠割裂的问题。
+  - 新增像素级对齐 `idle.webp` 身体与轮廓的专用纯闭眼贴图 `static/pets/gemini/blink.webp`（全仓透明底 Retina WebP 升级为 **54 张**，全像素 `384×384` RGBA 零 `#FF0000`），为 Gemini 开启 `hasBlink: true` / `blinkPose: "blink"` 并按新立绘校准 `mouth` / `degradedMouth` 坐标。
+- **修复桌宠上下边缘隐藏时眨眼抽搐与轮廓微闪**（`static/pet-animator.js`、`tests/test_companion.py`）：
+  - 移除用非对齐全身姿势充当眨眼帧的逻辑，仅为拥有专用闭眼贴图的角色（现覆盖 Codex / Gemini / Claude 全部三角色）排程与触发眨眼；将 `scheduleNextBlink()` 移至状态写入后确保角色切换立即同步。
+  - 将眨眼绘制由二次 `source-over` 叠画改为先通过 `mixSprites()` 混合后再单次 `drawDeformedSprite()` 绘制，消除上下边缘隐藏（`edge_top` / `edge_bottom`）眨眼时的身体轮廓微闪与抽搐。
+- **测试验证**：`tests/test_companion.py` **46 passed**、`scripts/build_app.py --check` **11/11 PASS**、`node --check` 4 份 JS **OK**，54 张 WebP 全像素尺寸与零 `#FF0000` 审计通过。
+
+---
 
 ### `v3.5.5` — 2026-12-08（Windows 端启用桌宠「系统动画效果」实时检测与中英文 README 提示）
 - **Windows 端启用桌宠实时提示（仅 Windows 显示）**（`static/index.html`、`static/app.js`、`static/companion.html`、`static/companion.js`、`static/companion.css`、`tests/test_companion.py`）：

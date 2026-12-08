@@ -967,7 +967,7 @@ const assert = require('node:assert/strict');
 global.window = {};
 const pet = require('./static/pet-art.js');
 assert.equal(window.SanityPetArt, pet);
-const characters = {codex: [46, 43.5, true], gemini: [56.5, 44.5, false], claude: [45.5, 40.5, true]};
+const characters = {codex: [46, 43.5, true], gemini: [45.8, 51.0, true], claude: [45.5, 40.5, true]};
 const motions = {
     idle: 'bob', chat: 'listen', running: 'rock', thinking: 'bob', dragging: 'float',
     full: 'proud', pass: 'jump-twice', degraded: 'derp', error: 'shake',
@@ -1092,8 +1092,8 @@ def test_pet_webp_assets_are_served_and_transparency_key_safe(client, tmp_path) 
         "stretch", "yawn", "hum", "pat", "edge_left", "edge_left_peek", "edge_right", "edge_right_peek",
     )
     expected = {root / pet / f"{pose}.webp" for pet in ids for pose in poses}
-    expected.update(root / pet / "blink.webp" for pet in ("codex", "claude"))
-    assert len(expected) == 53
+    expected.update(root / pet / "blink.webp" for pet in ("codex", "gemini", "claude"))
+    assert len(expected) == 54
     assert {path for pet in ids for path in (root / pet).glob("*.webp")} == expected
 
     license_file = root / "LICENSE.md"
@@ -1216,7 +1216,7 @@ const api = require('./static/pet-animator.js');
     const canvas = {clientWidth: 176, clientHeight: 178, ownerDocument: {createElement: offscreen}, getContext: () => ctx};
     const animator = new api.PetCanvasAnimator(canvas, {active: false, characterId: 'codex'});
     await Promise.all(['codex', 'claude', 'gemini'].map(api.preloadCharacter));
-    assert.equal(loaded.size, 53);
+    assert.equal(loaded.size, 54);
     animator.draw();
     assert.equal(canvas.width, 440);
     assert.equal(canvas.height, 445);
@@ -1341,9 +1341,17 @@ const api = require('./static/pet-animator.js');
         for (let i = 0; i < count; i++) pet.advance(dt);
     };
     for (const [characterId, blinkPose, clickPose, peak] of [
-        ['codex', 'blink', 'chat', 1], ['gemini', 'pat', 'full', .85], ['claude', 'blink', 'chat', 1],
+        ['codex', 'blink', 'chat', 1], ['gemini', 'blink', 'full', 1], ['claude', 'blink', 'chat', 1],
     ]) {
         pet.setState({characterId, pose: 'idle'});
+        const nextBlinkInSec = pet.getDiagnostics().nextBlinkInSec;
+        if (blinkPose) {
+            assert.ok(nextBlinkInSec >= 4 && nextBlinkInSec <= 8);
+        } else {
+            assert.equal(nextBlinkInSec, null);
+            assert.equal(pet.blinkAt, Infinity);
+            assert.equal(pet.blinkDouble, false);
+        }
         step(300);
         const idleDraw = () => {
             calls.length = 0;
@@ -1357,31 +1365,63 @@ const api = require('./static/pet-animator.js');
         assert.ok(Math.abs(pet.rig.scaleY.value - 1) < 1e-9);
         assert.deepEqual([pet.getDiagnostics().blinkPose, pet.getDiagnostics().clickPose], [blinkPose, clickPose]);
 
-        const random = Math.random;
-        try {
-            Math.random = () => 0;
-            pet.scheduleNextBlink();
-            assert.ok(Math.abs(pet.getDiagnostics().nextBlinkInSec - api.BLINK_MIN_SECONDS) < 1e-9);
-            assert.equal(pet.blinkDouble, true);
-            Math.random = () => .99;
-            pet.scheduleNextBlink();
-            assert.ok(Math.abs(pet.getDiagnostics().nextBlinkInSec - 7.96) < 1e-9);
-            pet.time = pet.blinkAt + .02;
-            assert.ok(Math.abs(pet.blinkAlpha() - peak / 2) < 1e-9);
-            pet.time = pet.blinkAt + .10;
-            assert.equal(pet.blinkAlpha(), peak);
-            calls.length = 0;
-            pet.draw();
-            assert.ok(calls.some(([image]) => image.url?.endsWith('/' + blinkPose + '.webp')));
-            pet.time = pet.blinkAt + .175;
-            assert.ok(Math.abs(pet.blinkAlpha() - peak / 2) < 1e-9);
-            pet.time = pet.blinkAt + api.BLINK_DURATION_SECONDS + .001;
-            assert.equal(pet.blinkAlpha(), 0);
-            assert.ok(pet.getDiagnostics().nextBlinkInSec >= 4);
-        } finally {
-            Math.random = random;
+        if (blinkPose) {
+            const deformedSprite = () => {
+                calls.length = 0;
+                pet.draw();
+                const deformedDraws = calls.filter((args) => args.length === 9);
+                assert.equal(deformedDraws.length, 1);
+                return deformedDraws[0][0];
+            };
+            const assertBlinkDraws = () => {
+                pet.time = pet.blinkAt + .02;
+                assert.ok(Math.abs(pet.blinkAlpha() - peak / 2) < 1e-9);
+                assert.equal(deformedSprite(), pet.blendCanvas);
+                pet.time = pet.blinkAt + .10;
+                assert.equal(pet.blinkAlpha(), peak);
+                assert.ok(deformedSprite().url?.endsWith('/' + blinkPose + '.webp'));
+            };
+            const random = Math.random;
+            try {
+                Math.random = () => 0;
+                pet.scheduleNextBlink();
+                assert.ok(Math.abs(pet.getDiagnostics().nextBlinkInSec - api.BLINK_MIN_SECONDS) < 1e-9);
+                assert.equal(pet.blinkDouble, true);
+                Math.random = () => .99;
+                pet.scheduleNextBlink();
+                assert.ok(Math.abs(pet.getDiagnostics().nextBlinkInSec - 7.96) < 1e-9);
+                assertBlinkDraws();
+                pet.time = pet.blinkAt + .175;
+                assert.ok(Math.abs(pet.blinkAlpha() - peak / 2) < 1e-9);
+                pet.time = pet.blinkAt + api.BLINK_DURATION_SECONDS + .001;
+                assert.equal(pet.blinkAlpha(), 0);
+                assert.ok(pet.getDiagnostics().nextBlinkInSec >= 4);
+                for (const pose of ['edge_top', 'edge_bottom']) {
+                    pet.setState({pose});
+                    step(60);
+                    assertBlinkDraws();
+                }
+            } finally {
+                Math.random = random;
+            }
+        } else {
+            const assertNoBlink = () => {
+                assert.equal(pet.blinkAlpha(), 0);
+                calls.length = 0;
+                pet.draw();
+                assert.ok(calls.every(([image]) => !image.url?.endsWith('/pat.webp')));
+            };
+            for (const pose of ['idle', 'edge_top', 'edge_top_peek', 'edge_bottom', 'edge_bottom_peek']) {
+                pet.setState({pose});
+                step(60);
+                assertNoBlink();
+                step(1000);
+                assertNoBlink();
+            }
         }
 
+        pet.setState({pose: 'idle'});
+        step(60);
         pet.triggerClickFeedback();
         const feedback = pet.clickFeedback;
         assert.equal(feedback.duration, .26);
@@ -1450,7 +1490,7 @@ const api = require('./static/pet-animator.js');
     assert.equal(pet.getDiagnostics().dropReboundActive, false);
     assert.equal(pet.getDiagnostics().frameRunning, false);
     assert.equal(pet.blinkAlpha(), 0);
-    assert.equal(loaded.size, 53);
+    assert.equal(loaded.size, 54);
     pet.destroy();
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """

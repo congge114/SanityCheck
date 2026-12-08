@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.5.5-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.5.6-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
@@ -84,7 +84,7 @@ Evaluated locally by five deterministic validators by default; when the optional
 
 ### 7. Desktop Companion (Codex-chan / Gemini-chan / Claude-chan) & Apple HIG Liquid Glass UI
 - **Native Dual-Window Companion**: Closing the main window leaves an interactive anime desktop pet or translucent Liquid Glass floating pill on screen for instant one-click checks—built on a zero-flash fixed transparent frameless canvas with native 30Hz macOS click-through.
-- **60fps Elastic-Mesh Animator & Persona Idle Interactions**: Powered by 53 Retina WebP sprites (CC BY-NC-SA 4.0, see `static/pets/LICENSE.md`) and a 24-slice elastic deformation rig, featuring full-power fist sparkles, double-jump celebration, kawaii spiral-eyed (`@_@`) drooling degradation (with floor-slumped Codex & pink/gold heterochromia Gemini), 9 character-specific idle animations (including anti-gravity levitation, Nano Banana brush, and pixel Clawd companion), multi-line chatter pools, right-click Easter eggs, and configurable Edge-Cling wall-peeking timer.
+- **60fps Elastic-Mesh Animator & Persona Idle Interactions**: Powered by 54 Retina WebP sprites (CC BY-NC-SA 4.0, see `static/pets/LICENSE.md`) and a 24-slice elastic deformation rig, featuring full-power fist sparkles, double-jump celebration, kawaii spiral-eyed (`@_@`) drooling degradation (with floor-slumped Codex & pink/gold heterochromia Gemini), 9 character-specific idle animations (including anti-gravity levitation, Nano Banana brush, and pixel Clawd companion), multi-line chatter pools, right-click Easter eggs, and configurable Edge-Cling wall-peeking timer.
 - **Apple HIG Visual Hierarchy & 6-Tab Settings Center**: Unified Apple System Blue accent and WCAG AA contrast across dashboard, charts, and companion, with `⌘,` / `Ctrl+,` Settings Center, live 60fps companion preview stage, and full reduced-transparency / high-contrast / reduced-motion fallbacks.
 - **Windows Pet Animation Tip**: Pet animations respect OS accessibility preferences. If the desktop pet appears static (no 60fps elastic transitions, blinking, or rebound) on Windows 11, Windows **Animation effects** is likely turned off, causing Edge WebView2 to report `prefers-reduced-motion: reduce`. Enable **Windows Settings → Accessibility → Visual effects → Animation effects** to restore full animations immediately.
 - Chart.js 4.4.9 and Alpine.js 3.14.9 are vendored locally under `static/vendor/` with pinned SHA-384 hashes—**zero external CDN dependency**. Wrapped with `pywebview` (macOS WKWebView / Windows Edge WebView2), no console window, ~27 MB packaged bundle.

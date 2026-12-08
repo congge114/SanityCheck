@@ -129,8 +129,8 @@
         },
         gemini: {
             id: "gemini", name: "Gemini 酱", title: "多模态少女 · 魔术师", personality: "灵动花哨 · 反重力玩梗",
-            accent: "#7B5CD6", hasBlink: false, mouth: { x: 56.5, y: 44.5 },
-            blinkPose: "pat", clickPose: "full",
+            accent: "#7B5CD6", hasBlink: true, mouth: { x: 45.8, y: 51.0 }, degradedMouth: { x: 45.5, y: 51.5 },
+            blinkPose: "blink", clickPose: "full",
             derpEyes: {
                 skin: "#FDF1EB",
                 left: { x: 48.9, y: 41.7, rx: 4.7, ry: 4.2, tilt: -9, iris: "#D24491", ring: "#822057" },

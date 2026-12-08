@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/Version-v3.5.5-4F46E5"/>
+  <img alt="Release" src="https://img.shields.io/badge/Version-v3.5.6-4F46E5"/>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"/>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%2011-0f172a"/>
   <img alt="Desktop" src="https://img.shields.io/badge/Desktop-pywebview%20Native%20App-6366F1"/>
@@ -85,7 +85,7 @@
 
 ### 7. 二次元桌面伴侣（Codex 酱 / Gemini 酱 / Claude 酱）与 Apple HIG 液态玻璃界面
 - **原生双窗桌面伴侣模式**：关闭主窗口后自动驻留桌面桌宠或精简液态玻璃悬浮窗，单击 0ms 瞬开嘴边气泡快捷开测（支持切换软件 / 模型 / 档位与直达主面板），采用零白闪固定透明无边框画布与 macOS 原生 30Hz 点击穿透。
-- **60fps 弹性网格动画 × 三角色性格专属互动**：内置 53 张透明底 Retina WebP 立绘（CC BY-NC-SA 4.0，详见 `static/pets/LICENSE.md`）与 24 切片弹性形变引擎；支持满血握拳星芒、合格抛物线双跳、降智萌系螺旋眼 `@_@`（Codex 瘫坐地上 / Gemini 粉金异色螺旋瞳）与纤细水晶口水、9 套专属待机动画（总分总提纲 / 摸鱼注释 / 反重力漂浮 / Nano 香蕉画笔 / 一眼看图 / 抱 Clawd 发呆等）、多台词轮换气泡、右键互动彩蛋及可开关/调时的「闲置自动走墙趴边」。
+- **60fps 弹性网格动画 × 三角色性格专属互动**：内置 54 张透明底 Retina WebP 立绘（CC BY-NC-SA 4.0，详见 `static/pets/LICENSE.md`）与 24 切片弹性形变引擎；支持满血握拳星芒、合格抛物线双跳、降智萌系螺旋眼 `@_@`（Codex 瘫坐地上 / Gemini 粉金异色螺旋瞳）与纤细水晶口水、9 套专属待机动画（总分总提纲 / 摸鱼注释 / 反重力漂浮 / Nano 香蕉画笔 / 一眼看图 / 抱 Clawd 发呆等）、多台词轮换气泡、右键互动彩蛋及可开关/调时的「闲置自动走墙趴边」。
 - **Apple Design HIG 双层视觉与 6 分类设置中心**：统一 Apple System Blue 主强调色与 WCAG AA 对比度层级，保留柔透 Codex 花瓣背景水印与全应用无障碍降级；支持 `⌘,` / `Ctrl+,` 呼出 6 分类设置中心与 60fps 实时动作预览台。
 - **Windows 桌宠动画提示**：桌宠动效遵循系统无障碍设置；若在 Windows 11 启用桌宠后发现动作静止、无 60fps 弹性过渡或眨眼回弹，通常是系统关闭了「动画效果」导致 WebView2 触发了 `prefers-reduced-motion: reduce`。前往 **Windows 设置 → 辅助功能 → 视觉效果 → 开启「动画效果」** 即可立即恢复完整动效。
 - Chart.js 4.4.9 与 Alpine.js 3.14.9 本地内置于 `static/vendor/` 并锁定 SHA-384，**零外部 CDN、完全离线可用**；基于 `pywebview`（macOS WKWebView / Windows Edge WebView2）封装，无黑框、安装包仅 ~27 MB。
