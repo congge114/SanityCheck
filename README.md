@@ -87,6 +87,7 @@
 - **原生双窗桌面伴侣模式**：关闭主窗口后自动驻留桌面桌宠或精简液态玻璃悬浮窗，单击 0ms 瞬开嘴边气泡快捷开测（支持切换软件 / 模型 / 档位与直达主面板），采用零白闪固定透明无边框画布与 macOS 原生 30Hz 点击穿透。
 - **60fps 弹性网格动画 × 三角色性格专属互动**：内置 53 张透明底 Retina WebP 立绘（CC BY-NC-SA 4.0，详见 `static/pets/LICENSE.md`）与 24 切片弹性形变引擎；支持满血握拳星芒、合格抛物线双跳、降智萌系螺旋眼 `@_@`（Codex 瘫坐地上 / Gemini 粉金异色螺旋瞳）与纤细水晶口水、9 套专属待机动画（总分总提纲 / 摸鱼注释 / 反重力漂浮 / Nano 香蕉画笔 / 一眼看图 / 抱 Clawd 发呆等）、多台词轮换气泡、右键互动彩蛋及可开关/调时的「闲置自动走墙趴边」。
 - **Apple Design HIG 双层视觉与 6 分类设置中心**：统一 Apple System Blue 主强调色与 WCAG AA 对比度层级，保留柔透 Codex 花瓣背景水印与全应用无障碍降级；支持 `⌘,` / `Ctrl+,` 呼出 6 分类设置中心与 60fps 实时动作预览台。
+- **Windows 桌宠动画提示**：桌宠动效遵循系统无障碍设置；若在 Windows 11 启用桌宠后发现动作静止、无 60fps 弹性过渡或眨眼回弹，通常是系统关闭了「动画效果」导致 WebView2 触发了 `prefers-reduced-motion: reduce`。前往 **Windows 设置 → 辅助功能 → 视觉效果 → 开启「动画效果」** 即可立即恢复完整动效。
 - Chart.js 4.4.9 与 Alpine.js 3.14.9 本地内置于 `static/vendor/` 并锁定 SHA-384，**零外部 CDN、完全离线可用**；基于 `pywebview`（macOS WKWebView / Windows Edge WebView2）封装，无黑框、安装包仅 ~27 MB。
 
 ---
@@ -122,7 +123,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-> **Windows 端提示**：日常使用建议优先下载 **Releases** 中的正式版免安装包 `SanityCheck-Windows-x64.zip`。由于主要开发与验收环境为 macOS，**在 Windows 端运行非正式版（预发布版或 `main` 分支源码）时，如遇到环境依赖、路径、沙盒或系统版本差异导致的报错，建议直接使用 AI 编程助手（如 Codex CLI、Antigravity、Claude Code 等）结合报错信息协助定位与处理**。
+> **Windows 端提示**：日常使用建议优先下载 **Releases** 中的正式版免安装包 `SanityCheck-Windows-x64.zip`。若启用桌宠后发现立绘静止无过渡动画，请在 **Windows 设置 → 辅助功能 → 视觉效果** 中开启 **「动画效果」**（关闭该项会使 WebView2 触发 `prefers-reduced-motion: reduce` 并将桌宠降级为静态模式）。由于主要开发与验收环境为 macOS，**在 Windows 端运行非正式版（预发布版或 `main` 分支源码）时，如遇到环境依赖、路径、沙盒或系统版本差异导致的报错，建议直接使用 AI 编程助手（如 Codex CLI、Antigravity、Claude Code 等）结合报错信息协助定位与处理**。
 
 默认绑定 `http://127.0.0.1:18920`（占用自动顺延）并打开原生桌面窗口（若未安装 `pywebview` 则自动降级到默认浏览器），关闭窗口时优雅退出不留僵尸进程。
 

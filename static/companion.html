@@ -85,6 +85,10 @@
             </header>
 
             <p class="speech" x-show="mode === 'pet'" x-text="speechLine" aria-live="polite"></p>
+            <p class="motion-hint" role="status" aria-live="polite"
+               x-show="platform === 'windows' && mode === 'pet' && reducedMotionActive">
+                Windows 系统「动画效果」已关闭，桌宠暂为静态模式；前往「设置 → 辅助功能 → 视觉效果」开启即可恢复 60fps 动效。
+            </p>
 
             <section class="verdict" x-show="panelView === 'result' && lastVerdict" :data-result="lastVerdict?.mood">
                 <div class="verdict-metrics">

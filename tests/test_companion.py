@@ -2347,3 +2347,30 @@ component.loadInitialState = () => {};
 });
 """
     subprocess.run(["node", "-e", script], cwd=ROOT, check=True, timeout=15)
+
+
+def test_windows_pet_animation_effect_hints():
+    readme_zh = (ROOT / "README.md").read_text(encoding="utf-8")
+    readme_en = (ROOT / "README_EN.md").read_text(encoding="utf-8")
+    index_html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+    companion_html = (ROOT / "static" / "companion.html").read_text(encoding="utf-8")
+    companion_js = (ROOT / "static" / "companion.js").read_text(encoding="utf-8")
+    companion_css = (ROOT / "static" / "companion.css").read_text(encoding="utf-8")
+
+    assert "Windows 设置 → 辅助功能 → 视觉效果" in readme_zh
+    assert "prefers-reduced-motion: reduce" in readme_zh
+    assert "Settings → Accessibility → Visual effects → Animation effects" in readme_en
+    assert "prefers-reduced-motion: reduce" in readme_en
+
+    assert "companion-motion-note" in index_html
+    assert "isWindows && settingsDraft.companion_mode === 'pet'" in index_html
+    assert "Windows 设置 → 辅助功能 → 视觉效果" in index_html
+    assert "reducedMotionQuery" in app_js
+    assert "检测到 Windows 系统「动画效果」已关闭" in app_js
+
+    assert "platform === 'windows' && mode === 'pet' && reducedMotionActive" in companion_html
+    assert "reducedMotionActive: reducedMotion.matches" in companion_js
+    assert "this.reducedMotionActive = reducedMotion.matches;" in companion_js
+    assert ".motion-hint" in companion_css
+    assert "#ff0000" not in companion_css.lower()

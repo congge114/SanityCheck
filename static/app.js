@@ -370,7 +370,9 @@ window.sanityDashboard = function () {
     let themeEpoch = 0;
     let themeTouched = false;
     const colorSchemeQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    const reducedMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
     let onColorSchemeChange = null;
+    let onReducedMotionChange = null;
     let onDesktopReady = null;
     let settingsOriginal = null;
     let settingsAnimator = null;
@@ -384,6 +386,8 @@ window.sanityDashboard = function () {
         petPreviewMoods: PET_PREVIEW_MOODS, petSizeOptions: PET_SIZE_OPTIONS, petEdgeDelayOptions: PET_EDGE_DELAY_OPTIONS,
         settingsTab: "general", settingsOpen: false, settingsPetCanvasReady: false, petPreviewMood: "idle", petPreviewTick: 0, desktopMode: false,
         theme: readStoredTheme(), systemDark: Boolean(colorSchemeQuery?.matches),
+        isWindows: /win/i.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent || ""),
+        reducedMotion: Boolean(reducedMotionQuery?.matches),
         agent: "codex", historyAgent: "", agents: [], agentCatalogs: {}, clearApiKey: false,
         profiles: [], modelProfile: "auto", judgeOverride: null, clearJudgeKey: false, judgeTest: null, testingJudge: false,
         codexModels: [], detectedModel: null, detectedEffort: null, refreshingModels: false,
@@ -434,6 +438,14 @@ window.sanityDashboard = function () {
                 if (colorSchemeQuery.addEventListener) colorSchemeQuery.addEventListener("change", onColorSchemeChange);
                 else if (colorSchemeQuery.addListener) colorSchemeQuery.addListener(onColorSchemeChange);
             }
+            if (reducedMotionQuery) {
+                onReducedMotionChange = event => {
+                    this.reducedMotion = Boolean(event.matches);
+                    settingsAnimator?.setReducedMotion?.(this.reducedMotion);
+                };
+                if (reducedMotionQuery.addEventListener) reducedMotionQuery.addEventListener("change", onReducedMotionChange);
+                else if (reducedMotionQuery.addListener) reducedMotionQuery.addListener(onReducedMotionChange);
+            }
             this.$watch("sessionPoisoning", suspected => {
                 if (suspected) this.refreshAuthStatus();
             });
@@ -481,6 +493,10 @@ window.sanityDashboard = function () {
             if (colorSchemeQuery && onColorSchemeChange) {
                 if (colorSchemeQuery.removeEventListener) colorSchemeQuery.removeEventListener("change", onColorSchemeChange);
                 else if (colorSchemeQuery.removeListener) colorSchemeQuery.removeListener(onColorSchemeChange);
+            }
+            if (reducedMotionQuery && onReducedMotionChange) {
+                if (reducedMotionQuery.removeEventListener) reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
+                else if (reducedMotionQuery.removeListener) reducedMotionQuery.removeListener(onReducedMotionChange);
             }
             window.clearInterval(poll);
             window.clearTimeout(updateCheckTimer);
@@ -1222,6 +1238,9 @@ window.sanityDashboard = function () {
                     this.notify("已在新标签页打开伴侣预览（桌面 App 关闭主窗口自动驻留）");
                 }
                 if (result?.ok === false) throw new Error(result.reason || "桌面伴侣暂不可用");
+                if (this.isWindows && this.config.companion_mode === "pet" && this.reducedMotion) {
+                    this.notify("已切到桌宠：检测到 Windows 系统「动画效果」已关闭，桌宠暂为静态模式；可在 设置 → 辅助功能 → 视觉效果 开启以恢复动效", "warn");
+                }
             } catch (error) {
                 this.reportError(error, "无法切换桌面伴侣");
             }
@@ -1378,7 +1397,12 @@ window.sanityDashboard = function () {
                     this.modelChanged();
                 }
                 this.$refs.settingsDialog.close();
-                this.notify("设置已保存");
+                if (this.isWindows && this.config.companion_mode === "pet" && previous.companion_mode !== "pet"
+                        && this.reducedMotion && !options.summon) {
+                    this.notify("设置已保存：检测到 Windows 系统「动画效果」已关闭，桌宠将降级为静态模式；可在 设置 → 辅助功能 → 视觉效果 开启", "warn");
+                } else {
+                    this.notify("设置已保存");
+                }
                 if (options.summon && this.config.companion_mode !== "off") await this.summonCompanion();
                 if (refreshDiagnostics) await Promise.all([this.refreshHealth(), this.refreshModels(), this.refreshAgents()]);
             } catch (error) {

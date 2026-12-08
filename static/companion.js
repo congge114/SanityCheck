@@ -133,6 +133,7 @@
                 config: {}, view: "collapsed", panelView: "collapsed", panelClosing: false, desktopMode: false, companionVisible: false,
                 openMenu: null, menuIndex: 0, panelHovered: false,
                 platform: /win/i.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent) ? "windows" : "other",
+                reducedMotionActive: reducedMotion.matches,
                 agent: "codex", modelChoice: "", manualModel: "", currentModel: "", models: [],
                 vendors: [], detectedVendor: null, agentCapabilities: {}, loadingModels: true,
                 tier: "standard", effort: "high", effortTouched: false,
@@ -152,6 +153,7 @@
                     // These callbacks must use Alpine's reactive proxy.
                     systemTheme.addEventListener("change", this._themeListener = () => this.applyTheme());
                     reducedMotion.addEventListener("change", this._motionListener = () => {
+                        this.reducedMotionActive = reducedMotion.matches;
                         animator?.setReducedMotion?.(reducedMotion.matches);
                         this.scheduleIdleAction();
                         this.touchActivity();

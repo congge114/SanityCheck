@@ -1169,6 +1169,14 @@
                                 </div>
                             </fieldset>
 
+                            <div class="source-note companion-motion-note" role="status" aria-live="polite"
+                                 x-show="isWindows && settingsDraft.companion_mode === 'pet'">
+                                <strong x-text="reducedMotion ? '检测到 Windows 已关闭系统「动画效果」' : 'Windows 桌宠动画提示'"></strong>
+                                <span x-text="reducedMotion
+                                    ? '：当前 WebView2 处于减少动态效果模式，桌宠已降级为静态切图（无弹性过渡与眨眼）。请前往 Windows 设置 → 辅助功能 → 视觉效果 → 开启「动画效果」，即可立即恢复 60fps 完整动效。'
+                                    : '：桌宠 60fps 弹性过渡、眨眼与回弹遵循系统设置。若启用后看起来像静态贴图，请确认 Windows 设置 → 辅助功能 → 视觉效果 →「动画效果」已开启。'"></span>
+                            </div>
+
                             <div class="settings-group" x-show="settingsDraft.companion_mode === 'pet'">
                                 <h4 id="pet-picker-label">桌宠角色选择</h4>
                                 <div class="pet-picker-grid" role="group" aria-labelledby="pet-picker-label">
