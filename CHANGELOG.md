@@ -9,9 +9,9 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（当前版本 `v3.5.4`，最新已发布 Tag：`v3.5.3`）
+  - 主分支：`main`（最新 Tag：`v3.5.5`）
 - **验证基线**：
-  - `pytest -q`：**846 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**847 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -61,6 +61,16 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.5` — 2026-12-08（Windows 端启用桌宠「系统动画效果」实时检测与中英文 README 提示）
+- **Windows 端启用桌宠实时提示（仅 Windows 显示）**（`static/index.html`、`static/app.js`、`static/companion.html`、`static/companion.js`、`static/companion.css`、`tests/test_companion.py`）：
+  - 主面板与桌宠端实时监听 `prefers-reduced-motion: reduce`（对应 Windows 系统「设置 → 辅助功能 → 视觉效果 → 动画效果」开关，WebView2 关闭该项时会将桌宠降级为静态切图）。
+  - 在「设置 → 桌宠与悬浮窗」选择「二次元桌宠」时展示 Windows 专属提示条（检测到系统已关闭「动画效果」时自动切换为高亮告警与一键指引）；呼出桌宠或保存切到桌宠模式时若系统动画关闭同步弹出 Toast 提醒；桌宠快捷面板内同步显示可随系统设置实时自动消失的精简提示条。
+- **中英文 README 说明补充**（`README.md`、`README_EN.md`）：
+  - 在「二次元桌面伴侣」与「Windows 端提示」中补充开启 Windows 系统「动画效果」以恢复 60fps 弹性过渡、眨眼与回弹动效的说明。
+- **测试验证**：本机 macOS 全量 `pytest -q` **847 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**，`node --check` 4 份 JS **OK**。
+
+---
 
 ### `v3.5.4` — 2026-12-08（桌宠/悬浮窗面板误收起与 Windows 悬浮窗白边修复、历史对比语义与筛选一致性修复、隐藏托盘/实色表面与三角色桌宠动效升级）
 - **修复桌宠/悬浮窗快捷面板点设置误收起与档位未生效**（`static/companion.html`、`static/companion.css`、`static/companion.js`、`core/desktop_shell.py`、`tests/test_companion.py`）：
