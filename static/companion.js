@@ -12,7 +12,7 @@
     ];
     const BAND_LABELS = { fast: "轻量", balanced: "均衡", flagship: "旗舰", apex: "顶配" };
     const IDLE_TO_EDGE_MS = 35000;
-    const DEGRADED_RECOVERY_MS = 60000;
+    const VERDICT_RECOVERY_MS = 60000;
     const WALK_SPEED_PX_PER_SEC = 210;
     const randomDelay = (min, max) => min + Math.random() * (max - min);
     const nearestSide = ({ x, width, screen_width }) => x + width / 2 < screen_width / 2 ? "left" : "right";
@@ -105,7 +105,7 @@
         Alpine.data("sanityCompanion", () => {
             let socket, reconnectTimer, clock, speakTimer, quitTimer, dragFrame;
             let idleActionTimer, runPoseTimer, patHoverTimer, patTimer, chatterTimer, interactTimer;
-            let panelCloseTimer, runChatterTimer, patComboTimer, degradedResetTimer;
+            let panelCloseTimer, runChatterTimer, patComboTimer, verdictResetTimer;
             let edgeTimer, peekTimer, peekEndTimer, autoCollapseTimer, blurTimer, walkFrame, wakeFrame, resolveWakeFrame;
             let walkEpoch = 0, lastClickAt = -Infinity, lastIdlePick = null;
             let animator, hitObserver, hitRoot, lastHitRects;
@@ -235,7 +235,7 @@
                     for (const timer of [reconnectTimer, speakTimer, quitTimer, idleActionTimer,
                         patHoverTimer, patTimer, chatterTimer, interactTimer, edgeTimer, peekTimer, peekEndTimer,
                         autoCollapseTimer, blurTimer, panelCloseTimer, runChatterTimer, patComboTimer,
-                        degradedResetTimer]) clearTimeout(timer);
+                        verdictResetTimer]) clearTimeout(timer);
                     clearInterval(clock);
                     clearInterval(runPoseTimer);
                     for (const frame of [dragFrame, walkFrame, wakeFrame]) cancelAnimationFrame(frame);
@@ -420,6 +420,7 @@
                 },
                 triggerSignatureInteract() {
                     if (stopped || this.mode !== "pet") return;
+                    if (this.lastVerdict && !this.busy) this.acknowledgeVerdict();
                     if (this.edgeState !== "none") this.leaveEdgeCling();
                     this.touchActivity();
                     const kind = this.busy ? "running_wait" : "interact";
@@ -589,28 +590,28 @@
                     clearTimeout(patTimer);
                     this.patting = false;
                 },
-                clearDegradedResetTimer() {
-                    clearTimeout(degradedResetTimer);
-                    degradedResetTimer = null;
+                clearVerdictResetTimer() {
+                    clearTimeout(verdictResetTimer);
+                    verdictResetTimer = null;
                 },
-                acknowledgeDegradedVerdict() {
-                    if (stopped || degradedResetTimer != null || this.lastVerdict?.mood !== "degraded") return;
+                acknowledgeVerdict() {
+                    if (stopped || verdictResetTimer != null || !this.lastVerdict || this.busy) return;
                     const reaction = this.reaction;
-                    degradedResetTimer = setTimeout(() => {
-                        degradedResetTimer = null;
-                        if (stopped || this.reaction !== reaction || this.busy || this.lastVerdict?.mood !== "degraded") return;
+                    verdictResetTimer = setTimeout(() => {
+                        verdictResetTimer = null;
+                        if (stopped || this.reaction !== reaction || this.busy || !this.lastVerdict) return;
                         this.lastVerdict = null;
                         this.lastTitle = "";
                         if (this.view === "result") this.collapse();
-                    }, DEGRADED_RECOVERY_MS);
+                    }, VERDICT_RECOVERY_MS);
                 },
                 onPanelPointerDown() {
-                    if (this.view === "result") this.acknowledgeDegradedVerdict();
+                    if (this.view === "result" || (this.lastVerdict && !this.busy)) this.acknowledgeVerdict();
                     this.panelActivity();
                 },
                 backdropPointerDown(event) {
                     if (this.view !== "collapsed" && !event.target.closest(".panel, .pet-stage, .floating-pill")) {
-                        if (this.view === "result") this.acknowledgeDegradedVerdict();
+                        if (this.view === "result") this.acknowledgeVerdict();
                         this.collapse();
                     }
                 },
@@ -628,7 +629,7 @@
                     const now = Date.now();
                     if (this.view !== "collapsed" && !this.dragging &&
                         now >= selectGuardUntil && now - verdictOpenedAt >= 500) {
-                        if (this.view === "result") this.acknowledgeDegradedVerdict();
+                        if (this.view === "result") this.acknowledgeVerdict();
                         this.collapse();
                     }
                 },
@@ -821,9 +822,12 @@
                 toggleBubble() {
                     if (this.edgeState !== "none" || this.waking) return this.leaveEdgeCling({ openBubble: true });
                     if (this.view !== "collapsed") {
-                        if (this.view === "result") this.acknowledgeDegradedVerdict();
+                        if (this.view === "result" || (this.lastVerdict && !this.busy)) this.acknowledgeVerdict();
                         this.collapse();
-                    } else this.setView(this.lastVerdict && !this.busy ? "result" : "chat");
+                    } else if (this.lastVerdict && !this.busy) {
+                        this.acknowledgeVerdict();
+                        this.setView("result");
+                    } else this.setView("chat");
                 },
                 async openMainWindow() {
                     lastClickAt = -Infinity;
@@ -1389,7 +1393,7 @@
                         return;
                     }
                     this.pending = "run";
-                    this.clearDegradedResetTimer();
+                    this.clearVerdictResetTimer();
                     this.setRunPhase("network");
                     this.leaveEdgeCling();
                     this.activeAgent = this.agent;
@@ -1430,7 +1434,7 @@
                 async probeNetwork() {
                     if (this.busy) return;
                     this.pending = "network";
-                    this.clearDegradedResetTimer();
+                    this.clearVerdictResetTimer();
                     this.setRunPhase("network");
                     this.leaveEdgeCling();
                     this.activeAgent = this.agent;
@@ -1512,7 +1516,7 @@
                 trackRun(id, timestamp, record) {
                     if (!id || id === completedRunId) return;
                     if (this.activeRunId !== id) {
-                        this.clearDegradedResetTimer();
+                        this.clearVerdictResetTimer();
                         this.leaveEdgeCling();
                         this.activeRunId = id;
                         this.activeAgent = this.activeModel = null;
@@ -1547,7 +1551,7 @@
                     this.showVerdict(report, report.target_agent, null);
                 },
                 showVerdict(record, agent, model) {
-                    this.clearDegradedResetTimer();
+                    this.clearVerdictResetTimer();
                     const returning = this.waking || this.edgeState !== "none";
                     const wake = this.leaveEdgeCling();
                     this.actionError = "";

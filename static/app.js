@@ -176,8 +176,10 @@ const DEFAULT_SETTINGS = {
     judge_enabled: false, judge_provider: "openai_api", judge_base_url: JUDGE_URLS.openai_api,
     judge_model: null, judge_api_key_env: "SANITYCHECK_JUDGE_API_KEY", judge_api_key_set: false,
     companion_mode: "pet", pet_character: "codex", pet_follow_agent: false, pet_size: "md", companion_on_top: true,
+    companion_hide_taskbar: true,
     pet_edge_cling_enabled: true, pet_edge_cling_delay_sec: 35,
-    auto_check_updates: true, ignored_update_version: null,
+    auto_check_updates: true, launch_at_login: false, launch_at_login_supported: true, launch_at_login_reason: null,
+    ignored_update_version: null,
     tokenizer_fingerprint_enabled: true, tokenizer_abort_on_mismatch: true,
 };
 const SETTINGS_TAB_STORAGE_KEY = "sanitycheck-settings-tab";
@@ -207,16 +209,17 @@ const PET_EDGE_DELAY_OPTIONS = [
 const PET_PREVIEW_SCORES = { full: 96.8, pass: 82.4, degraded: 46.5 };
 const UI_ONLY_CONFIG_KEYS = new Set([
     "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
-    "companion_on_top", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
-    "auto_check_updates", "ignored_update_version",
+    "companion_on_top", "companion_hide_taskbar", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
+    "auto_check_updates", "launch_at_login", "ignored_update_version",
     "tokenizer_fingerprint_enabled", "tokenizer_abort_on_mismatch",
 ]);
 const SETTINGS_FIELD_TABS = {
     default_agent: "general", theme: "general", case_timeout_multiplier: "general", notifications_enabled: "general",
-    auto_check_updates: "general", ignored_update_version: "general",
+    auto_check_updates: "general", launch_at_login: "general", ignored_update_version: "general",
     tokenizer_fingerprint_enabled: "general", tokenizer_abort_on_mismatch: "general",
     companion_mode: "companion", pet_character: "companion", pet_follow_agent: "companion", pet_size: "companion",
-    companion_on_top: "companion", pet_edge_cling_enabled: "companion", pet_edge_cling_delay_sec: "companion",
+    companion_on_top: "companion", companion_hide_taskbar: "companion",
+    pet_edge_cling_enabled: "companion", pet_edge_cling_delay_sec: "companion",
     codex_binary: "agents", codex_model: "agents", claude_binary: "agents", gemini_binary: "agents",
     openai_api_base_url: "agents", openai_api_key_env: "agents", openai_api_key: "agents",
     proxy_override: "network", sniffer_upstream_url: "network", sniffer_port: "network",
@@ -1309,11 +1312,15 @@ window.sanityDashboard = function () {
                 draft.judge_api_key = this.clearJudgeKey ? "" : String(draft.judge_api_key ?? "").trim() || null;
                 draft.pet_follow_agent = Boolean(draft.pet_follow_agent);
                 draft.companion_on_top = Boolean(draft.companion_on_top);
+                draft.companion_hide_taskbar = Boolean(draft.companion_hide_taskbar);
                 draft.pet_edge_cling_enabled = Boolean(draft.pet_edge_cling_enabled);
                 draft.pet_edge_cling_delay_sec = Number(draft.pet_edge_cling_delay_sec);
                 draft.auto_check_updates = Boolean(draft.auto_check_updates);
+                draft.launch_at_login = Boolean(draft.launch_at_login);
                 delete draft.openai_api_key_set;
                 delete draft.judge_api_key_set;
+                delete draft.launch_at_login_supported;
+                delete draft.launch_at_login_reason;
 
                 const cliJudge = this.isCliJudgeProvider(draft.judge_provider);
                 const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;

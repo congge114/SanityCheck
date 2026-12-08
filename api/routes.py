@@ -14,6 +14,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Body, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field, ValidationError
 
+from core.autostart import AutoStartError, AutoStartManager
 from core.config import AppSettings, ConfigManager
 from core.events import EventBus
 from core.models import (
@@ -51,8 +52,8 @@ router = APIRouter(prefix="/api")
 _MAX_UPLOAD = 2 * 1024 * 1024
 _NON_CACHE_BUSTING_CONFIG_KEYS = {
     "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
-    "companion_on_top", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
-    "auto_check_updates", "ignored_update_version",
+    "companion_on_top", "companion_hide_taskbar", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
+    "auto_check_updates", "launch_at_login", "ignored_update_version",
     "tokenizer_fingerprint_enabled", "tokenizer_abort_on_mismatch",
 }
 logger = logging.getLogger(__name__)
@@ -113,6 +114,7 @@ class AppServices:
         self.config = ConfigManager(data_dir / "settings.json")
         self.storage = StorageManager(data_dir / "sanitycheck.db")
         self.event_bus = EventBus()
+        self.autostart = AutoStartManager()
         self.updater = AppUpdater(data_dir, self.config, self.event_bus)
         self.suites = SuiteLoader(custom_dir=data_dir / "custom_suites")
         self.sniffer = LocalProxySniffer(self.event_bus, self.storage)
@@ -225,6 +227,11 @@ class AppServices:
 
     async def initialize(self) -> None:
         await self.storage.init_db()
+        try:
+            settings = await asyncio.to_thread(self.config.load)
+            await asyncio.to_thread(self.autostart.sync_if_enabled, settings.launch_at_login)
+        except Exception:
+            logger.debug("Could not refresh login autostart entry on startup", exc_info=True)
         self._closing = False
 
     async def close(self) -> None:
@@ -657,10 +664,22 @@ async def ignore_update(request: Request, args: UpdateIgnoreRequest) -> UpdateSt
             raise HTTPException(422, exc.errors(include_url=False, include_input=False, include_context=False)) from None
 
 
+def _config_payload(services: AppServices, settings: AppSettings, *, sync_autostart: bool = False) -> dict[str, Any]:
+    autostart_state = services.autostart.status()
+    payload = ConfigManager.public_dump(settings)
+    if sync_autostart and autostart_state.supported:
+        payload["launch_at_login"] = autostart_state.enabled
+    payload["launch_at_login_supported"] = autostart_state.supported
+    payload["launch_at_login_reason"] = autostart_state.reason
+    return payload
+
+
 @router.get("/config")
 async def get_config(request: Request, response: Response) -> dict[str, Any]:
+    services = _services(request)
+    settings = await asyncio.to_thread(services.config.load)
     response.headers["Cache-Control"] = "no-store"
-    return ConfigManager.public_dump(await asyncio.to_thread(_services(request).config.load))
+    return await asyncio.to_thread(_config_payload, services, settings, sync_autostart=True)
 
 
 @router.put("/config")
@@ -668,12 +687,18 @@ async def update_config(request: Request, response: Response, patch: dict[str, A
     services = _services(request)
     async with services.config_update_lock:
         try:
-            settings = await asyncio.to_thread(services.config.update, patch)
+            validated = await asyncio.to_thread(services.config.preview_update, patch)
         except ValidationError as exc:
             raise HTTPException(422, exc.errors(include_url=False, include_input=False, include_context=False)) from None
+        if "launch_at_login" in patch:
+            try:
+                await asyncio.to_thread(services.autostart.set_enabled, validated.launch_at_login)
+            except AutoStartError as exc:
+                raise HTTPException(400, str(exc)) from None
+        settings = await asyncio.to_thread(services.config.save, validated)
         if set(patch) - _NON_CACHE_BUSTING_CONFIG_KEYS:
             await services.invalidate_health_cache()
-        public = ConfigManager.public_dump(settings)
+        public = await asyncio.to_thread(_config_payload, services, settings)
         await services.event_bus.publish("config.updated", public)
         if shell := getattr(request.app.state, "desktop_shell", None):
             try:

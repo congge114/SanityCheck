@@ -10,9 +10,9 @@
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
   - 主分支：`main`
-  - 最新 Tag：`v3.5.2`（Windows 桌宠/悬浮窗改用 DWM 真透明 + Win32 `SetWindowRgn` 彻底修复拖拽交互、弹窗卡顿与多屏主副屏判定）
+  - 最新 Tag：`v3.5.3`（驻留桌宠隐藏 macOS Dock / Windows 任务栏图标、跨平台开机自启、全评测结果点击 1 分钟自动恢复正常模式）
 - **验证基线**：
-  - `pytest -q`：**832 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**841 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -62,6 +62,20 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.3` — 2026-12-08（桌宠驻留隐藏 Dock / 任务栏图标、跨平台开机自启与全结果点击 1 分钟自动恢复）
+- **化为桌宠 / 悬浮窗时隐藏 macOS Dock 与 Windows 任务栏图标**（`core/config.py`、`core/desktop_shell.py`、`static/index.html`、`static/app.js`、`tests/test_companion.py`）：
+  - 新增 `companion_hide_taskbar` 配置项（默认 `True`），并在「设置 → 桌宠与悬浮窗 → 窗口选项」提供即时生效的「驻留时隐藏 Dock / 任务栏图标」开关。
+  - macOS 端驻留伴侣并隐藏主窗口时，在 Cocoa 主线程切换 `NSApplicationActivationPolicyAccessory` 隐藏 Dock 图标（同步设置 `setHidesOnDeactivate_(False)` 与 `orderFrontRegardless` 防伴侣窗隐藏）；恢复主面板时切回 `NSApplicationActivationPolicyRegular` 并激活前置主窗口。
+  - Windows 11 端在 `before_show` 与 `_prepare_win32_companion` 中同步 `native.ShowInTaskbar = not companion_hide_taskbar`（位于读取 `HWND` 与应用 DWM / `SetWindowRgn` 之前），隐藏主窗口后任务栏零图标残留，且在线切换开关触发句柄重建时自动重应用 DWM 真透明与命中区。
+- **跨平台开机自启**（`core/autostart.py`、`core/config.py`、`api/routes.py`、`static/index.html`、`static/app.js`、`tests/test_autostart.py`、`tests/conftest.py`）：
+  - 新增 `AutoStartManager`：macOS 原子写入/移除 `~/Library/LaunchAgents/com.sanitycheck.app.plist`（`.app` 打包态采用 `/usr/bin/open -a` 并自动拦截 `AppTranslocation` 临时路径）；Windows 读写用户级 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（免管理员权限）。
+  - 在「设置 → 通用与外观」提供「开机自动启动」开关与实时系统状态同步；启动时若系统自启已启用则静默刷新路径，写入失败返回 `400` 且不污染配置。
+- **全评测结果点击 1 分钟后自动恢复正常模式**（`static/companion.js`、`tests/test_companion.py`）：
+  - 将 60 秒恢复逻辑由仅限 `degraded` 泛化为 `VERDICT_RECOVERY_MS` / `acknowledgeVerdict()`，覆盖 **满血 (`full`) / 合格 (`pass`) / 降智 (`degraded`) / 执行异常 (`error`)** 全部评测结果：点击结果弹窗、点击桌宠展开/收起、点击外部或右键互动后 1 分钟自动清空结果状态并收起气泡，立绘与底栏状态胶囊回归 `idle` / `<角色名> · 就绪`。
+- **测试验证**：全量 `pytest -q` **841 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**，`node --check` 4 份 JS **OK**。
+
+---
 
 ### `v3.5.2` — 2026-12-07（Windows 桌宠/悬浮窗 DWM 真透明与 `SetWindowRgn` 命中区重构、弹窗丝滑展开与主副屏精准判定）
 - **彻底解决 Windows 11 桌宠/悬浮窗无法拖拽、交互穿透与弹窗卡顿**（`core/desktop_shell.py`、`static/companion.css`、`static/companion.html`、`static/companion.js`、`tests/test_companion.py`）：

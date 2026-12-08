@@ -1062,6 +1062,12 @@
                                 <small>单轮响应硬上限为 600 秒（多轮总预算上限 900 秒），提高倍率不会突破硬上限。</small>
                             </label>
                             <label class="check-inline"><input type="checkbox" x-model="settingsDraft.notifications_enabled">启用系统通知</label>
+                            <label class="check-inline">
+                                <input type="checkbox" x-model="settingsDraft.launch_at_login" :disabled="config.launch_at_login_supported === false">
+                                开机自动启动
+                            </label>
+                            <small class="muted" x-show="config.launch_at_login_supported === false && config.launch_at_login_reason"
+                                   x-text="config.launch_at_login_reason"></small>
                             <label class="check-inline"><input type="checkbox" x-model="settingsDraft.tokenizer_fingerprint_enabled">开启前置 Tokenizer 家族指纹检测</label>
                             <label class="check-inline" x-show="settingsDraft.tokenizer_fingerprint_enabled">
                                 <input type="checkbox" x-model="settingsDraft.tokenizer_abort_on_mismatch">跨家族不匹配时自动中止后续题库
@@ -1072,7 +1078,7 @@
                                     <span class="chip" :class="updateBadge[1]" role="status" aria-live="polite" x-text="updateBadge[0]"></span>
                                 </div>
                                 <p class="update-meta">
-                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.5.2')"></b></span>
+                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.5.3')"></b></span>
                                     <span x-show="updateState?.latest_version"> · 最新 <b class="mono" x-text="'v' + updateState?.latest_version"></b></span>
                                     <span x-show="updateState?.checked_at" x-text="' · 上次检查 ' + time(updateState?.checked_at, true)"></span>
                                 </p>
@@ -1207,6 +1213,7 @@
                                         </div>
                                     </fieldset>
                                 </div>
+                                <label class="check-inline"><input type="checkbox" x-model="settingsDraft.companion_hide_taskbar">驻留时隐藏 Dock / 任务栏图标</label>
                                 <div class="companion-window-actions">
                                     <label class="check-inline"><input type="checkbox" x-model="settingsDraft.companion_on_top">窗口总在最前（置顶显示）</label>
                                     <button type="button" class="btn btn-xs btn-ghost" @click="saveSettings({ summon: true })" :disabled="saving"

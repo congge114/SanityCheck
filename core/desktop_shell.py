@@ -249,22 +249,44 @@ class DesktopShellController:
             events.closing += self.on_companion_closing
             if getattr(getattr(self._webview, "guilib", None), "renderer", None) == "gtkwebkit2":
                 events.before_show += self._prepare_gtk_companion
-            elif is_windows() and hasattr(events, "shown"):
-                events.shown += self._prepare_win32_companion
+            elif is_windows():
+                if hasattr(events, "before_show"):
+                    events.before_show += self._before_show_win32_companion
+                if hasattr(events, "shown"):
+                    events.shown += self._prepare_win32_companion
         return self.main_window, self.companion_window
 
-    def _prepare_win32_companion(self) -> None:
+    def _before_show_win32_companion(self) -> None:
+        if not is_windows() or self.companion_window is None:
+            return
+        native = getattr(self.companion_window, "native", None)
+        if native is None:
+            return
+        try:
+            want_taskbar = not self._config.load().companion_hide_taskbar
+            if hasattr(native, "ShowInTaskbar") and getattr(native, "ShowInTaskbar", None) != want_taskbar:
+                native.ShowInTaskbar = want_taskbar
+        except Exception:
+            logger.debug("Could not configure WinForms companion taskbar visibility before show", exc_info=True)
+
+    def _prepare_win32_companion(self, settings: AppSettings | None = None) -> None:
         if not is_windows() or self.companion_window is None:
             return
         native = getattr(self.companion_window, "native", None)
         if _win32_hwnd(native) is None:
             return
+        want_taskbar = not (settings if settings is not None else self._config.load()).companion_hide_taskbar
         rects = list(self._hit_rects)
         scale = self._window_scale()
         max_w = max(1, round(self._bounds[2] * scale))
         max_h = max(1, round(self._bounds[3] * scale))
 
         def prepare() -> None:
+            try:
+                if hasattr(native, "ShowInTaskbar") and getattr(native, "ShowInTaskbar", None) != want_taskbar:
+                    native.ShowInTaskbar = want_taskbar
+            except Exception:
+                logger.debug("Could not update WinForms companion taskbar visibility", exc_info=True)
             hwnd = _win32_hwnd(native)
             if hwnd is None:
                 return
@@ -449,7 +471,7 @@ class DesktopShellController:
                 self.main_window.hide()
                 self._main_hidden = True
             status = self.status()
-        self._prepare_win32_companion()
+        self._sync_bar_visibility(settings)
         self._on_native_close(self._notify_companion_shown)
         return {"ok": True, **status}
 
@@ -459,6 +481,8 @@ class DesktopShellController:
                 return {"ok": False, **self.status()}
             if hide_companion:
                 self._native_drag_token += 1
+            if is_macos():
+                self._sync_macos_dock_visibility(hide_dock=False, activate_main=False)
             self.main_window.show()
             if is_macos() and getattr(self._webview, "guilib", None) is not None:
                 try:
@@ -476,7 +500,64 @@ class DesktopShellController:
                 self.companion_window.hide()
                 self._expanded_mode = "collapsed"
                 self._drag_origin = None
+            if is_macos():
+                self._sync_macos_dock_visibility(hide_dock=False, activate_main=True)
             return {"ok": True, **self.status()}
+
+    def _sync_macos_dock_visibility(self, *, hide_dock: bool, activate_main: bool = False) -> None:
+        if not is_macos():
+            return
+
+        def apply() -> None:
+            try:
+                import AppKit
+                from webview.platforms.cocoa import BrowserView
+
+                app = AppKit.NSApplication.sharedApplication()
+                if app is None:
+                    app = getattr(AppKit, "NSApp", None)
+                if app is None:
+                    return
+                policy = (
+                    getattr(AppKit, "NSApplicationActivationPolicyAccessory", 1)
+                    if hide_dock
+                    else getattr(AppKit, "NSApplicationActivationPolicyRegular", 0)
+                )
+                getter = getattr(app, "activationPolicy", None)
+                current = getter() if callable(getter) else None
+                if current != policy:
+                    _safe_call(app, "setActivationPolicy_", policy)
+                if hide_dock and self._companion_visible and self.companion_window is not None:
+                    uid = getattr(self.companion_window, "uid", None)
+                    browser = BrowserView.instances.get(uid) if uid is not None else None
+                    window = getattr(self.companion_window, "native", None) or (browser.window if browser else None)
+                    if window is not None:
+                        _safe_call(window, "setHidesOnDeactivate_", False)
+                        _safe_call(window, "orderFrontRegardless")
+                elif not hide_dock and activate_main:
+                    _safe_call(app, "activateIgnoringOtherApps_", True)
+                    if self.main_window is not None:
+                        uid = getattr(self.main_window, "uid", None)
+                        browser = BrowserView.instances.get(uid) if uid is not None else None
+                        window = getattr(self.main_window, "native", None) or (browser.window if browser else None)
+                        if window is not None:
+                            _safe_call(window, "makeKeyAndOrderFront_", None)
+            except Exception:
+                logger.debug("Could not update macOS Dock visibility", exc_info=True)
+
+        self._on_cocoa_main(apply)
+
+    def _sync_bar_visibility(self, settings: AppSettings | None = None, *, activate_main: bool = False) -> None:
+        current = settings if settings is not None else self._config.load()
+        if is_macos():
+            with self._lock:
+                hide_dock = bool(
+                    current.companion_hide_taskbar and self._companion_visible
+                    and self._main_hidden and not self._quitting
+                )
+            self._sync_macos_dock_visibility(hide_dock=hide_dock, activate_main=activate_main)
+        elif is_windows():
+            self._prepare_win32_companion(current)
 
     def _on_cocoa_main(self, action: Any) -> None:
         if not is_macos() or getattr(getattr(self._webview, "guilib", None), "renderer", None) != "wkwebview":
@@ -506,6 +587,7 @@ class DesktopShellController:
                 window = getattr(self.companion_window, "native", None) or browser.window
                 _safe_call(window, "setStyleMask_", getattr(AppKit, "NSWindowStyleMaskBorderless", 0))
                 _safe_call(window, "setAnimationBehavior_", getattr(AppKit, "NSWindowAnimationBehaviorNone", 2))
+                _safe_call(window, "setHidesOnDeactivate_", False)
                 window.setOpaque_(False)
                 window.setHasShadow_(False)
                 _safe_call(window, "setAcceptsMouseMovedEvents_", True)
@@ -1022,6 +1104,7 @@ class DesktopShellController:
             if settings.companion_mode != "off" and layout != self._companion_layout and self.companion_window is not None:
                 self._resize(settings, self._expanded_mode, None, None, self._anchor_side, self._anchor_vertical)
                 self._companion_layout = layout
+        self._sync_bar_visibility(settings)
 
     def _wake_macos_app(self) -> None:
         if not is_macos():

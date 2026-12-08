@@ -39,6 +39,7 @@ class AppSettings(BaseModel):
     codex_model: str | None = None
     notifications_enabled: bool = True
     auto_check_updates: bool = True
+    launch_at_login: bool = False
     ignored_update_version: str | None = None
     theme: Literal["light", "dark", "system"] = "light"
     companion_mode: Literal["pet", "floating", "off"] = "pet"
@@ -46,6 +47,7 @@ class AppSettings(BaseModel):
     pet_follow_agent: bool = False
     pet_size: Literal["sm", "md", "lg"] = "md"
     companion_on_top: bool = True
+    companion_hide_taskbar: bool = True
     pet_edge_cling_enabled: bool = True
     pet_edge_cling_delay_sec: int = Field(default=35, ge=10, le=600)
     case_timeout_multiplier: float = Field(default=1.0, ge=0.5, le=4.0)
@@ -125,12 +127,16 @@ class ConfigManager:
                     temporary_path.unlink(missing_ok=True)
         return settings
 
+    def preview_update(self, patch: dict[str, Any]) -> AppSettings:
+        with self._lock:
+            filtered = {key: value for key, value in patch.items()
+                        if key not in {"openai_api_key", "judge_api_key"} or value is not None}
+            merged = self.load().model_dump() | filtered
+            return AppSettings.model_validate(merged)
+
     def update(self, patch: dict[str, Any]) -> AppSettings:
         with self._lock:
-            patch = {key: value for key, value in patch.items()
-                     if key not in {"openai_api_key", "judge_api_key"} or value is not None}
-            merged = self.load().model_dump() | patch
-            return self.save(AppSettings.model_validate(merged))
+            return self.save(self.preview_update(patch))
 
     @staticmethod
     def public_dump(settings: AppSettings) -> dict[str, Any]:

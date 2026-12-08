@@ -31,8 +31,10 @@ DEFAULTS = {
     "pet_follow_agent": False,
     "pet_size": "md",
     "companion_on_top": True,
+    "companion_hide_taskbar": True,
     "pet_edge_cling_enabled": True,
     "pet_edge_cling_delay_sec": 35,
+    "launch_at_login": False,
 }
 WEB_STATUS = {
     "desktop_mode": False, "main_visible": True, "companion_visible": False, "expanded_mode": "collapsed",
@@ -65,7 +67,8 @@ def test_companion_config_websocket_and_health_contract(client) -> None:
 
     visual = {
         "companion_mode": "floating", "pet_character": "gemini", "pet_follow_agent": True,
-        "pet_size": "lg", "companion_on_top": False, "pet_edge_cling_enabled": False,
+        "pet_size": "lg", "companion_on_top": False, "companion_hide_taskbar": False,
+        "pet_edge_cling_enabled": False,
         "pet_edge_cling_delay_sec": 120, "theme": "dark", "notifications_enabled": False,
     }
     with client.websocket_connect("/ws/events") as ws:
@@ -95,6 +98,7 @@ def test_companion_config_websocket_and_health_contract(client) -> None:
 @pytest.mark.parametrize(("key", "value"), [
     ("companion_mode", "unsupported"), ("pet_character", "unknown"), ("pet_size", "xl"),
     ("pet_follow_agent", "invalid"), ("companion_on_top", "invalid"),
+    ("companion_hide_taskbar", "invalid"), ("launch_at_login", "invalid"),
     ("pet_edge_cling_enabled", "invalid"), ("pet_edge_cling_delay_sec", 5), ("pet_edge_cling_delay_sec", 999),
 ])
 def test_invalid_companion_config(client, key, value) -> None:
@@ -147,6 +151,8 @@ def test_dashboard_settings_ui() -> None:
         assert f'id: "{tab}"' in js
     assert "theme-row" not in html
     assert '@click="openSettings(\'judge\')"' in html and '@click="summonCompanion()"' in html
+    assert 'x-model="settingsDraft.launch_at_login"' in html
+    assert 'x-model="settingsDraft.companion_hide_taskbar"' in html
     assert 'x-for="mode in companionModes"' in html and 'x-model="settingsDraft.companion_mode"' in html
     for mode in ("pet", "floating", "off"):
         assert f'id: "{mode}"' in js
@@ -471,6 +477,63 @@ def test_macos_global_click_dispatches_outside_hit_rects(tmp_path, monkeypatch) 
     companion.evaluate_js.assert_called_once()
 
 
+def test_macos_dock_hides_in_companion_and_restores_on_main(tmp_path, monkeypatch) -> None:
+    shell, config, main, companion = make_shell(tmp_path)
+    shell._webview.guilib = SimpleNamespace(renderer="wkwebview")
+    policies: list[int] = []
+    activated: list[bool] = []
+    current_policy = [0]
+    app_mock = SimpleNamespace(
+        activationPolicy=lambda: current_policy[0],
+        setActivationPolicy_=lambda policy: (policies.append(policy), current_policy.__setitem__(0, policy)),
+        activateIgnoringOtherApps_=lambda flag: activated.append(flag),
+    )
+    main_ns = SimpleNamespace(makeKeyAndOrderFront_=Mock())
+    comp_ns = SimpleNamespace(setHidesOnDeactivate_=Mock(), orderFrontRegardless=Mock())
+    main.native = main_ns
+    companion.native = comp_ns
+    appkit = SimpleNamespace(
+        NSApplication=SimpleNamespace(sharedApplication=lambda: app_mock),
+        NSApplicationActivationPolicyRegular=0,
+        NSApplicationActivationPolicyAccessory=1,
+    )
+    cocoa_mod = SimpleNamespace(BrowserView=SimpleNamespace(instances={}))
+    monkeypatch.setattr(desktop_shell, "is_macos", lambda: True)
+    monkeypatch.setattr(desktop_shell, "is_windows", lambda: False)
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", SimpleNamespace(AppHelper=SimpleNamespace(callAfter=lambda fn, *a: fn(*a))))
+    monkeypatch.setitem(sys.modules, "webview.platforms.cocoa", cocoa_mod)
+    monkeypatch.setattr(shell, "_start_macos_click_through", lambda: None)
+    monkeypatch.setattr(shell, "_stop_macos_click_through", lambda: None)
+
+    # Showing companion while main stays visible keeps Dock icon visible.
+    shell.show_companion(hide_main=False)
+    assert current_policy[0] == 0
+
+    # Hiding main window switches Dock policy to Accessory and keeps companion frontmost.
+    shell.show_companion(hide_main=True)
+    assert policies == [1]
+    assert current_policy[0] == 1
+    comp_ns.setHidesOnDeactivate_.assert_called_with(False)
+    comp_ns.orderFrontRegardless.assert_called()
+
+    # Toggling companion_hide_taskbar off immediately restores Regular Dock policy.
+    updated = config.update({"companion_hide_taskbar": False})
+    shell.on_config_updated(updated)
+    assert current_policy[0] == 0
+
+    # Toggling companion_hide_taskbar back on hides Dock again.
+    updated = config.update({"companion_hide_taskbar": True})
+    shell.on_config_updated(updated)
+    assert current_policy[0] == 1
+
+    # Opening main window restores Dock icon and activates the app.
+    shell.open_main_window(hide_companion=True)
+    assert current_policy[0] == 0
+    assert activated == [True]
+    main_ns.makeKeyAndOrderFront_.assert_called_once_with(None)
+
+
 @pytest.mark.parametrize(("mode", "size", "canvas", "footprint"), [
     ("pet", "sm", (457, 503), (150, 168)),
     ("pet", "md", (476, 524), (176, 198)),
@@ -655,6 +718,38 @@ def test_windows_dwm_frame_hit_region_and_monitor_clamp(windows_companion, monke
     attrs = [call.args[1] for call in dwmapi.DwmSetWindowAttribute.call_args_list]
     assert attrs == [33, 34]
     dwmapi.DwmExtendFrameIntoClientArea.assert_called_once()
+
+    # Windows taskbar visibility follows companion_hide_taskbar and re-applies DWM if handle changes.
+    handle_value = [0x100000001]
+    show_in_taskbar = [True]
+
+    class _TrackedNative:
+        InvokeRequired = True
+        scale_factor = 1.25
+
+        def __init__(self) -> None:
+            self.Handle = SimpleNamespace(ToInt64=lambda: handle_value[0])
+            self.BeginInvoke = Mock(side_effect=lambda action: action())
+
+        @property
+        def ShowInTaskbar(self) -> bool:
+            return show_in_taskbar[0]
+
+        @ShowInTaskbar.setter
+        def ShowInTaskbar(self, value: bool) -> None:
+            show_in_taskbar[0] = value
+            handle_value[0] += 1  # Simulate WinForms RecreateHandle() on ShowInTaskbar toggle.
+
+    companion.native = _TrackedNative()
+    shell._before_show_win32_companion()
+    assert companion.native.ShowInTaskbar is False
+    dwmapi.DwmExtendFrameIntoClientArea.reset_mock()
+    shell.on_config_updated(shell._config.update({"companion_hide_taskbar": False}))
+    assert companion.native.ShowInTaskbar is True
+    assert dwmapi.DwmExtendFrameIntoClientArea.call_args.args[0].value == handle_value[0]
+    shell.on_config_updated(shell._config.update({"companion_hide_taskbar": True}))
+    assert companion.native.ShowInTaskbar is False
+    assert dwmapi.DwmExtendFrameIntoClientArea.call_args.args[0].value == handle_value[0]
 
     res = shell.set_hit_rects([[10, 20, 100, 120], [200, 40, 80, 60]])
     assert res == {"ok": True, "count": 2}
@@ -1735,27 +1830,37 @@ const loseFocus = () => {
     assert.ok(component.character.linePools.drag_drop.includes(component.chatterLine));
     component.setView('result');
     await settle();
-    // Degraded verdict recovers back to normal pose & status 1 minute after user clicks the popup.
-    component.showVerdict({ip_composite_score: 40}, 'gemini_cli', null);
-    await settle();
-    assert.equal(component.view, 'result');
-    assert.equal(component.mood, 'degraded');
-    assert.equal(component.statusState, 'degraded');
-    assert.equal(component.statusText, '降智 40.0');
-    await advance(65000);
-    assert.equal(component.mood, 'degraded');
-    assert.equal(component.statusText, '降智 40.0');
-    component.onPanelPointerDown();
-    await advance(59999);
-    assert.equal(component.mood, 'degraded');
-    assert.equal(component.statusState, 'degraded');
-    assert.equal(component.statusText, '降智 40.0');
-    await advance(1);
-    assert.equal(component.lastVerdict, null);
-    assert.equal(component.mood, 'idle');
-    assert.equal(component.statusState, 'idle');
-    assert.equal(component.statusText, 'Gemini 酱 · 就绪');
-    assert.equal(component.view, 'collapsed');
+    // Every verdict mood (degraded, full, pass, error) recovers back to normal pose & status
+    // 1 minute after the user clicks the popup or pet.
+    const verdictCases = [
+        { record: { ip_composite_score: 40 }, agent: 'gemini_cli', mood: 'degraded', status: '降智 40.0', trigger: () => component.onPanelPointerDown() },
+        { record: { status: 'completed', sanity_result: { sanity_score: 96.5, grade: 'S', attribution_code: 'HEALTHY_FULL_POWER', attribution_title: '满血状态', summary: 'ok' } }, agent: 'codex', mood: 'full', status: '满血 96.5', trigger: () => component.onPanelPointerDown() },
+        { record: { status: 'completed', sanity_result: { sanity_score: 84.0, benchmark_component: 84.0, grade: 'B', attribution_code: 'HEALTHY_PASS', attribution_title: '表现合格', summary: 'ok' } }, agent: 'claude_code', mood: 'pass', status: '合格 84.0', trigger: () => component.toggleBubble() },
+        { record: { status: 'failed', error_message: 'timeout' }, agent: 'codex', mood: 'error', status: '执行异常', trigger: () => component.backdropPointerDown({ target: backdrop }) },
+    ];
+    for (const item of verdictCases) {
+        component.showVerdict(item.record, item.agent, null);
+        await settle();
+        assert.equal(component.view, 'result');
+        assert.equal(component.mood, item.mood);
+        assert.equal(component.statusState, item.mood);
+        assert.equal(component.statusText, item.status);
+        await advance(65000);
+        assert.equal(component.mood, item.mood);
+        assert.equal(component.statusText, item.status);
+        item.trigger();
+        await settle();
+        await advance(59999);
+        assert.equal(component.mood, item.mood);
+        assert.equal(component.statusState, item.mood);
+        assert.equal(component.statusText, item.status);
+        await advance(1);
+        assert.equal(component.lastVerdict, null);
+        assert.equal(component.mood, 'idle');
+        assert.equal(component.statusState, 'idle');
+        assert.equal(component.statusText, `${component.character.name} · 就绪`);
+        assert.equal(component.view, 'collapsed');
+    }
     component.setView('result');
     await settle();
     component.applyConfig({companion_mode: 'floating'});
