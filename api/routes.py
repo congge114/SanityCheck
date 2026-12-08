@@ -7,6 +7,7 @@ import platform
 import signal
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 from time import monotonic
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -52,7 +53,7 @@ router = APIRouter(prefix="/api")
 _MAX_UPLOAD = 2 * 1024 * 1024
 _NON_CACHE_BUSTING_CONFIG_KEYS = {
     "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
-    "companion_on_top", "companion_hide_taskbar", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
+    "companion_on_top", "companion_hide_taskbar", "companion_surface", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
     "auto_check_updates", "launch_at_login", "ignored_update_version",
     "tokenizer_fingerprint_enabled", "tokenizer_abort_on_mismatch",
 }
@@ -730,6 +731,11 @@ async def show_desktop_companion(request: Request) -> dict[str, Any]:
     return await asyncio.to_thread(_desktop_shell(request).show_companion, True)
 
 
+@router.post("/desktop/companion/hide")
+async def hide_desktop_companion(request: Request) -> dict[str, Any]:
+    return await asyncio.to_thread(_desktop_shell(request).hide_companion)
+
+
 @router.post("/desktop/main")
 async def open_desktop_main(request: Request) -> dict[str, Any]:
     return await asyncio.to_thread(_desktop_shell(request).open_main_window, True)
@@ -892,6 +898,73 @@ async def history(
     return {"runs": runs, "total": total, "limit": limit, "offset": offset}
 
 
+def _case_has_score_sample(case: Any) -> bool:
+    return case.status in {"passed", "failed", "timeout"} or bool(case.validator_results)
+
+
+def _case_has_duration_sample(case: Any) -> bool:
+    return case.status in {"passed", "failed", "timeout"} or (case.turns_count > 0 and case.duration_ms > 0)
+
+
+def _compare_run_entry(record: DiagnosticRunRecord) -> dict[str, Any]:
+    benchmark, score = record.benchmark_report, record.sanity_result
+    cases = benchmark.case_results if benchmark else []
+    scored_cases = [case for case in cases if _case_has_score_sample(case)]
+    timed_cases = [case for case in cases if _case_has_duration_sample(case)]
+    token_sum = sum(case.input_tokens + case.output_tokens for case in cases)
+
+    if score and score.deterministic_score is not None:
+        deterministic_score: float | None = score.deterministic_score
+    elif benchmark and not record.judge_enabled and scored_cases:
+        deterministic_score = (
+            benchmark.weighted_score
+            if len(scored_cases) == len(cases)
+            else round(sum(case.score for case in scored_cases) / len(scored_cases), 1)
+        )
+    else:
+        deterministic_score = None
+
+    if score:
+        ip_component: float | None = score.ip_component
+    elif record.network_report is not None:
+        ip_component = record.network_report.ip_composite_score
+    else:
+        ip_component = None
+
+    if benchmark and timed_cases:
+        median_duration: float | None = (
+            benchmark.median_case_duration_ms
+            if len(timed_cases) == len(cases)
+            else float(median(case.duration_ms for case in timed_cases))
+        )
+    else:
+        median_duration = None
+
+    if benchmark and (token_sum > 0 or bool(scored_cases) or record.status == "completed"):
+        total_tokens: int | None = token_sum
+    else:
+        total_tokens = None
+
+    return {
+        "run_id": record.run_id, "status": record.status, "error_message": record.error_message,
+        "started_at": record.started_at, "seed": record.seed, "suite_id": record.suite_id,
+        "agent_id": record.agent_id, "codex_model": record.codex_model, "tier": record.tier,
+        "profile_name": score.profile_name if score else None, "sanity_score": score.sanity_score if score else None,
+        "deterministic_score": deterministic_score,
+        "judge_score": score.judge_score if score else None, "ip_component": ip_component,
+        "latency_component": score.latency_component if score else None,
+        "median_case_duration_ms": median_duration,
+        "total_tokens": total_tokens,
+        "attribution_title": score.attribution_title if score else None,
+        "total_cases": len(cases),
+        "measured_cases": len(scored_cases),
+        "partial_metrics": bool(
+            record.status != "completed"
+            and (bool(scored_cases) or bool(timed_cases) or ip_component is not None or token_sum > 0)
+        ),
+    }
+
+
 @router.get("/compare")
 async def compare(request: Request, run_ids: Annotated[str, Query(min_length=3, max_length=768)]) -> dict[str, Any]:
     ids = [item.strip() for item in run_ids.split(",")]
@@ -903,24 +976,15 @@ async def compare(request: Request, run_ids: Annotated[str, Query(min_length=3, 
     for record in records:
         if record is None:
             raise HTTPException(404, "One or more diagnostic runs were not found")
-        benchmark, score = record.benchmark_report, record.sanity_result
-        runs.append({
-            "run_id": record.run_id, "started_at": record.started_at, "seed": record.seed, "suite_id": record.suite_id,
-            "agent_id": record.agent_id, "codex_model": record.codex_model, "tier": record.tier,
-            "profile_name": score.profile_name if score else None, "sanity_score": score.sanity_score if score else None,
-            "deterministic_score": (score.deterministic_score if score and score.deterministic_score is not None
-                                    else benchmark.weighted_score if benchmark and not record.judge_enabled else None),
-            "judge_score": score.judge_score if score else None, "ip_component": score.ip_component if score else None,
-            "latency_component": score.latency_component if score else None,
-            "median_case_duration_ms": benchmark.median_case_duration_ms if benchmark else None,
-            "total_tokens": benchmark.total_tokens if benchmark else None,
-            "attribution_title": score.attribution_title if score else None,
-        })
+        benchmark = record.benchmark_report
+        runs.append(_compare_run_entry(record))
         for case in benchmark.case_results if benchmark else ():
             row = matrix.setdefault(case.case_id, {
-                "case_id": case.case_id, "title": case.title, "scores": dict.fromkeys(ids),
+                "case_id": case.case_id, "title": case.title,
+                "scores": dict.fromkeys(ids), "statuses": dict.fromkeys(ids),
             })
-            row["scores"][record.run_id] = case.score
+            row["statuses"][record.run_id] = case.status
+            row["scores"][record.run_id] = case.score if _case_has_score_sample(case) else None
     return {"runs": runs, "cases": list(matrix.values())}
 
 

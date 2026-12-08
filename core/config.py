@@ -48,6 +48,7 @@ class AppSettings(BaseModel):
     pet_size: Literal["sm", "md", "lg"] = "md"
     companion_on_top: bool = True
     companion_hide_taskbar: bool = True
+    companion_surface: Literal["glass", "solid", "high_contrast"] = "glass"
     pet_edge_cling_enabled: bool = True
     pet_edge_cling_delay_sec: int = Field(default=35, ge=10, le=600)
     case_timeout_multiplier: float = Field(default=1.0, ge=0.5, le=4.0)

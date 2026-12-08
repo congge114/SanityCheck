@@ -1335,6 +1335,123 @@ const api = require('./static/pet-animator.js');
     for (let i = 0; i < 16; i++) animator.onFrame(1000 + i * 17);
     assert.equal(animator.frame, null);
     animator.destroy();
+
+    const pet = new api.PetCanvasAnimator(canvas);
+    const step = (count, dt = .01) => {
+        for (let i = 0; i < count; i++) pet.advance(dt);
+    };
+    for (const [characterId, blinkPose, clickPose, peak] of [
+        ['codex', 'blink', 'chat', 1], ['gemini', 'pat', 'full', .85], ['claude', 'blink', 'chat', 1],
+    ]) {
+        pet.setState({characterId, pose: 'idle'});
+        step(300);
+        const idleDraw = () => {
+            calls.length = 0;
+            pet.draw();
+            return calls.find(([image]) => image.url?.endsWith('/idle.webp')).slice(5);
+        };
+        const initialGeometry = idleDraw();
+        step(100);
+        assert.ok(idleDraw().every((value, index) => Math.abs(value - initialGeometry[index]) < 1e-9));
+        assert.ok(Math.abs(pet.rig.offsetY.value) < 1e-9);
+        assert.ok(Math.abs(pet.rig.scaleY.value - 1) < 1e-9);
+        assert.deepEqual([pet.getDiagnostics().blinkPose, pet.getDiagnostics().clickPose], [blinkPose, clickPose]);
+
+        const random = Math.random;
+        try {
+            Math.random = () => 0;
+            pet.scheduleNextBlink();
+            assert.ok(Math.abs(pet.getDiagnostics().nextBlinkInSec - api.BLINK_MIN_SECONDS) < 1e-9);
+            assert.equal(pet.blinkDouble, true);
+            Math.random = () => .99;
+            pet.scheduleNextBlink();
+            assert.ok(Math.abs(pet.getDiagnostics().nextBlinkInSec - 7.96) < 1e-9);
+            pet.time = pet.blinkAt + .02;
+            assert.ok(Math.abs(pet.blinkAlpha() - peak / 2) < 1e-9);
+            pet.time = pet.blinkAt + .10;
+            assert.equal(pet.blinkAlpha(), peak);
+            calls.length = 0;
+            pet.draw();
+            assert.ok(calls.some(([image]) => image.url?.endsWith('/' + blinkPose + '.webp')));
+            pet.time = pet.blinkAt + .175;
+            assert.ok(Math.abs(pet.blinkAlpha() - peak / 2) < 1e-9);
+            pet.time = pet.blinkAt + api.BLINK_DURATION_SECONDS + .001;
+            assert.equal(pet.blinkAlpha(), 0);
+            assert.ok(pet.getDiagnostics().nextBlinkInSec >= 4);
+        } finally {
+            Math.random = random;
+        }
+
+        pet.triggerClickFeedback();
+        const feedback = pet.clickFeedback;
+        assert.equal(feedback.duration, .26);
+        step(6);
+        calls.length = 0;
+        pet.draw();
+        assert.ok(calls.some(([image]) => image === pet.blendCanvas));
+        step(7);
+        calls.length = 0;
+        pet.draw();
+        assert.ok(calls.some(([image]) => image.url?.endsWith('/' + clickPose + '.webp')));
+        assert.ok(pet.rig.offsetY.value < 0);
+        pet.triggerClickFeedback();
+        assert.notEqual(pet.clickFeedback, feedback);
+        assert.equal(pet.clickFeedback.elapsed, 0);
+        step(25);
+        assert.equal(pet.getDiagnostics().clickFeedbackActive, true);
+        step(2);
+        assert.equal(pet.getDiagnostics().clickFeedbackActive, false);
+
+        pet.triggerClickFeedback();
+        pet.setState({pose: 'dragging', dragVelX: 100});
+        assert.equal(pet.getDiagnostics().clickFeedbackActive, false);
+        assert.equal(pet.blinkAlpha(), 0);
+        pet.triggerClickFeedback();
+        assert.equal(pet.getDiagnostics().clickFeedbackActive, false);
+        pet.setState({pose: 'idle'});
+        assert.equal(pet.dropRebound.duration, .21);
+        step(8);
+        assert.ok(pet.rig.scaleY.value < 1);
+        assert.ok(pet.rig.scaleX.value > 1);
+        step(12);
+        assert.equal(pet.getDiagnostics().dropReboundActive, true);
+        step(2);
+        assert.equal(pet.getDiagnostics().dropReboundActive, false);
+        assert.ok(pet.transition);
+    }
+
+    pet.triggerClickFeedback();
+    pet.pause();
+    assert.equal(pet.getDiagnostics().active, false);
+    assert.equal(pet.getDiagnostics().frameRunning, false);
+    assert.equal(pet.getDiagnostics().clickFeedbackActive, false);
+    assert.deepEqual(pet.dragVelocity, {x: 0, y: 0});
+    assert.deepEqual(pet.rig.scaleY, {value: 1, velocity: 0});
+    assert.deepEqual(pet.dust, []);
+    const pausedTime = pet.time;
+    step(1000);
+    pet.resume();
+    assert.equal(pet.time, pausedTime);
+    assert.equal(pet.poseTime, 0);
+    assert.equal(pet.getDiagnostics().pose, 'idle');
+    assert.ok(pet.getDiagnostics().nextBlinkInSec >= 4 && pet.getDiagnostics().nextBlinkInSec <= 8);
+    assert.equal(pet.getDiagnostics().frameRunning, true);
+    pet.setState({pose: 'dragging'});
+    pet.setState({pose: 'idle'});
+    pet.triggerClickFeedback();
+    pet.setReducedMotion(true);
+    assert.equal(pet.getDiagnostics().frameRunning, false);
+    assert.equal(pet.getDiagnostics().dropReboundActive, false);
+    assert.equal(pet.getDiagnostics().clickFeedbackActive, false);
+    pet.triggerClickFeedback();
+    pet.setState({pose: 'dragging'});
+    pet.setState({pose: 'idle'});
+    assert.equal(pet.getDiagnostics().clickFeedbackActive, false);
+    assert.equal(pet.getDiagnostics().dropReboundActive, false);
+    assert.equal(pet.getDiagnostics().frameRunning, false);
+    assert.equal(pet.blinkAlpha(), 0);
+    assert.equal(loaded.size, 53);
+    pet.destroy();
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     subprocess.run(["node", "-e", script], cwd=ROOT, check=True, timeout=15)
@@ -1362,7 +1479,8 @@ const origin = Date.now();
 Date.now = () => origin + tick;
 Math.random = () => .5;
 Object.defineProperty(global, 'performance', {value: {now: () => tick}});
-global.matchMedia = () => Object.assign(new EventTarget(), {matches: false});
+const motion = Object.assign(new EventTarget(), {matches: false});
+global.matchMedia = (query) => query.includes('reduced-motion') ? motion : Object.assign(new EventTarget(), {matches: false});
 let focused = true, component, factory;
 let verified = false;
 process.once('beforeExit', () => {
@@ -1405,7 +1523,7 @@ const moves = [];
 const expanded = [];
 const hitRects = [];
 let mainOpened = 0, dragOrigin;
-let animationState, animatorStopped, velocity;
+let animationState, animatorStopped, animationActive, animationReduced, velocity, clickFeedbacks = 0;
 const rectangles = {
     '.pet-stage': {x: 0, y: 248, width: 176, height: 198},
     '.pet-figure': {x: 0, left: 0, y: 248, top: 248, width: 176, height: 198},
@@ -1447,7 +1565,11 @@ global.document = Object.assign(new EventTarget(), {
 });
 let hover, hoverPointer;
 window.SanityPetAnimator = { PetCanvasAnimator: class {
-    setActive() {}
+    setActive(value) { animationActive = value; }
+    setReducedMotion(value) { animationReduced = value; }
+    pause() { animationActive = false; }
+    triggerClickFeedback() { if (!animationReduced) clickFeedbacks++; }
+    getDiagnostics() { return {active: animationActive, pose: animationState.pose}; }
     setState(state) { animationState = state; }
     setHover(value) { hover = value; }
     setPointer(x, y) { hoverPointer = [x, y]; }
@@ -1498,6 +1620,7 @@ const loseFocus = () => {
     };
     click();
     assert.equal(component.view, 'chat');
+    assert.equal(clickFeedbacks, 1);
     await settle();
     assert.equal(animationState.pose, 'chat');
     assert.deepEqual(hitRects.at(-1), [[0, 248, 176, 198], [106, 15, 338, 326]]);
@@ -1820,14 +1943,29 @@ const loseFocus = () => {
     component.edgeState = 'none';
 
     bounds.x = 200;
+    component.triggerSignatureInteract();
+    component.idleAction = 'yawn';
+    component.patting = true;
     component.pointerDown({...pointerEvent, timeStamp: tick});
     component.pointerMove({...pointerEvent, screenX: 600, timeStamp: tick + 300});
+    assert.equal(component.dragging, true);
+    assert.equal(component.idleAction, null);
+    assert.equal(component.patting, false);
+    assert.equal(component.interactPose, null);
+    assert.equal(component.interactSpeech, '');
+    assert.equal(component.chatterLine, '');
     nativeHover(head);
     assert.equal(hover, false);
     component.pointerUp(pointerEvent);
     await settle();
     assert.equal(component.dragging, false);
     assert.ok(component.character.linePools.drag_drop.includes(component.chatterLine));
+    const landedAt = {...bounds};
+    const landedHitRects = hitRects.length;
+    await advance(250);
+    assert.deepEqual(bounds, landedAt);
+    assert.equal(hitRects.length, landedHitRects);
+    assert.equal(component.view, 'collapsed');
     component.setView('result');
     await settle();
     // Every verdict mood (degraded, full, pass, error) recovers back to normal pose & status
@@ -1861,10 +1999,59 @@ const loseFocus = () => {
         assert.equal(component.statusText, `${component.character.name} · 就绪`);
         assert.equal(component.view, 'collapsed');
     }
+    component.triggerSignatureInteract();
+    assert.ok(component.interactPose);
+    window.dispatchEvent(new Event('sanity:companion-hidden'));
+    await settle();
+    assert.equal(window.__sanityPetDiagnostics().active, false);
+    assert.equal(component.interactPose, null);
+    assert.equal(component.chatterLine, '');
+    assert.equal(component.speaking, false);
+    await advance(60000);
+    assert.equal(component.idleAction, null);
+    window.dispatchEvent(new Event('sanity:companion-shown'));
+    await settle();
+    assert.deepEqual(window.__sanityPetDiagnostics(), {active: true, pose: 'idle'});
+    document.hidden = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(window.__sanityPetDiagnostics().active, false);
+    document.hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert.deepEqual(window.__sanityPetDiagnostics(), {active: true, pose: 'idle'});
+
+    const clicksBeforeToggle = clickFeedbacks;
+    component.toggleBubble();
+    assert.equal(component.view, 'chat');
+    component.toggleBubble();
+    assert.equal(component.view, 'collapsed');
+    assert.equal(clickFeedbacks, clicksBeforeToggle + 2);
+    motion.matches = true;
+    motion.dispatchEvent(new Event('change'));
+    component.applyConfig({pet_edge_cling_enabled: true});
+    await advance(40000);
+    assert.equal(component.idleAction, null);
+    assert.equal(component.edgeState, 'none');
+    component.toggleBubble();
+    assert.equal(component.view, 'chat');
+    component.toggleBubble();
+    assert.equal(component.view, 'collapsed');
+    assert.equal(clickFeedbacks, clicksBeforeToggle + 2);
+    component.applyConfig({pet_edge_cling_enabled: false});
+    component.pointerDown({...pointerEvent, timeStamp: tick});
+    component.pointerMove({...pointerEvent, screenX: 530, timeStamp: tick + 40});
+    assert.equal(component.dragging, true);
+    component.pointerUp(pointerEvent);
+    await settle();
+    assert.equal(component.dragging, false);
+    assert.equal(component.view, 'collapsed');
+    motion.matches = false;
+    motion.dispatchEvent(new Event('change'));
+
     component.setView('result');
     await settle();
     component.applyConfig({companion_mode: 'floating'});
     await settle();
+    assert.equal(window.__sanityPetDiagnostics().active, false);
     assert.deepEqual(hitRects.at(-1), [[88, 364, 268, 56], [106, 15, 338, 326]]);
     component.applyConfig({companion_mode: 'off'});
     await settle();
@@ -1874,7 +2061,286 @@ const loseFocus = () => {
     await settle();
     assert.equal(timers.size, 0);
     assert.equal(animatorStopped, true);
+    assert.equal(window.__sanityPetDiagnostics, undefined);
     verified = true;
+})().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+});
+"""
+    subprocess.run(["node", "-e", script], cwd=ROOT, check=True, timeout=15)
+
+
+def test_windows_rounded_hit_region_resize_position_notify_and_tray(windows_companion, monkeypatch) -> None:
+    shell, companion, user32, _ = windows_companion
+    gdi32 = desktop_shell._win32_gdi32()
+    dwmapi = desktop_shell._win32_dwmapi()
+    gdi32.CreateRoundRectRgn = Mock(side_effect=range(200, 260))
+
+    controller = SimpleNamespace(NotifyParentWindowPositionChanged=Mock(), DefaultBackgroundColor=None)
+    webview = SimpleNamespace(
+        DefaultBackgroundColor=None,
+        CoreWebView2=SimpleNamespace(Controller=controller),
+        Invalidate=Mock(),
+    )
+    companion.native.browser = SimpleNamespace(webview=webview)
+    companion.native.Invalidate = Mock()
+
+    # Moving notifies WebView2 on the same UI-thread dispatch.
+    companion.native.BeginInvoke.reset_mock()
+    shell._move_companion_window(120, 80)
+    companion.native.BeginInvoke.assert_called_once()
+    controller.NotifyParentWindowPositionChanged.assert_called_once()
+
+    # Rounded hit regions in floating mode use CreateRoundRectRgn with exact 0px exterior margin.
+    res = shell.set_hit_rects([[88, 364, 268, 56, 20, 0], [8, 74, 348, 280, 20, 0]])
+    assert res == {"ok": True, "count": 2}
+    assert shell._hit_rects == [(88.0, 364.0, 268.0, 56.0), (8.0, 74.0, 348.0, 280.0)]
+    assert gdi32.CreateRoundRectRgn.call_count == 2
+    assert gdi32.CreateRoundRectRgn.call_args_list[0].args == (110, 455, 445, 525, 50, 50)
+    assert user32.SetWindowRgn.call_args.args[1] == 200
+
+    # Switching pet -> floating shrinks via UI-thread SetWindowPos, clears region, re-applies DWM & notifies controller.
+    user32.SetWindowPos.reset_mock()
+    user32.SetWindowRgn.reset_mock()
+    dwmapi.DwmExtendFrameIntoClientArea.reset_mock()
+    controller.NotifyParentWindowPositionChanged.reset_mock()
+    shell.on_config_updated(shell._config.update({"companion_mode": "floating"}))
+    assert user32.SetWindowPos.call_count >= 1
+    assert user32.SetWindowPos.call_args.args[4:6] == (455, 535)
+    assert user32.SetWindowPos.call_args.args[6] == (0x0004 | 0x0010 | 0x0020)
+    assert user32.SetWindowRgn.call_args_list[0].args[1].value is None
+    assert dwmapi.DwmExtendFrameIntoClientArea.call_count >= 1
+    assert controller.NotifyParentWindowPositionChanged.call_count >= 1
+    assert companion.native.Invalidate.call_count >= 1
+    assert webview.Invalidate.call_count >= 1
+
+
+def test_companion_hide_tray_and_surface_config(client, tmp_path) -> None:
+    # Surface config validates without busting health cache.
+    assert client.get("/api/config").json()["companion_surface"] == "glass"
+    for surface in ("solid", "high_contrast", "glass"):
+        res = client.put("/api/config", json={"companion_surface": surface})
+        assert res.status_code == 200 and res.json()["companion_surface"] == surface
+    assert client.put("/api/config", json={"companion_surface": "neon"}).status_code == 422
+
+    # /api/desktop/companion/hide route + same-origin guard.
+    shell, _, main, companion = make_shell(tmp_path)
+    client.app.state.desktop_shell = shell
+    shell.show_companion(hide_main=True)
+    assert client.post("/api/desktop/companion/hide", headers={"Origin": "https://evil.example"}).status_code == 403
+
+    # Without a native tray icon, hide_companion safely falls back to restoring main window so app is never stranded.
+    hidden = client.post("/api/desktop/companion/hide")
+    assert hidden.status_code == 200
+    payload = hidden.json()
+    assert payload["ok"] is True and payload["fallback_main"] is True
+    assert payload["companion_visible"] is False and payload["main_visible"] is True
+
+    # With an active tray icon, hide_companion keeps main hidden and tray can restore the companion.
+    shell.show_companion(hide_main=True)
+    shell._tray_icon = object()
+    hidden_with_tray = shell.hide_companion()
+    assert hidden_with_tray["ok"] is True and hidden_with_tray["tray_available"] is True
+    assert hidden_with_tray["companion_visible"] is False and hidden_with_tray["main_visible"] is False
+    assert companion.hidden and main.hidden
+    shell._tray_toggle_companion()
+    assert shell.status()["companion_visible"] is True and not companion.hidden
+
+
+def test_companion_panel_dropdowns_no_miscollapse_and_ux_controls() -> None:
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('static/companion.html', 'utf8');
+const css = fs.readFileSync('static/companion.css', 'utf8');
+assert.doesNotMatch(html + css, /#ff0000/i);
+assert.match(html, /role="combobox"/);
+assert.match(html, /隐藏桌宠/);
+assert.match(html, /切换桌宠：/);
+assert.match(css, /:root\[data-surface="solid"\]/);
+assert.match(css, /:root\[data-surface="high_contrast"\]/);
+
+let now = 1000;
+Date.now = () => now;
+const timers = new Map();
+let nextTimer = 1;
+global.setTimeout = (fn, delay = 0) => {
+    const id = nextTimer++;
+    timers.set(id, {fn, at: now + Math.max(0, delay)});
+    return id;
+};
+global.clearTimeout = (id) => { timers.delete(id); };
+global.setInterval = () => 9999;
+global.clearInterval = () => {};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {};
+global.matchMedia = () => ({matches: false, addEventListener() {}, removeEventListener() {}});
+global.WebSocket = class { addEventListener() {} close() {} };
+global.location = {href: 'http://127.0.0.1:18920/companion', protocol: 'http:'};
+const savedPatches = [];
+global.fetch = async (path, options) => {
+    if (path === '/api/config' && options?.method === 'PUT') {
+        const patch = JSON.parse(options.body);
+        savedPatches.push(patch);
+        return {ok: true, json: async () => patch};
+    }
+    return {ok: true, json: async () => ({})};
+};
+const settle = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+const advance = async (ms) => {
+    const target = now + ms;
+    while (true) {
+        let next;
+        for (const [id, entry] of timers) {
+            if (entry.at <= target && (!next || entry.at < next.entry.at)) next = {id, entry};
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        now = next.entry.at;
+        next.entry.fn();
+        await settle();
+    }
+    now = target;
+    await settle();
+};
+
+let focused = true;
+const hitRects = [];
+const loggedEvents = [];
+let hideCalls = 0;
+global.window = Object.assign(new EventTarget(), {
+    pywebview: {api: {
+        get_desktop_status: async () => ({companion_visible: true, platform: 'windows'}),
+        get_companion_bounds: async () => ({ok: true, x: 500, y: 200, width: 476, height: 524, screen_width: 1440, screen_height: 900}),
+        set_companion_expanded: async () => ({ok: true}),
+        set_hit_rects: async (rects) => { hitRects.push(rects); },
+        hide_companion: async () => { hideCalls++; return {ok: true, tray_available: true}; },
+        log_companion_event: async (event, detail) => { loggedEvents.push({event, detail}); },
+    }},
+});
+global.document = Object.assign(new EventTarget(), {
+    hasFocus: () => focused,
+    activeElement: null,
+    documentElement: {dataset: {}, toggleAttribute() {}},
+    body: {classList: {toggle() {}}, style: {setProperty() {}}},
+});
+let factory;
+global.Alpine = {data: (_name, fn) => { factory = fn; }};
+require('./static/pet-art.js');
+require('./static/companion.js');
+document.dispatchEvent(new Event('alpine:init'));
+const component = factory();
+const watchers = [];
+component.$watch = (key, fn) => watchers.push({key, fn, value: component[key]});
+const flushWatch = () => {
+    for (const w of watchers) {
+        const next = component[w.key];
+        if (next !== w.value) { w.value = next; w.fn(next); }
+    }
+};
+component.$nextTick = (fn) => queueMicrotask(fn);
+component.$refs = {petCanvas: {}};
+const rectMap = {
+    '.pet-stage': {x: 300, y: 326, width: 176, height: 198},
+    '.floating-pill': {x: 88, y: 364, width: 268, height: 56},
+    '.panel': {x: 8, y: 60, width: 348, height: 290, offsetLeft: 8, offsetTop: 60, offsetWidth: 348, offsetHeight: 290, classList: {contains: (c) => c === 'panel'}},
+    '#companion-effort-options': {x: 240, y: 180, width: 96, height: 110},
+};
+component.$root = {
+    querySelector: (sel) => {
+        const r = rectMap[sel];
+        if (!r) return null;
+        return {...r, focus() {}, scrollIntoView() {}, getBoundingClientRect: () => r};
+    },
+};
+component.loadInitialState = () => {};
+
+(async () => {
+    component.init();
+    component.models = [{slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh']}];
+    await settle();
+    flushWatch();
+    await settle();
+
+    let runStarts = 0;
+    component.startRun = () => { runStarts++; };
+
+    // Bug 1: open panel, open effort dropdown, transient blur must NOT collapse, selecting option works without triggering startRun.
+    component.setView('chat');
+    flushWatch();
+    await settle();
+    component.onPanelPointerDown({target: {closest: (sel) => sel.includes('dropdown-field')}});
+    component.toggleMenu('effort');
+    assert.equal(component.openMenu, 'effort');
+    focused = false;
+    window.dispatchEvent(new Event('blur'));
+    await advance(250);
+    assert.equal(component.view, 'chat');
+    assert.equal(component.openMenu, 'effort');
+    component.selectMenuOption('effort', 'xhigh');
+    assert.equal(component.effort, 'xhigh');
+    assert.equal(component.effortTouched, true);
+    assert.equal(component.openMenu, null);
+    assert.equal(component.view, 'chat');
+
+    // Bug 1: tier click inside panel updates tier and survives transient blur.
+    component.onPanelPointerDown({target: {closest: (sel) => sel === '.panel'}});
+    component.selectTier('deep');
+    focused = false;
+    window.dispatchEvent(new Event('blur'));
+    await advance(250);
+    assert.equal(component.tier, 'deep');
+    assert.equal(component.view, 'chat');
+
+    // Escape closes open menu first, second Escape collapses panel.
+    component.toggleMenu('model');
+    assert.equal(component.openMenu, 'model');
+    component.onEscape({preventDefault() {}});
+    assert.equal(component.openMenu, null);
+    assert.equal(component.view, 'chat');
+    assert.equal(runStarts, 0);
+
+    // Panel hover prevents idle auto-collapse; clicking outside collapses & logs structured reason.
+    component.panelHovered = true;
+    component.panelActivity();
+    await advance(25000);
+    assert.equal(component.view, 'chat');
+    component.backdropPointerDown({target: {closest: () => null}});
+    await settle();
+    assert.equal(component.view, 'collapsed');
+    assert.equal(window.__sanityCompanionEvents.at(-1).reason, 'backdrop');
+    assert.equal(loggedEvents.at(-1).detail.reason, 'backdrop');
+
+    // Bug 2: Windows floating mode sends exact rounded hit rects (radius=20, pad=0) for pill & card, and only pill when collapsed.
+    component.applyConfig({companion_mode: 'floating'});
+    component.setView('chat');
+    flushWatch();
+    await settle();
+    assert.deepEqual(hitRects.at(-1), [[88, 364, 268, 56, 20, 0], [8, 60, 348, 290, 20, 0]]);
+    component.collapse(false, 'manual');
+    flushWatch();
+    await advance(220);
+    assert.deepEqual(hitRects.at(-1), [[88, 364, 268, 56, 20, 0]]);
+
+    // UX 2: surface cycles glass -> solid -> high_contrast -> glass & reflects dataset.surface.
+    await component.cycleSurface();
+    assert.equal(component.companionSurface, 'solid');
+    assert.equal(document.documentElement.dataset.surface, 'solid');
+    await component.cycleSurface();
+    assert.equal(component.companionSurface, 'high_contrast');
+    assert.equal(document.documentElement.dataset.surface, 'high_contrast');
+    assert.equal(component.characterLabel('codex'), 'Codex');
+    assert.equal(component.characterLabel('gemini'), 'Gemini');
+    assert.equal(component.characterLabel('claude'), 'Claude');
+
+    // UX 1: hideCompanion calls native hide_companion cleanly.
+    await component.hideCompanion();
+    assert.equal(hideCalls, 1);
+    assert.equal(component.companionVisible, false);
+
+    component.destroy();
 })().catch((error) => {
     console.error(error);
     process.exitCode = 1;

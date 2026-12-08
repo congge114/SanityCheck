@@ -109,9 +109,9 @@
             let edgeTimer, peekTimer, peekEndTimer, autoCollapseTimer, blurTimer, walkFrame, wakeFrame, resolveWakeFrame;
             let walkEpoch = 0, lastClickAt = -Infinity, lastIdlePick = null;
             let animator, hitObserver, hitRoot, lastHitRects;
-            let hitQueued = false, hitSending = false, pendingHitRects;
+            let hitQueued = false, hitSending = false, pendingHitRects, hitRevision = 0;
             let patReadyAt = 0, headHover = false, peekHeld = false, petHovered = false;
-            let selectGuardUntil = 0, verdictGraceUntil = 0, verdictOpenedAt = -Infinity;
+            let selectGuardUntil = 0, panelInteractGuardUntil = 0, verdictGraceUntil = 0, verdictOpenedAt = -Infinity;
             let previewPosition, previewSize = previewDimensions("pet", 1);
             let previewScreen = [window.innerWidth, window.innerHeight];
             let pointer = null;
@@ -120,6 +120,7 @@
             let dragRelease = Promise.resolve();
             let edgeMotion = Promise.resolve();
             let stopped = false, quitting = false, handledRunEvent = false, completedRunId = null, displayedProbe = null;
+            let animationsPaused = false;
             const systemTheme = matchMedia("(prefers-color-scheme: dark)");
             const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -130,6 +131,7 @@
             return {
                 agents, tiers, characters: art.PET_CHARACTERS,
                 config: {}, view: "collapsed", panelView: "collapsed", panelClosing: false, desktopMode: false, companionVisible: false,
+                openMenu: null, menuIndex: 0, panelHovered: false,
                 platform: /win/i.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent) ? "windows" : "other",
                 agent: "codex", modelChoice: "", manualModel: "", currentModel: "", models: [],
                 vendors: [], detectedVendor: null, agentCapabilities: {}, loadingModels: true,
@@ -149,12 +151,28 @@
                 init() {
                     // These callbacks must use Alpine's reactive proxy.
                     systemTheme.addEventListener("change", this._themeListener = () => this.applyTheme());
+                    reducedMotion.addEventListener("change", this._motionListener = () => {
+                        animator?.setReducedMotion?.(reducedMotion.matches);
+                        this.scheduleIdleAction();
+                        this.touchActivity();
+                        if (reducedMotion.matches && this.edgeState !== "none") this.leaveEdgeCling({ hop: false });
+                    });
+                    document.addEventListener("visibilitychange", this._visibilityListener = () => this.syncAnimationVisibility());
+                    window.__sanityPetDiagnostics = () => animator?.getDiagnostics?.() ?? null;
                     window.addEventListener("pywebviewready", this._desktopListener = () => this.refreshDesktop());
                     window.addEventListener("sanity:companion-shown", this._desktopListener);
+                    window.addEventListener("sanity:companion-hidden", this._hiddenListener = () => {
+                        this.companionVisible = false;
+                        this.pauseAnimations();
+                        this.collapse(false, "hide");
+                        this.touchActivity();
+                    });
                     window.addEventListener("pagehide", this._pageListener = (event) => {
                         if (!event.persisted) this.destroy();
                     });
                     window.addEventListener("resize", this._resizeListener = () => {
+                        lastHitRects = null;
+                        hitRevision++;
                         this.queueHitRects();
                         if (this.desktopMode) return;
                         previewScreen = [window.innerWidth, window.innerHeight];
@@ -167,7 +185,8 @@
                     window.addEventListener("sanity:native-drag-end", this._nativeDragEndListener = (event) => this.onNativeDragEnd(event.detail));
                     window.addEventListener("focus", this._focusListener = () => this.refreshNativeTransparency());
                     this._selectListener = ({ target }) => {
-                        if (target.closest?.(".panel select")) selectGuardUntil = Date.now() + 700;
+                        if (target?.closest?.(".panel select")) selectGuardUntil = Date.now() + 700;
+                        if (target?.closest?.(".panel")) panelInteractGuardUntil = Date.now() + 500;
                     };
                     document.addEventListener("focusin", this._selectListener, true);
                     document.addEventListener("mousedown", this._selectListener, true);
@@ -193,7 +212,10 @@
                         if (stopped) return;
                         const Animator = window.SanityPetAnimator?.PetCanvasAnimator;
                         if (Animator && this.$refs.petCanvas) {
-                            animator = new Animator(this.$refs.petCanvas, { active: false, characterId: this.characterId, mood: this.mood });
+                            animator = new Animator(this.$refs.petCanvas, {
+                                active: false, characterId: this.characterId, mood: this.mood, reducedMotion: reducedMotion.matches,
+                            });
+                            if (animationsPaused) animator.pause?.();
                             this.syncAnimator();
                         }
                         if (window.ResizeObserver) hitObserver = new window.ResizeObserver(() => this.syncHitRects());
@@ -244,8 +266,12 @@
                     hitObserver?.disconnect();
                     socket?.close();
                     systemTheme.removeEventListener("change", this._themeListener);
+                    reducedMotion.removeEventListener("change", this._motionListener);
+                    document.removeEventListener("visibilitychange", this._visibilityListener);
+                    delete window.__sanityPetDiagnostics;
                     window.removeEventListener("pywebviewready", this._desktopListener);
                     window.removeEventListener("sanity:companion-shown", this._desktopListener);
+                    window.removeEventListener("sanity:companion-hidden", this._hiddenListener);
                     window.removeEventListener("pagehide", this._pageListener);
                     window.removeEventListener("resize", this._resizeListener);
                     window.removeEventListener("blur", this._blurListener);
@@ -259,6 +285,10 @@
                 },
 
                 get mode() { return this.config.companion_mode ?? "pet"; },
+                get companionSurface() { return this.config.companion_surface ?? "glass"; },
+                get surfaceLabel() {
+                    return { glass: "毛玻璃", solid: "实色", high_contrast: "高对比" }[this.companionSurface];
+                },
                 get petScale() { return petScales[this.config.pet_size] ?? 1; },
                 get edgeClingEnabled() { return this.config.pet_edge_cling_enabled !== false; },
                 get edgeClingDelayMs() {
@@ -292,10 +322,11 @@
                         this.runPhase, this.patCombo, this.mood === "chat" ? this.speechSeed : 0].join(":");
                 },
                 get hitLayoutKey() {
-                    return [this.mode, this.view, this.edgeState, this.bubbleSide, this.bubbleVSide, this.petScale].join(":");
+                    return [this.platform, this.mode, this.view, this.openMenu, this.edgeState,
+                        this.bubbleSide, this.bubbleVSide, this.petScale].join(":");
                 },
                 get canPlayIdle() {
-                    return this.mode === "pet" && this.view === "collapsed" && !this.busy && !this.dragging &&
+                    return !animationsPaused && this.mode === "pet" && this.view === "collapsed" && !this.busy && !this.dragging &&
                         !this.waking && this.edgeState === "none" && (!this.desktopMode || this.companionVisible);
                 },
                 get idleActionEligible() { return this.canPlayIdle && !this.lastVerdict; },
@@ -340,16 +371,127 @@
                     const supported = this.models.find((model) => model.slug === this.effectiveModel)?.supported_reasoning_levels;
                     return supported?.length ? commonEfforts.filter((level) => supported.includes(level)) : commonEfforts;
                 },
+                get modelOptions() {
+                    return [
+                        { value: "", label: this.currentModel ? "当前 · " + this.currentModel : "默认模型" },
+                        ...this.models.map((model) => ({ value: model.slug, label: model.display_name || model.slug })),
+                        { value: "@manual", label: "手动输入模型" },
+                    ];
+                },
+                menuOptionId(menu, index) { return `companion-${menu}-option-${index}`; },
+                toggleMenu(menu) {
+                    this.openMenu = this.openMenu === menu ? null : menu;
+                    if (this.openMenu) {
+                        const index = menu === "model"
+                            ? this.modelOptions.findIndex((option) => option.value === this.modelChoice)
+                            : this.effortOptions.indexOf(this.effort) + 1;
+                        this.menuIndex = Math.max(0, index);
+                        this.scrollMenuOption(menu);
+                    }
+                    this.panelActivity();
+                },
+                scrollMenuOption(menu) {
+                    this.$nextTick(() => {
+                        if (this.openMenu === menu) {
+                            this.$root.querySelector("#" + this.menuOptionId(menu, this.menuIndex))
+                                ?.scrollIntoView?.({ block: "nearest" });
+                        }
+                    });
+                },
+                onMenuKeyDown(event, menu) {
+                    const { key } = event;
+                    if (key === "Tab" && this.openMenu === menu) {
+                        this.openMenu = null;
+                        this.panelActivity();
+                        return;
+                    }
+                    const direction = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+                    const edge = key === "Home" || key === "End";
+                    const select = key === "Enter" || key === " ";
+                    if (!direction && !edge && !select) return;
+                    if (edge && this.openMenu !== menu) return;
+                    event.preventDefault();
+                    if (this.openMenu !== menu) {
+                        this.toggleMenu(menu);
+                        return;
+                    }
+                    const options = menu === "model" ? this.modelOptions.map(({ value }) => value) : ["", ...this.effortOptions];
+                    const last = options.length - 1;
+                    if (select) {
+                        this.selectMenuOption(menu, options[Math.min(this.menuIndex, last)]);
+                        return;
+                    }
+                    this.menuIndex = edge ? (key === "Home" ? 0 : last)
+                        : Math.max(0, Math.min(last, this.menuIndex + direction));
+                    this.scrollMenuOption(menu);
+                },
+                selectMenuOption(menu, value) {
+                    this.openMenu = null;
+                    if (menu === "model") {
+                        this.modelChoice = value;
+                        this.modelChanged();
+                    } else {
+                        this.effort = value;
+                        this.effortTouched = true;
+                    }
+                    this.$root.querySelector("#companion-" + menu)?.focus();
+                    this.panelActivity();
+                },
+                selectTier(id) {
+                    this.tier = id;
+                    this.panelActivity();
+                },
 
                 syncAnimator() {
                     if (stopped || !animator) return;
-                    animator.setActive(this.mode === "pet" && (!this.desktopMode || this.companionVisible));
                     animator.setState({
                         characterId: this.characterId, pose: this.mood, motion: art.getPoseMotion(this.mood),
                         edgeSide: this.edgeState === "clinging" ? this.edgeSide : null,
                         walkFacing: this.walkFacing, speaking: this.speaking, runPhase: this.runPhase,
                         bubbleSide: this.bubbleSide, patCombo: this.patCombo, chatVariant: this.speechSeed,
                     });
+                    animator.setActive(!animationsPaused);
+                },
+                syncAnimationVisibility() {
+                    if (stopped) return;
+                    if (this.mode !== "pet" || document.hidden || (this.desktopMode && !this.companionVisible)) {
+                        this.pauseAnimations();
+                    } else this.resumeAnimations();
+                },
+                pauseIdleForDrag() {
+                    for (const timer of [idleActionTimer, interactTimer, chatterTimer, speakTimer]) clearTimeout(timer);
+                    this.idleAction = this.interactPose = null;
+                    this.interactSpeech = this.chatterLine = this.outgoingChatterLine = "";
+                    this.speaking = false;
+                    this.clearPat();
+                },
+                pauseAnimations() {
+                    if (animationsPaused) return;
+                    animationsPaused = true;
+                    this.pauseIdleForDrag();
+                    for (const timer of [patComboTimer, edgeTimer, peekTimer, peekEndTimer, runChatterTimer]) clearTimeout(timer);
+                    clearInterval(runPoseTimer);
+                    this.patCombo = 0;
+                    this.lastPatAt = -Infinity;
+                    patReadyAt = 0;
+                    petHovered = peekHeld = false;
+                    ++walkEpoch;
+                    cancelAnimationFrame(walkFrame);
+                    cancelAnimationFrame(wakeFrame);
+                    resolveWakeFrame?.();
+                    this.edgeState = "none";
+                    this.edgeSide = this.walkFacing = null;
+                    this.edgePeeking = this.waking = false;
+                    animator?.pause?.();
+                },
+                resumeAnimations() {
+                    if (!animationsPaused) return;
+                    animationsPaused = false;
+                    this.syncAnimator();
+                    this.scheduleIdleAction();
+                    this.scheduleRunPose();
+                    if (this.busy && this.runCaseContext) this.scheduleRunChatter();
+                    this.touchActivity();
                 },
                 queueHitRects() {
                     if (stopped || hitQueued) return;
@@ -362,14 +504,17 @@
                 async syncHitRects() {
                     if (stopped || quitting || !this.$root) return;
                     const root = this.$root;
+                    const rounded = this.platform === "windows" && this.mode === "floating";
                     const selector = { pet: ".pet-stage", floating: ".floating-pill", off: ".disabled-mode" }[this.mode];
                     const elements = [root.querySelector(selector)];
+                    const menu = rounded && this.openMenu ? root.querySelector(`#companion-${this.openMenu}-options`) : null;
                     if ((this.view !== "collapsed" || (this.platform === "windows" && this.panelClosing)) && this.mode !== "off") {
                         elements.push(root.querySelector(".panel"));
                     }
                     if (this.platform === "windows" && this.mode === "pet" && this.view === "collapsed") {
                         elements.push(root.querySelector(".pet-chatter"));
                     }
+                    if (menu) elements.push(menu);
 
                     // x-if can replace the floating pill. Observe the new element as well as the stable canvas root.
                     if (hitObserver && hitRoot !== elements[0]) {
@@ -382,12 +527,15 @@
                     }
                     if (!window.pywebview?.api?.set_hit_rects) return;
                     pendingHitRects = elements.filter(Boolean).map(element => {
+                        let bounds;
                         if (this.platform === "windows" && element.classList?.contains?.("panel")
                             && Number.isFinite(element.offsetWidth) && element.offsetWidth > 0 && element.offsetHeight > 0) {
-                            return [element.offsetLeft, element.offsetTop, element.offsetWidth, element.offsetHeight];
+                            bounds = [element.offsetLeft, element.offsetTop, element.offsetWidth, element.offsetHeight];
+                        } else {
+                            const rect = element.getBoundingClientRect?.();
+                            bounds = rect ? [rect.x, rect.y, rect.width, rect.height] : [0, 0, 0, 0];
                         }
-                        const rect = element.getBoundingClientRect?.();
-                        return rect ? [rect.x, rect.y, rect.width, rect.height] : [0, 0, 0, 0];
+                        return rounded ? [...bounds, element === menu ? 10 : 20, 0] : bounds;
                     }).filter(([, , width, height]) => width > 0 && height > 0);
                     if (hitSending) return;
                     hitSending = true;
@@ -397,8 +545,9 @@
                             pendingHitRects = null;
                             const signature = JSON.stringify(rects);
                             if (signature !== lastHitRects) {
+                                const revision = hitRevision;
                                 await nativeCall("set_hit_rects", rects);
-                                lastHitRects = signature;
+                                if (revision === hitRevision) lastHitRects = signature;
                             }
                         }
                     } catch {
@@ -408,7 +557,7 @@
                     }
                 },
                 showChatter(kind = "chatter", durationMs = 4200, context = null, seed = null) {
-                    if (stopped || this.mode !== "pet" || this.view !== "collapsed" || this.edgeState === "clinging") return;
+                    if (stopped || animationsPaused || this.mode !== "pet" || this.view !== "collapsed" || this.edgeState === "clinging") return;
                     this.chatterLine = art.buildSpeechLine(this.characterId, kind, this.lastVerdict, seed ?? ++this.speechSeed, context);
                     clearTimeout(chatterTimer);
                     chatterTimer = setTimeout(() => this.clearChatter(), durationMs);
@@ -419,7 +568,7 @@
                     this.chatterLine = "";
                 },
                 triggerSignatureInteract() {
-                    if (stopped || this.mode !== "pet") return;
+                    if (stopped || animationsPaused || this.dragging || this.mode !== "pet") return;
                     if (this.lastVerdict && !this.busy) this.acknowledgeVerdict();
                     if (this.edgeState !== "none") this.leaveEdgeCling();
                     this.touchActivity();
@@ -445,7 +594,7 @@
                 },
                 scheduleIdleAction() {
                     clearTimeout(idleActionTimer);
-                    if (stopped || !this.idleActionEligible) {
+                    if (stopped || animationsPaused || reducedMotion.matches || !this.idleActionEligible) {
                         this.idleAction = null;
                         return;
                     }
@@ -477,7 +626,7 @@
                     clearInterval(runPoseTimer);
                     this.runPoseAlt = false;
                     this.runPoseStep = 0;
-                    if (this.busy && !stopped) {
+                    if (this.busy && !stopped && !animationsPaused) {
                         runPoseTimer = setInterval(() => {
                             this.runPoseStep++;
                             this.runPoseAlt = !this.runPoseAlt;
@@ -491,6 +640,7 @@
                 },
                 scheduleRunChatter(delay = 16000) {
                     clearTimeout(runChatterTimer);
+                    if (stopped || animationsPaused) return;
                     runChatterTimer = setTimeout(() => {
                         if (stopped || !this.busy || !this.runCaseContext) return;
                         if (!this.dragging) this.showChatter("running_wait");
@@ -602,43 +752,53 @@
                         if (stopped || this.reaction !== reaction || this.busy || !this.lastVerdict) return;
                         this.lastVerdict = null;
                         this.lastTitle = "";
-                        if (this.view === "result") this.collapse();
+                        if (this.view === "result") this.collapse(false, "verdict_timeout");
                     }, VERDICT_RECOVERY_MS);
                 },
-                onPanelPointerDown() {
+                onPanelPointerDown(event) {
+                    clearTimeout(blurTimer);
+                    panelInteractGuardUntil = Date.now() + 500;
+                    const target = event?.target;
+                    if (!(target?.closest ? target : target?.parentElement)?.closest(".dropdown-field")) this.openMenu = null;
                     if (this.view === "result" || (this.lastVerdict && !this.busy)) this.acknowledgeVerdict();
                     this.panelActivity();
                 },
                 backdropPointerDown(event) {
-                    if (this.view !== "collapsed" && !event.target.closest(".panel, .pet-stage, .floating-pill")) {
+                    const target = event?.target;
+                    const element = target?.closest ? target : target?.parentElement;
+                    if (this.view !== "collapsed" && element?.closest &&
+                        !element.closest(".panel, .pet-stage, .floating-pill, .dropdown-menu")) {
                         if (this.view === "result") this.acknowledgeVerdict();
-                        this.collapse();
+                        this.collapse(false, "backdrop");
                     }
                 },
                 onWindowBlur() {
                     clearTimeout(blurTimer);
                     blurTimer = setTimeout(() => {
                         const now = Date.now();
-                        if (!document.hasFocus() && this.view !== "collapsed" && !this.dragging &&
-                            now >= selectGuardUntil && now >= verdictGraceUntil && document.activeElement?.tagName !== "SELECT") {
-                            this.collapse();
+                        if (!document.hasFocus() && this.view !== "collapsed" && !this.dragging && !this.openMenu &&
+                            now >= selectGuardUntil && now >= panelInteractGuardUntil && now >= verdictGraceUntil &&
+                            !["SELECT", "INPUT"].includes(document.activeElement?.tagName)) {
+                            this.collapse(false, "blur");
                         }
                     }, 150);
                 },
                 onOutsideClick() {
                     const now = Date.now();
                     if (this.view !== "collapsed" && !this.dragging &&
-                        now >= selectGuardUntil && now - verdictOpenedAt >= 500) {
+                        now >= selectGuardUntil && now >= panelInteractGuardUntil && now - verdictOpenedAt >= 500) {
                         if (this.view === "result") this.acknowledgeVerdict();
-                        this.collapse();
+                        this.collapse(false, "outside_click");
                     }
                 },
                 panelActivity() {
                     this.touchActivity();
                     clearTimeout(autoCollapseTimer);
-                    if (stopped || this.view !== "chat" || this.busy) return;
+                    if (stopped || this.view !== "chat" || this.busy || this.panelHovered || this.openMenu) return;
                     autoCollapseTimer = setTimeout(() => {
-                        if (this.view === "chat" && !this.busy) this.collapse();
+                        if (this.view === "chat" && !this.busy && !this.panelHovered && !this.openMenu) {
+                            this.collapse(false, "idle_timeout");
+                        }
                     }, 18000);
                 },
 
@@ -647,16 +807,25 @@
                 applyTheme() {
                     const theme = this.config.theme ?? "light";
                     document.documentElement.dataset.theme = theme === "system" ? (systemTheme.matches ? "dark" : "light") : theme;
+                    document.documentElement.dataset.surface = this.companionSurface;
                 },
                 applyConfig(settings, firstLoad = false) {
                     if (stopped) return;
                     const previous = this.config;
+                    const previousMode = this.mode;
                     if (settings.companion_mode && settings.companion_mode !== "pet") {
                         this.leaveEdgeCling();
                         this.bubbleVSide = "bottom";
                     }
                     if (settings.pet_edge_cling_enabled === false && this.edgeState !== "none") this.leaveEdgeCling();
                     this.config = { ...previous, ...settings };
+                    if (this.mode !== previousMode) {
+                        this.syncAnimationVisibility();
+                        this.openMenu = null;
+                        lastHitRects = null;
+                        hitRevision++;
+                        this.queueHitRects();
+                    }
                     this.tokenizerCheckEnabled = this.config.tokenizer_fingerprint_enabled !== false;
                     this.tokenizerAbortOnMismatch = this.config.tokenizer_abort_on_mismatch !== false;
                     this.applyTheme();
@@ -700,6 +869,15 @@
                     return this.saveConfig({ companion_mode });
                 },
                 choosePet(id) { return this.saveConfig({ pet_character: id, pet_follow_agent: false }); },
+                characterLabel(id) {
+                    return agents.find((agent) => agent.id === id || agent.id.startsWith(id + "_"))?.label
+                        ?? this.characters[id].name;
+                },
+                cycleSurface() {
+                    const surfaces = ["glass", "solid", "high_contrast"];
+                    const next = (surfaces.indexOf(this.companionSurface) + 1) % surfaces.length;
+                    return this.saveConfig({ companion_surface: surfaces[next] });
+                },
 
                 async refreshNativeTransparency() {
                     try {
@@ -713,6 +891,7 @@
                     const native = Boolean(window.pywebview?.api);
                     document.body.classList.toggle("browser-preview", !native);
                     this.desktopMode = native;
+                    this.syncAnimationVisibility();
                     this.queueHitRects();
                     this.touchActivity();
                     if (!native) return;
@@ -722,6 +901,7 @@
                         if (stopped) return;
                         if (status?.platform) this.platform = status.platform;
                         this.companionVisible = Boolean(status?.companion_visible);
+                        this.syncAnimationVisibility();
                         if (this.companionVisible) {
                             const bounds = await this.getCompanionBounds();
                             const petRect = this.mode === "pet" ? petScreenRect(bounds, this.bubbleSide, this.bubbleVSide, this.petScale) : null;
@@ -777,6 +957,7 @@
                     }).catch((error) => this.reportError("无法调整伴侣窗口", error));
                 },
                 speak() {
+                    if (animationsPaused) return;
                     this.speaking = true;
                     clearTimeout(speakTimer);
                     speakTimer = setTimeout(() => { this.speaking = false; }, 1800);
@@ -786,6 +967,8 @@
                     const opening = view !== "collapsed" && this.view !== view;
                     const closing = view === "collapsed" && this.view !== "collapsed";
                     this.view = view;
+                    if (opening || closing) this.openMenu = null;
+                    if (closing) this.panelHovered = false;
                     if (view !== "collapsed" || closing || this.mode === "off") {
                         clearTimeout(panelCloseTimer);
                         this.panelClosing = closing && !reducedMotion.matches && this.mode !== "off";
@@ -811,15 +994,34 @@
                     this.panelActivity();
                     this.syncWindowSize();
                 },
-                collapse(restoreFocus = false) {
+                collapse(restoreFocus = false, reason = "manual") {
                     if (this.view === "collapsed") return;
+                    if (reason !== "manual") {
+                        const detail = { reason, mode: this.mode, view: this.view, time: Date.now() };
+                        const events = window.__sanityCompanionEvents ??= [];
+                        events.push({ event: "collapse", ...detail });
+                        if (events.length > 50) events.splice(0, events.length - 50);
+                        console.debug("Companion collapse", detail);
+                        Promise.resolve().then(() => nativeCall("log_companion_event", "collapse", detail)).catch(() => {});
+                    }
                     this.actionError = "";
                     this.setView("collapsed");
                     if (restoreFocus) {
                         this.$root?.querySelector(this.mode === "pet" ? ".pet-stage" : ".floating-grip")?.focus();
                     }
                 },
+                onEscape(event) {
+                    if (!this.openMenu && this.view === "collapsed") return;
+                    event?.preventDefault();
+                    if (this.openMenu) {
+                        this.openMenu = null;
+                        this.panelActivity();
+                    } else {
+                        this.collapse(true);
+                    }
+                },
                 toggleBubble() {
+                    if (this.mode === "pet") animator?.triggerClickFeedback?.();
                     if (this.edgeState !== "none" || this.waking) return this.leaveEdgeCling({ openBubble: true });
                     if (this.view !== "collapsed") {
                         if (this.view === "result" || (this.lastVerdict && !this.busy)) this.acknowledgeVerdict();
@@ -833,17 +1035,34 @@
                     lastClickAt = -Infinity;
                     await this.leaveEdgeCling();
                     if (!this.desktopMode) {
+                        this.pauseAnimations();
                         location.assign("/");
                         return;
                     }
                     try {
                         this.companionVisible = false;
+                        this.pauseAnimations();
                         this.collapse();
                         await nativeCall("open_main_window");
                     } catch (error) {
                         await this.refreshDesktop();
                         this.setView("chat");
                         this.reportError("无法恢复主面板", error);
+                    }
+                },
+                async hideCompanion() {
+                    try {
+                        await this.leaveEdgeCling();
+                        const result = window.pywebview?.api?.hide_companion
+                            ? await nativeCall("hide_companion")
+                            : await request("/api/desktop/companion/hide", "POST");
+                        if (result?.ok === false) throw new Error("窗口不可用");
+                        this.companionVisible = false;
+                        this.pauseAnimations();
+                        this.collapse(false, "hide");
+                        this.touchActivity();
+                    } catch (error) {
+                        this.reportError("无法隐藏窗口", error);
                     }
                 },
                 async quitApp() {
@@ -934,7 +1153,7 @@
                 },
                 scheduleIdleEdge() {
                     clearTimeout(edgeTimer);
-                    if (stopped || reducedMotion.matches || !this.edgeClingEnabled || !this.canPlayIdle || pointer) return;
+                    if (stopped || animationsPaused || reducedMotion.matches || !this.edgeClingEnabled || !this.canPlayIdle || pointer) return;
                     const delay = this.edgeClingDelayMs + (this.lastVerdict ? 10000 : 0);
                     edgeTimer = setTimeout(() => {
                         if (!stopped && !reducedMotion.matches && this.edgeClingEnabled && this.canPlayIdle && !pointer) {
@@ -1038,7 +1257,7 @@
                 schedulePeek() {
                     clearTimeout(peekTimer);
                     clearTimeout(peekEndTimer);
-                    if (stopped || this.edgeState !== "clinging" || peekHeld) return;
+                    if (stopped || animationsPaused || reducedMotion.matches || this.edgeState !== "clinging" || peekHeld) return;
                     peekTimer = setTimeout(() => {
                         if (this.edgeState !== "clinging" || peekHeld) return;
                         this.edgePeeking = true;
@@ -1049,6 +1268,7 @@
                     }, randomDelay(9000, 15000));
                 },
                 async hopFromWall(side, bounds) {
+                    const epoch = walkEpoch;
                     const { x, y } = bounds;
                     const horizontal = isHorizontalEdge(side);
                     const wall = horizontal ? wallX(side, bounds) : wallY(side, bounds);
@@ -1064,7 +1284,7 @@
                             wakeFrame = requestAnimationFrame(resolve);
                         });
                         resolveWakeFrame = null;
-                        if (stopped) return;
+                        if (stopped || animationsPaused || epoch !== walkEpoch) return;
                         progress = duration === 0 ? 1 : Math.max(0, Math.min(1, (time - start) / duration));
                         const next = Math.round(origin + (target - origin) * (1 - (1 - progress) ** 3));
                         if (next !== last) {
@@ -1086,14 +1306,15 @@
                     this.edgeSide = this.walkFacing = null;
                     this.edgePeeking = peekHeld = false;
                     if (side && hop) {
+                        const epoch = walkEpoch;
                         this.waking = wasClinging;
                         const pending = edgeMotion;
                         edgeMotion = (async () => {
                             try {
                                 await pending.catch(() => {});
-                                if (stopped) return;
+                                if (stopped || animationsPaused || epoch !== walkEpoch) return;
                                 const bounds = await this.getCompanionBounds();
-                                if (!bounds?.ok || stopped) return;
+                                if (!bounds?.ok || stopped || animationsPaused || epoch !== walkEpoch) return;
                                 const atWall = isHorizontalEdge(side) ? Math.abs(bounds.x - wallX(side, bounds)) <= 2
                                     : Math.abs(bounds.y - wallY(side, bounds)) <= 2;
                                 if (wasClinging || atWall) {
@@ -1181,6 +1402,7 @@
                         if (Math.hypot(drag.dx, drag.dy) < 5) return;
                         lastClickAt = -Infinity;
                         this.dragging = true;
+                        this.pauseIdleForDrag();
                         const wake = this.leaveEdgeCling();
                         drag.ready = dragRelease.then(() => wake).then(() => resizeQueue).then(() => {
                             if (drag.winPromise) return drag.winPromise;
@@ -1296,6 +1518,7 @@
                     if (!pointer || !(pointer.winPending || pointer.nativeDrag)) return;
                     pointer.nativeDrag = true;
                     this.dragging = true;
+                    this.pauseIdleForDrag();
                     lastClickAt = -Infinity;
                     this.leaveEdgeCling({ hop: false });
                 },

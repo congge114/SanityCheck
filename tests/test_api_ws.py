@@ -990,3 +990,308 @@ def test_suites_filter_by_agent_and_gemini_effort_passthrough(tmp_path, monkeypa
             assert response.status_code == 202, response.text
             assert runner.cli_info is not None and runner.supports_reasoning_effort is True
             assert selected == ['gemini_cli']
+
+
+def test_compare_distinguishes_failed_partial_and_zero_runs(api_client) -> None:
+    from core.models import (
+        AttributionCode, BaselineComparison, BenchmarkReport, CaseResult, DiagnosticRunRecord,
+        SanityScoreResult, ValidatorResult,
+    )
+
+    client, _, _ = api_client
+    storage = client.app.state.services.storage
+
+    def _net(ip_score: float) -> NetworkProbeReport:
+        gw = GatewayProbeResult(url="https://api.openai.com/v1/models", status=GatewayStatus.CLEAN, http_status=200)
+        return NetworkProbeReport(
+            proxy_info=ProxyDetectResult(routing_mode=RoutingMode.DIRECT),
+            ippure=IPPureInfo(
+                ip="198.51.100.1", fraud_score=0.0, purity_score=100.0, risk_level="safe",
+                ip_type=IPType.RESIDENTIAL_ISP, data_source=DataSourceType.IPPURE_API,
+            ),
+            dual_channel=DualChannelComparison(),
+            api_gateway=gw,
+            chatgpt_gateway=gw,
+            ip_composite_score=ip_score,
+        )
+
+    completed_zero = DiagnosticRunRecord(
+        run_id="run-completed-zero",
+        status="completed",
+        suite_id="codex_lite",
+        tier="lite",
+        agent_id="codex",
+        codex_model="gpt-6.2-sol",
+        network_report=_net(92.0),
+        benchmark_report=BenchmarkReport(
+            suite_id="codex_lite", tier="lite", codex_model="gpt-6.2-sol",
+            total_cases=1, passed_cases=0, pass_rate=0.0, weighted_score=0.0,
+            total_duration_ms=1250.0, median_case_duration_ms=1250.0, total_tokens=0,
+            case_results=[
+                CaseResult(
+                    case_id="case-1", title="用例 1", category="logic", status="failed",
+                    score=0.0, duration_ms=1250.0, input_tokens=0, output_tokens=0, turns_count=1,
+                    validator_results=[ValidatorResult(validator_id="v1", validator_type="unit_test", passed=False, score=0.0)],
+                ),
+            ],
+        ),
+        sanity_result=SanityScoreResult(
+            sanity_score=36.0, grade="D", confidence=0.8,
+            benchmark_component=0.0, ip_component=92.0, latency_component=80.0,
+            deterministic_score=0.0,
+            attribution_code=AttributionCode.IP_CLEAN_REASONING_DEGRADED,
+            attribution_title="推理下降", attribution_detail="test",
+            baseline=BaselineComparison(),
+        ),
+    )
+    failed_empty = DiagnosticRunRecord(
+        run_id="run-failed-empty",
+        status="failed",
+        suite_id="codex_lite",
+        tier="lite",
+        agent_id="codex",
+        codex_model="gpt-6.2-sol",
+        error_message="CLI unavailable",
+        benchmark_report=BenchmarkReport(
+            suite_id="codex_lite", tier="lite", codex_model="gpt-6.2-sol",
+            total_cases=0, passed_cases=0, pass_rate=0.0, weighted_score=0.0,
+            total_duration_ms=5.0, median_case_duration_ms=0.0, total_tokens=0,
+            case_results=[],
+        ),
+    )
+    cancelled_partial = DiagnosticRunRecord(
+        run_id="run-cancelled-partial",
+        status="cancelled",
+        suite_id="codex_lite",
+        tier="lite",
+        agent_id="codex",
+        codex_model="gpt-6.2-sol",
+        network_report=_net(88.5),
+        benchmark_report=BenchmarkReport(
+            suite_id="codex_lite", tier="lite", codex_model="gpt-6.2-sol",
+            total_cases=2, passed_cases=1, pass_rate=0.5, weighted_score=50.0,
+            total_duration_ms=1400.0, median_case_duration_ms=700.0, total_tokens=420,
+            case_results=[
+                CaseResult(
+                    case_id="case-1", title="用例 1", category="logic", status="passed",
+                    score=100.0, duration_ms=1400.0, input_tokens=300, output_tokens=120, turns_count=1,
+                    validator_results=[ValidatorResult(validator_id="v1", validator_type="unit_test", passed=True, score=100.0)],
+                ),
+                CaseResult(
+                    case_id="case-2", title="用例 2", category="logic", status="cancelled",
+                    score=0.0, duration_ms=0.0, input_tokens=0, output_tokens=0, turns_count=0,
+                ),
+            ],
+        ),
+    )
+    failed_error_only = DiagnosticRunRecord(
+        run_id="run-failed-error-only",
+        status="failed",
+        suite_id="codex_lite",
+        tier="lite",
+        agent_id="gemini_cli",
+        codex_model="gemini-4-neon",
+        error_message="auth failed",
+        network_report=_net(76.0),
+        benchmark_report=BenchmarkReport(
+            suite_id="codex_lite", tier="lite", codex_model="gemini-4-neon",
+            total_cases=1, passed_cases=0, pass_rate=0.0, weighted_score=0.0,
+            total_duration_ms=12.0, median_case_duration_ms=0.0, total_tokens=0,
+            case_results=[
+                CaseResult(
+                    case_id="case-1", title="用例 1", category="logic", status="error",
+                    score=0.0, duration_ms=0.0, input_tokens=0, output_tokens=0, turns_count=0,
+                    error_message="auth failed",
+                ),
+            ],
+        ),
+    )
+
+    for rec in (completed_zero, failed_empty, cancelled_partial, failed_error_only):
+        client.portal.call(storage.save_run, rec)
+
+    ids = [r.run_id for r in (completed_zero, failed_empty, cancelled_partial, failed_error_only)]
+    resp = client.get("/api/compare", params={"run_ids": ",".join(ids)})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    by_id = {row["run_id"]: row for row in data["runs"]}
+
+    # Real 0.0 score & real 0 tokens on completed run are preserved.
+    c0 = by_id["run-completed-zero"]
+    assert c0["status"] == "completed"
+    assert c0["deterministic_score"] == 0.0
+    assert c0["median_case_duration_ms"] == 1250.0
+    assert c0["total_tokens"] == 0
+
+    # No-sample failed run exposes status and uses None instead of 0.0 / 0 ms / 0.
+    fe = by_id["run-failed-empty"]
+    assert fe["status"] == "failed" and fe["error_message"] == "CLI unavailable"
+    assert fe["sanity_score"] is None
+    assert fe["deterministic_score"] is None
+    assert fe["median_case_duration_ms"] is None
+    assert fe["total_tokens"] is None
+    assert fe["ip_component"] is None
+
+    # Partial cancelled run preserves captured network IP, scored case 1, duration, and tokens; excludes unrun case 2.
+    cp = by_id["run-cancelled-partial"]
+    assert cp["status"] == "cancelled" and cp["partial_metrics"] is True
+    assert cp["sanity_score"] is None
+    assert cp["ip_component"] == 88.5
+    assert cp["deterministic_score"] == 100.0
+    assert cp["median_case_duration_ms"] == 1400.0
+    assert cp["total_tokens"] == 420
+
+    # Error-only failed run keeps captured IP score, reports unmeasured benchmark metrics as None.
+    eo = by_id["run-failed-error-only"]
+    assert eo["status"] == "failed" and eo["ip_component"] == 76.0
+    assert eo["deterministic_score"] is None
+    assert eo["median_case_duration_ms"] is None
+    assert eo["total_tokens"] is None
+
+    cases = {row["case_id"]: row for row in data["cases"]}
+    assert cases["case-1"]["scores"]["run-completed-zero"] == 0.0
+    assert cases["case-1"]["scores"]["run-cancelled-partial"] == 100.0
+    assert cases["case-1"]["scores"]["run-failed-error-only"] is None
+    assert cases["case-1"]["statuses"]["run-failed-error-only"] == "error"
+    assert cases["case-2"]["scores"]["run-cancelled-partial"] is None
+    assert cases["case-2"]["statuses"]["run-cancelled-partial"] == "cancelled"
+
+
+def test_history_filter_compare_hidden_and_unmeasured_formatting() -> None:
+    import subprocess
+
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('static/index.html', 'utf8');
+assert.match(html, /当前筛选隐藏 /);
+assert.match(html, /compare-hidden-tray/);
+assert.match(html, /companion_surface/);
+
+const chartCalls = [];
+class FakeChart {
+    constructor(_canvas, config) {
+        this.config = config;
+        chartCalls.push(config);
+    }
+    destroy() {}
+}
+global.Chart = FakeChart;
+global.window = {
+    Chart: FakeChart,
+    localStorage: {getItem: () => null, setItem() {}},
+    matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
+    addEventListener() {}, removeEventListener() {},
+};
+global.document = {
+    documentElement: {dataset: {}, toggleAttribute() {}},
+    addEventListener() {}, removeEventListener() {},
+};
+global.requestAnimationFrame = (fn) => { fn(); return 1; };
+global.cancelAnimationFrame = () => {};
+
+const allRuns = [
+    {run_id: 'c1', agent_id: 'codex', codex_model: 'gpt-6.2-sol', tier: 'standard', status: 'completed', started_at: '2026-12-08T01:00:00Z', sanity_score: 94.0},
+    {run_id: 'c2', agent_id: 'codex', codex_model: 'gpt-6.2-astra', tier: 'deep', status: 'failed', started_at: '2026-12-08T02:00:00Z', sanity_score: null},
+    {run_id: 'g1', agent_id: 'gemini_cli', codex_model: 'gemini-4-neon', tier: 'standard', status: 'completed', started_at: '2026-12-08T03:00:00Z', sanity_score: 91.0},
+];
+let lastCompareUrl = null;
+global.fetch = async (url) => {
+    const parsed = new URL(url, 'http://127.0.0.1:18920');
+    if (parsed.pathname === '/api/history') {
+        const agent = parsed.searchParams.get('agent_id') || '';
+        const tier = parsed.searchParams.get('tier') || '';
+        const model = parsed.searchParams.get('model') || '';
+        const runs = allRuns.filter(r =>
+            (!agent || r.agent_id === agent) &&
+            (!tier || r.tier === tier) &&
+            (!model || r.codex_model === model)
+        );
+        return {ok: true, json: async () => ({runs, total: runs.length, limit: 30, offset: 0})};
+    }
+    if (parsed.pathname === '/api/compare') {
+        lastCompareUrl = url;
+        return {ok: true, json: async () => ({
+            runs: [
+                {run_id: 'c1', status: 'completed', agent_id: 'codex', codex_model: 'gpt-6.2-sol', sanity_score: 94.0, deterministic_score: 0.0, judge_score: null, ip_component: 95.0, latency_component: 88.0},
+                {run_id: 'c2', status: 'failed', agent_id: 'codex', codex_model: 'gpt-6.2-astra', sanity_score: null, deterministic_score: null, judge_score: null, ip_component: null, latency_component: null},
+            ],
+            cases: [],
+        })};
+    }
+    return {ok: true, json: async () => ({status: 'completed', run_id: 'x'})};
+};
+
+require('./static/app.js');
+const dash = global.window.sanityDashboard();
+dash.$nextTick = (fn) => fn();
+dash.$refs = {trendCanvas: {}};
+
+(async () => {
+    // Load all history and check 2 Codex runs.
+    await dash.loadHistory(0);
+    dash.toggleCompare(dash.historyRows[0]);
+    dash.toggleCompare(dash.historyRows[1]);
+    assert.deepEqual(dash.compareIds, ['c1', 'c2']);
+    assert.deepEqual(dash.hiddenCompareIds, []);
+
+    // Filter by software -> Gemini CLI hides both Codex selections and surfaces them clearly.
+    dash.setHistoryAgent('gemini_cli');
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(dash.hasHistoryFilter, true);
+    assert.deepEqual(dash.visibleCompareIds, []);
+    assert.deepEqual(dash.hiddenCompareIds, ['c1', 'c2']);
+    assert.equal(dash.hiddenCompareItems.length, 2);
+    assert.match(dash.hiddenCompareItems[0].label, /Codex/);
+
+    // Filter by tier -> deep hides c1 (standard) while keeping c2 visible.
+    dash.historyAgent = '';
+    dash.historyTier = 'deep';
+    await dash.loadHistory(0);
+    assert.deepEqual(dash.visibleCompareIds, ['c2']);
+    assert.deepEqual(dash.hiddenCompareIds, ['c1']);
+
+    // Filter by model -> gemini-4-neon hides both Codex selections.
+    dash.historyTier = '';
+    dash.historyModel = 'gemini-4-neon';
+    await dash.loadHistory(0);
+    assert.deepEqual(dash.hiddenCompareIds, ['c1', 'c2']);
+
+    // Removing one hidden item updates count immediately; removing hidden clears remaining hidden items.
+    dash.removeCompareId('c1');
+    assert.deepEqual(dash.compareIds, ['c2']);
+    dash.toggleCompare(allRuns[0]);
+    dash.toggleCompare(dash.historyRows[0]); // g1 visible
+    dash.removeHiddenCompareIds();
+    assert.deepEqual(dash.compareIds, ['g1']);
+    assert.deepEqual(dash.hiddenCompareIds, []);
+
+    // Compare chart & formatting distinguish missing (null -> 未测) from real 0.
+    assert.equal(dash.compareMetric(null, 'score'), '未测');
+    assert.equal(dash.compareMetric(0, 'score'), '0.0');
+    assert.equal(dash.compareMetric(null, 'ms'), '未测');
+    assert.equal(dash.compareMetric(0, 'ms'), '0 ms');
+    assert.equal(dash.compareMetric(null, 'count'), '未测');
+    assert.equal(dash.compareMetric(0, 'count'), '0');
+    assert.equal(dash.compareCaseCell({scores: {a: 0, b: null, c: null}, statuses: {a: 'failed', b: 'error', c: 'cancelled'}}, 'a'), '0.0');
+    assert.equal(dash.compareCaseCell({scores: {a: 0, b: null, c: null}, statuses: {a: 'failed', b: 'error', c: 'cancelled'}}, 'b'), '报错 · 未测');
+    assert.equal(dash.compareCaseCell({scores: {a: 0, b: null, c: null}, statuses: {a: 'failed', b: 'error', c: 'cancelled'}}, 'c'), '已中止');
+
+    dash.compareIds = ['c1', 'c2'];
+    await dash.compareSelected();
+    assert.match(lastCompareUrl, /run_ids=c1%2Cc2/);
+    const cfg = chartCalls.at(-1);
+    assert.equal(cfg.type, 'bar');
+    assert.deepEqual(cfg.data.datasets[0].data, [94.0, 0.0, null, 95.0, 88.0]);
+    assert.deepEqual(cfg.data.datasets[1].data, [null, null, null, null, null]);
+    assert.match(cfg.data.datasets[1].label, /失败/);
+    const tooltip = cfg.options.plugins.tooltip.callbacks.label;
+    assert.match(tooltip({dataset: {label: '2. gpt-6.2-astra（失败）'}, raw: null}), /未测/);
+    assert.match(tooltip({dataset: {label: '1. gpt-6.2-sol'}, raw: 0}), /0\.0/);
+})().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+});
+"""
+    subprocess.run(["node", "-e", script], cwd=Path(__file__).resolve().parent.parent, check=True, timeout=15)

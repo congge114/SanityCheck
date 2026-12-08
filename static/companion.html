@@ -15,7 +15,7 @@
 <main class="companion" x-data="sanityCompanion" x-cloak
       :data-platform="platform" :data-mode="mode" :data-view="view" :data-mood="mood" :style="'--pet-scale:' + petScale"
       :data-side="bubbleSide" :data-vside="bubbleVSide" :data-edge="edgeState" :data-edge-side="edgeSide || 'none'"
-      @keydown.escape.window="collapse(true)"
+      @keydown.escape.window="onEscape($event)"
       @pointerdown.window="backdropPointerDown($event)">
     <div class="pet-chatter" x-show="mode === 'pet' && view === 'collapsed' && chatterLine && edgeState !== 'clinging'"
          x-transition:enter="chatter-enter" x-transition:leave="chatter-leave"
@@ -61,7 +61,9 @@
              :aria-hidden="panelClosing ? 'true' : null" :inert="panelClosing"
              :aria-label="mode === 'pet' ? '桌宠对话' : '悬浮窗控制'" aria-keyshortcuts="Escape"
              @animationend="queueHitRects()"
-             @pointerdown="onPanelPointerDown()" @input="panelActivity()"
+             @pointerdown="onPanelPointerDown($event)" @input="panelActivity()"
+             @pointerenter="panelHovered = true; panelActivity()" @pointerleave="panelHovered = false; panelActivity()"
+             @pointermove="panelActivity()" @focusin="panelActivity()" @click="panelActivity()"
              @change="panelActivity()" @keydown="panelActivity()">
         <svg class="speech-tail" x-show="mode === 'pet'" viewBox="0 0 23 22" aria-hidden="true">
             <path d="M0 1h18q-2 11 4 20Q9 17 2 3Z"></path>
@@ -111,18 +113,40 @@
 
                 <div class="model-field">
                     <div class="model-row">
-                        <select id="companion-model" aria-label="评测模型" x-model="modelChoice" @change="modelChanged()" :disabled="busy || loadingModels">
-                            <option value="" x-text="currentModel ? '当前 · ' + currentModel : '默认模型'"></option>
-                            <template x-for="model in models" :key="model.slug">
-                                <option :value="model.slug" x-text="model.display_name || model.slug"></option>
-                            </template>
-                            <option value="@manual">手动输入模型</option>
-                        </select>
-                        <select id="companion-effort" aria-label="推理强度" title="推荐 high 及以上，思考等级过低容易不准"
-                                x-show="supportsEffort" x-model="effort" :disabled="busy" @change="effortTouched = true">
-                            <option value="">默认强度</option>
-                            <template x-for="level in effortOptions" :key="level"><option :value="level" x-text="level"></option></template>
-                        </select>
+                        <div class="dropdown-field model-dropdown">
+                            <button type="button" id="companion-model" role="combobox" aria-label="评测模型"
+                                    aria-controls="companion-model-options" :aria-expanded="openMenu === 'model'"
+                                    :aria-activedescendant="openMenu === 'model' ? menuOptionId('model', menuIndex) : null"
+                                    :disabled="busy || loadingModels" @click="toggleMenu('model')"
+                                    @keydown="onMenuKeyDown($event, 'model')">
+                                <span x-text="modelOptions.find(option => option.value === modelChoice)?.label || modelChoice"></span>
+                            </button>
+                            <div id="companion-model-options" class="dropdown-menu" role="listbox" aria-label="评测模型"
+                                 x-show="openMenu === 'model'">
+                                <template x-for="(option, index) in modelOptions" :key="option.value">
+                                    <div role="option" :id="menuOptionId('model', index)" :aria-selected="modelChoice === option.value"
+                                         :class="{ 'is-active': menuIndex === index }" @mousedown.prevent
+                                         @click="selectMenuOption('model', option.value)" x-text="option.label"></div>
+                                </template>
+                            </div>
+                        </div>
+                        <div class="dropdown-field effort-dropdown" x-show="supportsEffort">
+                            <button type="button" id="companion-effort" role="combobox" aria-label="推理强度"
+                                    title="推荐 high 及以上，思考等级过低容易不准" aria-controls="companion-effort-options"
+                                    :aria-expanded="openMenu === 'effort'" :disabled="busy"
+                                    :aria-activedescendant="openMenu === 'effort' ? menuOptionId('effort', menuIndex) : null"
+                                    @click="toggleMenu('effort')" @keydown="onMenuKeyDown($event, 'effort')">
+                                <span x-text="effort || '默认强度'"></span>
+                            </button>
+                            <div id="companion-effort-options" class="dropdown-menu" role="listbox" aria-label="推理强度"
+                                 x-show="openMenu === 'effort'">
+                                <template x-for="(level, index) in ['', ...effortOptions]" :key="level">
+                                    <div role="option" :id="menuOptionId('effort', index)" :aria-selected="effort === level"
+                                         :class="{ 'is-active': menuIndex === index }" @mousedown.prevent
+                                         @click="selectMenuOption('effort', level)" x-text="level || '默认强度'"></div>
+                                </template>
+                            </div>
+                        </div>
                     </div>
                     <input class="manual-model" x-show="modelChoice === '@manual'" x-model="manualModel" @input.debounce.200ms="modelChanged()"
                            type="text" aria-label="自定义模型" placeholder="输入模型名称" list="companion-model-examples" :disabled="busy">
@@ -134,7 +158,7 @@
                 <fieldset :disabled="busy" aria-label="难度档位">
                     <div class="segmented-row tier-options">
                         <template x-for="option in tiers" :key="option.id">
-                            <button type="button" @click="tier = option.id" :aria-pressed="tier === option.id">
+                            <button type="button" @click="selectTier(option.id)" :aria-pressed="tier === option.id">
                                 <span x-text="option.label"></span><small x-text="option.count + '题'"></small>
                             </button>
                         </template>
@@ -159,13 +183,20 @@
                 <div class="character-options" x-show="mode === 'pet'" aria-label="切换桌宠">
                     <template x-for="(pet, id) in characters" :key="id">
                         <button type="button" class="character-dot" :style="'--character-accent:' + pet.accent"
-                                :aria-label="pet.name" :title="pet.name" :aria-pressed="characterId === id"
-                                @click="choosePet(id)"></button>
+                                :aria-label="'切换桌宠：' + pet.name" :title="'切换桌宠：' + pet.name + '（' + pet.title + '）'"
+                                :aria-pressed="characterId === id"
+                                @click="choosePet(id)" x-text="characterLabel(id)"></button>
                     </template>
                 </div>
                 <button type="button" class="compact interact-btn" x-show="mode === 'pet' && interactAction"
                         @click="triggerSignatureInteract()"
                         x-text="busy ? '✨ 打气加油' : interactAction.icon + ' ' + interactAction.label"></button>
+                <button type="button" class="compact" @click="cycleSurface()" x-text="surfaceLabel"
+                        :title="'切换面板样式：毛玻璃 / 实色 / 高对比（当前：' + surfaceLabel + '）'"
+                        :aria-label="'切换面板样式，当前' + surfaceLabel"></button>
+                <button type="button" class="compact" x-show="desktopMode" @click="hideCompanion()"
+                        title="隐藏到系统托盘，可随时从托盘重新显示"
+                        x-text="mode === 'pet' ? '隐藏桌宠' : '隐藏悬浮窗'"></button>
                 <button type="button" class="quit compact" x-show="desktopMode" @click="quitApp()"
                         x-text="confirmQuit ? '确认退出？' : '退出'"></button>
             </footer>

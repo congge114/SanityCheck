@@ -6,6 +6,12 @@
     const SIZE = 384;
     const FRAME_MS = 1000 / 60;
     const TRANSITION_SECONDS = .34;
+    const BLINK_MIN_SECONDS = 4.0;
+    const BLINK_MAX_SECONDS = 8.0;
+    const BLINK_DURATION_SECONDS = 0.20;
+    const CLICK_FEEDBACK_SECONDS = 0.26;
+    const DROP_REBOUND_SECONDS = 0.21;
+    const TAIL_LAG_SECONDS = 0.125;
     const JUMP_SECONDS = 2.6;
     const DROP_INTERVAL = .62;
     const PRISM_COLORS = ["#D680FF", "#6AD6FF", "#FFE078", "#FF92C2"];
@@ -19,7 +25,7 @@
     const normalize = (value) => clamp(Number(value) || 0, -1, 1);
     const channelDefaults = {
         scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0, tilt: 0, flipX: 1,
-        headLag: 0, pointerX: 0, pointerY: 0, auraAlpha: 0, shadowScale: 1, edgeReveal: 0.54, edgeSlide: 0.16,
+        headLag: 0, tailLag: 0, pointerX: 0, pointerY: 0, auraAlpha: 0, shadowScale: 1, edgeReveal: 0.54, edgeSlide: 0.16,
     };
 
     // Integrate the damped oscillator analytically. The result remains stable after a skipped frame.
@@ -481,6 +487,8 @@
             }
             if (!this.ctx) return;
             this.active = options.active !== false;
+            this.paused = false;
+            this.frame = null;
             this.getPointer = options.getPointer;
             this.pointer = { x: 0, y: 0 };
             this.dragVelocity = { x: 0, y: 0 };
@@ -490,6 +498,8 @@
             this.blinkAt = Infinity;
             this.blinkDouble = false;
             this.transition = null;
+            this.clickFeedback = null;
+            this.dropRebound = null;
             this.requested = {};
             this.latestToken = 0;
             this.dust = [];
@@ -508,6 +518,7 @@
             root.addEventListener?.("resize", this.onResize);
             this.onFrame = (now) => {
                 this.frame = null;
+                if (!this.active) return;
                 // rAF follows the display. Cap production work at 60 fps on high-refresh panels.
                 if (this.nextFrame == null || now >= this.nextFrame - 1) {
                     const elapsed = this.lastFrame == null ? FRAME_MS : now - this.lastFrame;
@@ -531,27 +542,80 @@
 
         invalidate() {
             if (!this.active || !this.ctx || this.frame != null) return;
-            this.frame = root.requestAnimationFrame(this.onFrame);
+            if (this.reducedMotion) this.draw();
+            else this.frame = root.requestAnimationFrame(this.onFrame);
         }
 
         setActive(active) {
             if (Boolean(active) === this.active) return;
-            this.active = Boolean(active);
+            if (active) this.resume();
+            else this.pause();
+        }
+
+        pause() {
+            if (!this.ctx) return;
+            if (this.frame != null) root.cancelAnimationFrame(this.frame);
+            this.frame = null;
             this.lastFrame = this.nextFrame = null;
-            if (this.active) this.invalidate();
-            else {
-                if (this.frame != null) root.cancelAnimationFrame(this.frame);
-                this.frame = null;
+            this.active = false;
+            this.paused = true;
+            this.transition = this.clickFeedback = this.dropRebound = null;
+            this.dust.length = this.sparks.length = 0;
+            this.dragVelocity = { x: 0, y: 0 };
+            this.setPointer(0, 0);
+            this.setHover(false);
+            this.resetDrool();
+            for (const [key, value] of Object.entries(channelDefaults)) {
+                this.rig[key] = { value, velocity: 0 };
             }
         }
 
+        resume() {
+            if (!this.ctx) return;
+            this.active = true;
+            this.paused = false;
+            this.poseTime = 0;
+            this.scheduleNextBlink();
+            this.invalidate();
+        }
+
         setReducedMotion(alwaysStatic) {
+            if (!this.ctx) return;
             this.reducedMotion = Boolean(alwaysStatic);
             this.resetDrool();
             this.dust.length = 0;
             this.sparks.length = 0;
-            if (this.reducedMotion) this.transition = null;
+            if (this.reducedMotion) {
+                if (this.frame != null) root.cancelAnimationFrame(this.frame);
+                this.frame = null;
+                this.lastFrame = this.nextFrame = null;
+                this.transition = this.clickFeedback = this.dropRebound = null;
+            } else this.scheduleNextBlink();
             this.invalidate();
+        }
+
+        triggerClickFeedback() {
+            if (this.reducedMotion || !this.state || this.paused || this.state.pose === "dragging") {
+                this.clickFeedback = null;
+                return;
+            }
+            this.clickFeedback = {
+                elapsed: 0, duration: CLICK_FEEDBACK_SECONDS,
+                pose: art.PET_CHARACTERS[this.state.characterId].clickPose ?? "chat",
+            };
+            this.invalidate();
+        }
+
+        getDiagnostics() {
+            const { pose = null, characterId = null } = this.state ?? {};
+            const character = art.PET_CHARACTERS[characterId];
+            return {
+                active: Boolean(this.active), reducedMotion: Boolean(this.reducedMotion), pose, characterId,
+                blinkPose: character?.blinkPose ?? null, clickPose: character?.clickPose ?? null,
+                nextBlinkInSec: Number.isFinite(this.blinkAt) ? Math.max(0, this.blinkAt - this.time) : null,
+                clickFeedbackActive: Boolean(this.clickFeedback), dropReboundActive: Boolean(this.dropRebound),
+                frameRunning: this.frame != null,
+            };
         }
 
         setPointer(x, y) { this.pointer = { x: normalize(x), y: normalize(y) }; }
@@ -584,6 +648,9 @@
 
         commitState(next, image, restart) {
             const previous = this.state;
+            if (next.pose === "dragging" || previous?.characterId !== next.characterId) {
+                this.clickFeedback = this.dropRebound = null;
+            }
             const changed = !previous || previous.pose !== next.pose || previous.characterId !== next.characterId ||
                 previous.motion !== next.motion || (next.pose === "chat" && previous.chatVariant !== next.chatVariant) || restart;
             const sameEdgePeek = Boolean(
@@ -592,7 +659,7 @@
             );
             if (changed && !sameEdgePeek) {
                 this.dust.length = 0;
-                if (previous && !this.reducedMotion) {
+                if (previous && !this.reducedMotion && !this.paused) {
                     const from = this.transition ? this.captureSprite() : this.image;
                     const fromAnchor = this.edgeAnchor();
                     const fromVAnchor = this.verticalEdgeAnchor();
@@ -601,6 +668,7 @@
                         fromPose: previous.pose, fromMotion: previous.motion, toPose: next.pose, toMotion: next.motion,
                     };
                     if (previous.pose === "dragging" && next.pose !== "dragging") {
+                        this.dropRebound = { elapsed: 0, duration: DROP_REBOUND_SECONDS };
                         this.spawnDust(.38);
                         this.spawnDust(.62);
                     } else if (next.pose === "degraded") this.spawnDust(.5);
@@ -611,8 +679,7 @@
                     else this.spawnSparks([art.PET_CHARACTERS[next.characterId].accent], 3);
                 }
                 this.poseTime = 0;
-                this.blinkAt = this.time + 2.6 + Math.random() * 2.6;
-                this.blinkDouble = Math.random() < .18;
+                this.scheduleNextBlink();
                 this.resetDrool();
             }
             this.state = next;
@@ -623,14 +690,14 @@
         mixSprites(from, to, blend) {
             if (from === to || blend === 1) return to;
             if (blend === 0) return from;
-            if (!this.blendCanvas) {
-                this.blendCanvas = this.canvas.ownerDocument.createElement("canvas");
-                this.blendCanvas.width = this.blendCanvas.height = SIZE;
-                this.blendCtx = this.blendCanvas.getContext("2d");
+            const buffer = from === this.blendCanvas ? "feedbackCanvas" : "blendCanvas";
+            if (!this[buffer]) {
+                this[buffer] = this.canvas.ownerDocument.createElement("canvas");
+                this[buffer].width = this[buffer].height = SIZE;
             }
             // Blend premultiplied colors once before deformation. Two source-over draws
             // would thin opaque areas at the midpoint and reveal the desktop through them.
-            const ctx = this.blendCtx;
+            const ctx = this[buffer].getContext("2d");
             ctx.clearRect(0, 0, SIZE, SIZE);
             ctx.globalAlpha = 1 - blend;
             ctx.drawImage(from, 0, 0);
@@ -639,7 +706,7 @@
             ctx.drawImage(to, 0, 0);
             ctx.globalAlpha = 1;
             ctx.globalCompositeOperation = "source-over";
-            return this.blendCanvas;
+            return this[buffer];
         }
 
         currentSprite() {
@@ -670,11 +737,13 @@
         }
 
         advance(dt) {
+            if (this.paused) return;
             dt = clamp(dt, 0, .05);
             this.effectDt = dt;
             this.time += dt;
             const before = this.poseTime;
             this.poseTime += dt;
+            const dragRelease = this.transition?.fromPose === "dragging" && this.transition.toPose !== "dragging";
             if (this.transition) {
                 this.transition.elapsed += dt;
                 if (this.transition.elapsed >= TRANSITION_SECONDS) this.transition = null;
@@ -781,16 +850,12 @@
                 targets.scaleY += .05 * Math.sin(t * 2.3);
             }
 
-            if (this.transition) {
-                const { elapsed, fromPose, fromMotion, toPose, toMotion } = this.transition;
+            if (this.transition && !dragRelease) {
+                const { elapsed, fromMotion, toPose, toMotion } = this.transition;
                 const progress = elapsed / TRANSITION_SECONDS;
                 const crouch = Math.sin(Math.PI * smooth(progress / .53));
                 const rebound = Math.sin(Math.PI * smooth((progress - .23) / .77));
-                if (fromPose === "dragging" && toPose !== "dragging") {
-                    targets.scaleY -= .16 * crouch;
-                    squashWidth = .14 * crouch;
-                    targets.offsetY += .035 * crouch - .06 * rebound;
-                } else if (toPose === "degraded") {
+                if (toPose === "degraded") {
                     targets.scaleY -= .14 * rebound;
                     squashWidth = .12 * rebound;
                     targets.offsetY += .045 * rebound;
@@ -826,7 +891,33 @@
                 }
             }
 
-            targets.scaleY += speaking ? .016 * Math.sin(t * 15) : .006 * Math.sin(this.time * 2.1);
+            if (this.dropRebound) {
+                const drop = this.dropRebound;
+                drop.elapsed += dt;
+                if (drop.elapsed >= drop.duration) this.dropRebound = null;
+                else {
+                    const progress = drop.elapsed / drop.duration;
+                    const crouch = Math.sin(Math.PI * smooth(progress / .53));
+                    const rebound = Math.sin(Math.PI * smooth((progress - .23) / .77));
+                    targets.scaleY -= .11 * crouch;
+                    squashWidth = Math.max(squashWidth, .09 * crouch);
+                    targets.offsetY += .026 * crouch - .034 * rebound;
+                }
+            }
+            if (this.clickFeedback) {
+                const feedback = this.clickFeedback;
+                feedback.elapsed += dt;
+                if (feedback.elapsed >= feedback.duration) this.clickFeedback = null;
+                else {
+                    const pulse = Math.sin(Math.PI * smooth(feedback.elapsed / feedback.duration));
+                    const sideDir = this.state.bubbleSide === "left" ? -1 : 1;
+                    targets.offsetY -= .024 * pulse;
+                    targets.scaleY += .032 * pulse;
+                    targets.tilt += sideDir * .045 * pulse;
+                }
+            }
+            if (speaking) targets.scaleY += .016 * Math.sin(t * 15);
+            else if (pose !== "idle" || edgeSide) targets.scaleY += .006 * Math.sin(this.time * 2.1);
             targets.scaleX = 1 / Math.sqrt(targets.scaleY);
             if (squashWidth > 0) targets.scaleX = Math.max(1 + squashWidth, targets.scaleX);
             if (this.hovering && !this.state.edgeSide && pose !== "dragging") {
@@ -834,8 +925,17 @@
                 targets.tilt += .028 * targets.pointerX;
             }
             targets.headLag = this.rig.tilt.value * -.85;
+            const hasTail = art.PET_CHARACTERS[this.state.characterId].tailSprite;
+            if (hasTail) targets.tailLag = this.rig.tilt.value;
             targets.shadowScale = clamp(1 + 2.3 * targets.offsetY, .48, 1.15);
             for (const key of Object.keys(channelDefaults)) {
+                if (key === "tailLag") {
+                    if (hasTail) {
+                        this.rig.tailLag = springStep(this.rig.tailLag, targets.tailLag,
+                            1 / TAIL_LAG_SECONDS ** 2, 2 / TAIL_LAG_SECONDS, dt);
+                    }
+                    continue;
+                }
                 const lag = ["headLag", "tilt", "pointerX", "pointerY"].includes(key);
                 const peekSpring = key === "edgeReveal" || key === "edgeSlide";
                 const stiffness = key === "offsetY" && motion === "jump-twice" ? 1700 : peekSpring ? 240 : lag ? 175 : 760;
@@ -864,22 +964,25 @@
             for (let i = -1; i <= 1; i++) this.dust.push({ x: x + i * .025, vx: i * .12, age: 0 });
         }
 
+        scheduleNextBlink() {
+            this.blinkAt = this.time + BLINK_MIN_SECONDS + Math.random() * (BLINK_MAX_SECONDS - BLINK_MIN_SECONDS);
+            this.blinkDouble = Math.random() < 0.16;
+        }
+
         blinkAlpha() {
-            if (this.reducedMotion || this.transition
-                || !["idle", "edge_bottom", "edge_bottom_peek", "edge_top", "edge_top_peek"].includes(this.state.pose)
-                || this.time < this.blinkAt
-                || !art.PET_CHARACTERS[this.state.characterId].hasBlink) return 0;
+            if (this.paused || this.reducedMotion || this.transition || this.clickFeedback || this.dropRebound
+                || !["idle", "edge_bottom", "edge_bottom_peek", "edge_top", "edge_top_peek"].includes(this.state?.pose)
+                || this.time < this.blinkAt) return 0;
             let phase = this.time - this.blinkAt;
-            if (this.blinkDouble && phase >= .25) phase -= .25;
-            if (phase >= .145) {
-                if (!this.blinkDouble || this.time - this.blinkAt >= .395) {
-                    this.blinkAt = this.time + 2.6 + Math.random() * 2.6;
-                    this.blinkDouble = Math.random() < .18;
-                }
+            const repeatAt = BLINK_DURATION_SECONDS + .05;
+            if (this.blinkDouble && phase >= repeatAt) phase -= repeatAt;
+            if (phase >= BLINK_DURATION_SECONDS) {
+                if (!this.blinkDouble || this.time - this.blinkAt >= repeatAt + BLINK_DURATION_SECONDS) this.scheduleNextBlink();
                 return 0;
             }
-            if (phase < .035) return smooth(phase / .035);
-            return phase < .100 ? 1 : 1 - smooth((phase - .100) / .045);
+            const peak = art.PET_CHARACTERS[this.state.characterId].hasBlink ? 1 : .85;
+            if (phase < .04) return peak * smooth(phase / .04);
+            return phase < .15 ? peak : peak * (1 - smooth((phase - .15) / .05));
         }
 
         draw() {
@@ -893,6 +996,8 @@
             ctx.setTransform(pixelWidth / w, 0, 0, pixelHeight / h, 0, 0);
             ctx.clearRect(0, 0, w, h);
             if (!this.image) return;
+            const { characterId, pose } = this.state;
+            const character = art.PET_CHARACTERS[characterId];
 
             const anchor = this.edgeAnchor();
             const edgeSide = anchor < 0 ? "left" : "right";
@@ -915,7 +1020,8 @@
             const flip = lerp(channel("flipX"), 1, edgeWeight);
             const params = {
                 size, scaleX, scaleY, time, pointerX: channel("pointerX"), pointerY: channel("pointerY"),
-                headLag: channel("headLag"), edgeSide, edgeWeight, wave: this.reducedMotion ? 0 : 1,
+                headLag: channel("headLag"), edgeSide, edgeWeight,
+                wave: this.reducedMotion || (pose === "idle" && !this.state.edgeSide) ? 0 : 1,
                 lean: 0,
                 flying: ["float", "jump-twice", "levitate", "spin", "magic"].includes(this.state.motion),
             };
@@ -969,16 +1075,32 @@
             ctx.rotate(rotation);
             ctx.scale(spriteFlip, 1);
             ctx.translate(-params.size * .5, localY);
-            drawDeformedSprite(ctx, this.currentSprite(), params);
+            const tail = character.tailSprite && loadImage(character.tailSprite).image;
+            if (tail) {
+                ctx.save();
+                ctx.translate(params.size * .5, -localY);
+                ctx.rotate(channel("tailLag"));
+                ctx.translate(-params.size * .5, localY);
+                drawDeformedSprite(ctx, tail, params);
+                ctx.restore();
+            }
+            let sprite = this.currentSprite();
+            const feedback = this.clickFeedback;
+            if (feedback && !this.reducedMotion) {
+                const feedbackImage = loadImage(`/static/pets/${characterId}/${feedback.pose}.webp`).image;
+                if (feedbackImage && sprite !== feedbackImage) {
+                    sprite = this.mixSprites(sprite, feedbackImage, Math.sin(Math.PI * smooth(feedback.elapsed / feedback.duration)));
+                }
+            }
+            drawDeformedSprite(ctx, sprite, params);
             const blink = this.blinkAlpha();
-            const blinkImage = blink && spriteFor(this.state.characterId, "blink").image;
+            const blinkImage = blink && spriteFor(characterId, character.blinkPose).image;
             if (blinkImage) {
                 ctx.globalAlpha = blink;
                 drawDeformedSprite(ctx, blinkImage, params);
             }
             ctx.restore();
 
-            const character = art.PET_CHARACTERS[this.state.characterId];
             const layout = spriteLayout(params);
             const projectPoint = (px, py) => {
                 const rawX = layout.left + layout.width * px / 100;
@@ -1192,7 +1314,10 @@
         }
     }
 
-    const api = { PetCanvasAnimator, preloadCharacter, drawDeformedSprite, springStep, computeTransitionBlend, stepDroolPhysics, computeDoubleJumpArc };
+    const api = {
+        PetCanvasAnimator, preloadCharacter, drawDeformedSprite, springStep, computeTransitionBlend, stepDroolPhysics, computeDoubleJumpArc,
+        BLINK_MIN_SECONDS, BLINK_MAX_SECONDS, BLINK_DURATION_SECONDS, CLICK_FEEDBACK_SECONDS, DROP_REBOUND_SECONDS, TAIL_LAG_SECONDS,
+    };
     if (typeof window !== "undefined") window.SanityPetAnimator = api;
     if (typeof module !== "undefined") module.exports = api;
 })();

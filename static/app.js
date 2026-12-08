@@ -176,7 +176,7 @@ const DEFAULT_SETTINGS = {
     judge_enabled: false, judge_provider: "openai_api", judge_base_url: JUDGE_URLS.openai_api,
     judge_model: null, judge_api_key_env: "SANITYCHECK_JUDGE_API_KEY", judge_api_key_set: false,
     companion_mode: "pet", pet_character: "codex", pet_follow_agent: false, pet_size: "md", companion_on_top: true,
-    companion_hide_taskbar: true,
+    companion_hide_taskbar: true, companion_surface: "glass",
     pet_edge_cling_enabled: true, pet_edge_cling_delay_sec: 35,
     auto_check_updates: true, launch_at_login: false, launch_at_login_supported: true, launch_at_login_reason: null,
     ignored_update_version: null,
@@ -202,6 +202,9 @@ const PET_PREVIEW_MOODS = [
     { id: "degraded", label: "降智流口水" },
 ];
 const PET_SIZE_OPTIONS = [{ id: "sm", label: "小巧" }, { id: "md", label: "标准" }, { id: "lg", label: "偏大" }];
+const COMPANION_SURFACE_OPTIONS = [
+    { id: "glass", label: "毛玻璃" }, { id: "solid", label: "实色" }, { id: "high_contrast", label: "高对比" },
+];
 const PET_EDGE_DELAY_OPTIONS = [
     { value: 15, label: "15 秒" }, { value: 35, label: "35 秒" },
     { value: 60, label: "1 分钟" }, { value: 120, label: "2 分钟" }, { value: 300, label: "5 分钟" },
@@ -209,7 +212,7 @@ const PET_EDGE_DELAY_OPTIONS = [
 const PET_PREVIEW_SCORES = { full: 96.8, pass: 82.4, degraded: 46.5 };
 const UI_ONLY_CONFIG_KEYS = new Set([
     "theme", "notifications_enabled", "companion_mode", "pet_character", "pet_follow_agent", "pet_size",
-    "companion_on_top", "companion_hide_taskbar", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
+    "companion_on_top", "companion_hide_taskbar", "companion_surface", "pet_edge_cling_enabled", "pet_edge_cling_delay_sec",
     "auto_check_updates", "launch_at_login", "ignored_update_version",
     "tokenizer_fingerprint_enabled", "tokenizer_abort_on_mismatch",
 ]);
@@ -218,7 +221,7 @@ const SETTINGS_FIELD_TABS = {
     auto_check_updates: "general", launch_at_login: "general", ignored_update_version: "general",
     tokenizer_fingerprint_enabled: "general", tokenizer_abort_on_mismatch: "general",
     companion_mode: "companion", pet_character: "companion", pet_follow_agent: "companion", pet_size: "companion",
-    companion_on_top: "companion", companion_hide_taskbar: "companion",
+    companion_on_top: "companion", companion_hide_taskbar: "companion", companion_surface: "companion",
     pet_edge_cling_enabled: "companion", pet_edge_cling_delay_sec: "companion",
     codex_binary: "agents", codex_model: "agents", claude_binary: "agents", gemini_binary: "agents",
     openai_api_base_url: "agents", openai_api_key_env: "agents", openai_api_key: "agents",
@@ -399,7 +402,8 @@ window.sanityDashboard = function () {
         chartReady: Boolean(window.Chart), tab: "history", historyTier: "", historyModel: "", historyOffset: 0,
         knownHistoryModels: [],
         historyTotal: 0, historyRows: [], historyLoading: false, baseline: null,
-        compareIds: [], comparison: null, comparing: false, comparisonMetrics: COMPARISON_METRICS,
+        compareIds: [], compareMeta: {}, showHiddenCompare: false, comparison: null, comparing: false, comparisonMetrics: COMPARISON_METRICS,
+        companionSurfaceOptions: COMPANION_SURFACE_OPTIONS,
         notice: null, clipboardText: "",
         updateState: null, updateChecking: false,
         authCache: null, authReset: null, authError: "", authLoading: false, authResetting: false, authConfirm: null,
@@ -1880,6 +1884,10 @@ window.sanityDashboard = function () {
                 this.historyRows = page.runs.map(row => ({
                     ...row, purity: reportCache.get(row.run_id)?.network_report?.ippure?.purity_score ?? null,
                 }));
+                for (const row of this.historyRows) {
+                    if (this.compareIds.includes(row.run_id)) this.rememberCompareRow(row);
+                }
+                if (!this.hiddenCompareIds.length) this.showHiddenCompare = false;
                 if (this.tab === "history") this.queueChart();
                 const completed = page.runs.filter(row => row.status !== "running");
                 for (let i = 0; i < completed.length; i += 6) {
@@ -1926,9 +1934,94 @@ window.sanityDashboard = function () {
             if (tab === "sniffer") this.refreshSniffer(true);
             this.queueChart();
         },
-        toggleCompare(runId) {
-            if (this.compareIds.includes(runId)) this.compareIds = this.compareIds.filter(id => id !== runId);
-            else if (this.compareIds.length < 4) this.compareIds = [...this.compareIds, runId];
+        get hasHistoryFilter() {
+            return Boolean(this.historyAgent || this.historyTier || this.historyModel);
+        },
+        get visibleCompareIds() {
+            const visible = new Set(this.historyRows.map(row => row.run_id));
+            return this.compareIds.filter(id => visible.has(id));
+        },
+        get hiddenCompareIds() {
+            const visible = new Set(this.historyRows.map(row => row.run_id));
+            return this.compareIds.filter(id => !visible.has(id));
+        },
+        get hiddenCompareItems() {
+            return this.hiddenCompareIds.map(runId => {
+                const meta = this.compareMeta[runId];
+                if (!meta) return { run_id: runId, label: runId.slice(0, 12), detail: runId };
+                const target = meta.codex_model || this.agentName(meta.agent_id);
+                const status = meta.status && meta.status !== "completed" ? ` · ${this.statusLabel(meta.status)}` : "";
+                const label = `${this.agentName(meta.agent_id)} · ${target}${status}`;
+                const detail = [
+                    this.agentName(meta.agent_id), meta.codex_model || "默认模型",
+                    this.historyTierLabel(meta), this.statusLabel(meta.status),
+                    this.time(meta.completed_at ?? meta.started_at, true),
+                ].filter(Boolean).join(" · ");
+                return { run_id: runId, label, detail };
+            });
+        },
+        rememberCompareRow(row) {
+            if (!row?.run_id) return;
+            this.compareMeta = {
+                ...this.compareMeta,
+                [row.run_id]: {
+                    run_id: row.run_id, agent_id: row.agent_id, codex_model: row.codex_model,
+                    tier: row.tier, suite_id: row.suite_id, status: row.status,
+                    started_at: row.started_at, completed_at: row.completed_at,
+                    sanity_score: row.sanity_score,
+                },
+            };
+        },
+        toggleCompare(rowOrId) {
+            const runId = typeof rowOrId === "string" ? rowOrId : rowOrId?.run_id;
+            if (!runId) return;
+            if (this.compareIds.includes(runId)) {
+                this.removeCompareId(runId);
+            } else if (this.compareIds.length < 4) {
+                const row = typeof rowOrId === "object" ? rowOrId : this.historyRows.find(item => item.run_id === runId);
+                if (row) this.rememberCompareRow(row);
+                this.compareIds = [...this.compareIds, runId];
+            }
+        },
+        removeCompareId(runId) {
+            this.compareIds = this.compareIds.filter(id => id !== runId);
+            const nextMeta = { ...this.compareMeta };
+            delete nextMeta[runId];
+            this.compareMeta = nextMeta;
+            if (!this.hiddenCompareIds.length) this.showHiddenCompare = false;
+        },
+        removeHiddenCompareIds() {
+            const hidden = new Set(this.hiddenCompareIds);
+            this.compareIds = this.compareIds.filter(id => !hidden.has(id));
+            const nextMeta = { ...this.compareMeta };
+            for (const id of hidden) delete nextMeta[id];
+            this.compareMeta = nextMeta;
+            this.showHiddenCompare = false;
+        },
+        clearCompareIds() {
+            this.compareIds = [];
+            this.compareMeta = {};
+            this.showHiddenCompare = false;
+        },
+        compareMetric(value, kind = "score") {
+            if (!Number.isFinite(value)) return "未测";
+            if (kind === "ms") return this.ms(value);
+            if (kind === "count") return this.count(value);
+            return this.fmt(value, 1);
+        },
+        compareAttribution(run) {
+            if (run?.attribution_title) return run.attribution_title;
+            if (run?.status === "failed") return "运行失败";
+            if (run?.status === "cancelled") return "已中止";
+            return "—";
+        },
+        compareCaseCell(row, runId) {
+            const score = row?.scores?.[runId];
+            if (Number.isFinite(score)) return this.fmt(score, 1);
+            const status = row?.statuses?.[runId];
+            if (status === "error") return "报错 · 未测";
+            if (status === "cancelled") return "已中止";
+            return "未测";
         },
         async compareSelected() {
             if (this.compareIds.length < 2 || this.comparing) return;
@@ -2034,15 +2127,28 @@ window.sanityDashboard = function () {
                     type: "bar",
                     data: {
                         labels: this.comparisonMetrics.map(([, label]) => label),
-                        datasets: this.comparison.runs.map((run, index) => ({
-                            label: `${index + 1}. ${run.codex_model ?? this.agentName(run.agent_id)}`,
-                            data: this.comparisonMetrics.map(([key]) => run[key]),
-                            backgroundColor: colors[index % colors.length], borderRadius: 5,
-                        })),
+                        datasets: this.comparison.runs.map((run, index) => {
+                            const statusSuffix = run.status && run.status !== "completed"
+                                ? `（${this.statusLabel(run.status)}）` : "";
+                            return {
+                                label: `${index + 1}. ${run.codex_model ?? this.agentName(run.agent_id)}${statusSuffix}`,
+                                data: this.comparisonMetrics.map(([key]) => Number.isFinite(run[key]) ? run[key] : null),
+                                backgroundColor: colors[index % colors.length], borderRadius: 5,
+                            };
+                        }),
                     },
                     options: {
                         responsive: true, maintainAspectRatio: false, animation: false,
-                        plugins: { legend: { labels: { color: dark ? "#C7C7CC" : "#48484C" } } },
+                        plugins: {
+                            legend: { labels: { color: dark ? "#C7C7CC" : "#48484C" } },
+                            tooltip: {
+                                callbacks: {
+                                    label: context => context.raw == null
+                                        ? `${context.dataset.label}：未测`
+                                        : `${context.dataset.label}：${this.fmt(context.raw, 1)}`,
+                                },
+                            },
+                        },
                         scales: {
                             x: { ticks: { color: tickColor }, grid: { color: gridColor } },
                             y: { min: 0, max: 100, ticks: { color: tickColor }, grid: { color: gridColor } },

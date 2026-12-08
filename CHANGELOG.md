@@ -9,10 +9,9 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`
-  - 最新 Tag：`v3.5.3`（驻留桌宠隐藏 macOS Dock / Windows 任务栏图标、跨平台开机自启、全评测结果点击 1 分钟自动恢复正常模式）
+  - 主分支：`main`（当前版本 `v3.5.4`，最新已发布 Tag：`v3.5.3`）
 - **验证基线**：
-  - `pytest -q`：**841 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**846 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；53 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -62,6 +61,29 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.4` — 2026-12-08（桌宠/悬浮窗面板误收起与 Windows 悬浮窗白边修复、历史对比语义与筛选一致性修复、隐藏托盘/实色表面与三角色桌宠动效升级）
+- **修复桌宠/悬浮窗快捷面板点设置误收起与档位未生效**（`static/companion.html`、`static/companion.css`、`static/companion.js`、`core/desktop_shell.py`、`tests/test_companion.py`）：
+  - 将面板内「当前模型」「默认强度」由触发 WebView2 顶层原生弹窗导致窗口 `blur` 的 `<select>` 替换为面板内可控的无障碍自定义下拉列表（`role="combobox"` / `role="listbox"`，支持键盘上下/回车/Esc 与点击外部先关下拉再关面板），并将档位切换封装为带选中反馈的 `selectTier()`。
+  - 修复 `onWindowBlur` / `blurTimer` 在窗口重获焦点或操作面板内部时未取消、以及悬停自动关闭在交互态误触发的问题；补齐 `window.__sanityCompanionEvents` 与 `log_companion_event()` 收起归因日志。
+  - Windows 端在切模式/展开收起及窗口几何变化后调用 WebView2 `NotifyParentWindowPositionChanged()`，保持命中与输入坐标同步。
+- **修复 Windows 11 切到悬浮窗后圆角外与状态条旁残留白块**（`core/desktop_shell.py`、`static/companion.js`、`static/companion.css`、`tests/test_companion.py`）：
+  - Windows 端 `_sync_win32_hit_region_on_ui` 改用 `GetDpiForWindow` 与真实客户区缩放同步 `SetWindowRgn`，支持 6 元组 `[x, y, w, h, radius, pad]` 通过 `CreateRoundRectRgn` 精确贴合悬浮窗 `20px` 圆角且取消外扩 `24px` 边距，彻底裁除圆角外与收起状态条旁的白底残留并保持透明区域点击穿透。
+  - Windows 伴侣窗尺寸变化与切模式后在 WinForms UI 线程同步刷新 `DwmExtendFrameIntoClientArea` 与客户区重绘。
+- **修复失败历史记录在横向对比中伪装为有效成绩 & 历史筛选隐藏已选记录**（`api/routes.py`、`static/index.html`、`static/app.js`、`static/styles.css`、`tests/test_api_ws.py`）：
+  - `/api/compare` 返回每条运行的 `status`、`error_message` 与单题 `statuses`，无有效样本的指标以 `null` 表达而非 `0.0` / `0 ms` / `0`，同时严格区分缺失值与真实 `0` 并保留失败/中止前已采到的部分指标；前端对比表头展示运行状态徽章，未测项显示「未测」且不以零值绘图。
+  - 历史趋势跨筛选对比新增「当前筛选隐藏 N 条」提示条，支持一键展开查看、单条取消或「移除隐藏项」，确保可见计数、隐藏项与对比输入完全透明一致。
+- **体验改进：独立「隐藏桌宠/悬浮窗」托盘入口、实色/高对比表面与角色名称标识**（`core/config.py`、`core/desktop_shell.py`、`api/routes.py`、`static/companion.{html,css,js}`、`static/index.html`、`static/app.js`、`static/styles.css`）：
+  - 新增独立「隐藏桌宠 / 隐藏悬浮窗」按钮与 `/api/desktop/companion/hide` 接口，并与系统托盘（Windows `NotifyIcon` / macOS `NSStatusItem`）联动，支持「显示桌宠 / 悬浮窗」「显示主面板」「退出」，不再让「收起」或「退出」兼职隐藏。
+  - 新增 `companion_surface` 配置项（`glass` 液态玻璃 / `solid` 实色 / `high_contrast` 高对比）及面板顶部快捷切换，提升动态与亮色壁纸下的可读性；底部三角色切换点升级为带明确名称（Codex / Gemini / Claude）与悬停提示的可访问胶囊按钮。
+- **三角色桌宠动效改进（Codex 首发验证，Gemini / Claude 复用同一套状态逻辑）**（`static/pet-art.js`、`static/pet-animator.js`、`static/companion.js`、`tests/test_companion.py`）：
+  - **待机**：移除站立 `idle` 下的整图持续上下漂浮，改为每 4–8 秒不规则眨眼（约 200ms 曲线，复用现有 `blink.webp` / `pat.webp` 资源，并预留分层尾巴 `125ms` 延迟跟摆钩子 `TAIL_LAG_SECONDS`）。
+  - **点击**：点击开/关快捷面板立即触发 260ms 眯眼/抬手反馈（`chat.webp` / `full.webp`），绝不阻塞面板立即开关，快速连点刷新而非堆积排队。
+  - **拖拽**：拖动开始即暂停待机/轻拍/互动小动作，保持立绘跟手且不改动原有拖拽与命中区逻辑；松手后仅对画布立绘播放 210ms 轻微回弹，不移动真实窗口或落点，且拖动松手绝不误开面板。
+  - **隐藏暂停与减少动态效果**：桌宠隐藏或页面不可见时停掉 `rAF` 与所有计时器并清空瞬态动作，恢复后从 `idle` 干净继续不补播；实时尊重系统 `prefers-reduced-motion: reduce`，关闭循环与回弹同时保留全部面板交互，并提供 `window.__sanityPetDiagnostics()` 观测接口。
+- **测试验证**：本机 macOS 全量 `pytest -q` **846 passed, 3 skipped, 0 failed**，`scripts/build_app.py --check` **11/11 PASS**，`node --check` 4 份 JS **OK**；macOS 本地浏览器实测三角色完整流程通过，Windows 11 真机/打包版表现待基于同提交 CI 产物实测验证。
+
+---
 
 ### `v3.5.3` — 2026-12-08（桌宠驻留隐藏 Dock / 任务栏图标、跨平台开机自启与全结果点击 1 分钟自动恢复）
 - **化为桌宠 / 悬浮窗时隐藏 macOS Dock 与 Windows 任务栏图标**（`core/config.py`、`core/desktop_shell.py`、`static/index.html`、`static/app.js`、`tests/test_companion.py`）：

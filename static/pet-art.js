@@ -23,6 +23,7 @@
         codex: {
             id: "codex", name: "Codex 酱", title: "GPT 娘 · 六边形前辈", personality: "全能靠谱 · 班味高情商",
             accent: "#7A8FA8", hasBlink: true, mouth: { x: 46, y: 43.5 }, degradedMouth: { x: 42.4, y: 56.8 },
+            blinkPose: "blink", clickPose: "chat",
             derpEyes: {
                 skin: "#FDF5F2",
                 left: { x: 39.0, y: 39.2, rx: 4.7, ry: 4.1, tilt: -3, iris: "#8D97DC", ring: "#575F9E" },
@@ -129,6 +130,7 @@
         gemini: {
             id: "gemini", name: "Gemini 酱", title: "多模态少女 · 魔术师", personality: "灵动花哨 · 反重力玩梗",
             accent: "#7B5CD6", hasBlink: false, mouth: { x: 56.5, y: 44.5 },
+            blinkPose: "pat", clickPose: "full",
             derpEyes: {
                 skin: "#FDF1EB",
                 left: { x: 48.9, y: 41.7, rx: 4.7, ry: 4.2, tilt: -9, iris: "#D24491", ring: "#822057" },
@@ -235,6 +237,7 @@
         claude: {
             id: "claude", name: "Claude 酱", title: "圣女大小姐 · 原则派", personality: "温和谨慎 · 抱着 Clawd",
             accent: "#E88B3D", hasBlink: true, mouth: { x: 45.5, y: 40.5 },
+            blinkPose: "blink", clickPose: "chat",
             derpEyes: {
                 skin: "#FDEEE5",
                 left: { x: 37.0, y: 35.6, rx: 4.8, ry: 4.1, tilt: -8, iris: "#C2722E", ring: "#6E3812" },

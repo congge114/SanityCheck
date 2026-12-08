@@ -1196,6 +1196,36 @@ details[open] > summary .chevron { transform: rotate(180deg); }
 .judge-summary .chip { white-space: normal; }
 .judge-settings-link { justify-self: start; }
 .compare-actions { margin: 10px 14px; }
+.compare-hidden-toggle { color: var(--accent); font-weight: 500; }
+.compare-hidden-tray {
+    margin: -4px 14px 10px;
+    padding: 8px 12px;
+    border: 1px dashed var(--border-hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-inset);
+    display: grid;
+    gap: 6px;
+    font-size: 12px;
+}
+.compare-hidden-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.compare-hidden-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 3px 8px;
+}
+.compare-chip-remove {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 13px;
+    line-height: 1;
+    opacity: .75;
+}
+.compare-chip-remove:hover { opacity: 1; }
 .history-entry { display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; }
 .history-entry > input { margin: 0 auto; width: 14px; height: 14px; accent-color: var(--accent); }
 .comparison-matrix { overflow-x: auto; padding: 8px 14px 16px; }
@@ -1210,6 +1240,15 @@ details[open] > summary .chevron { transform: rotate(180deg); }
 }
 .comparison-matrix thead th { background: var(--surface-inset); font-weight: 600; }
 .comparison-matrix small { display: block; color: var(--text-muted); font-weight: 400; }
+.compare-col-head { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.compare-col-error {
+    color: var(--bad);
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.comparison-matrix td.unmeasured { color: var(--text-muted); font-style: italic; }
 .validator {
     border-top: 1px solid var(--border-hairline);
     padding-top: 9px;

@@ -889,16 +889,38 @@
                         <div x-show="tab === 'history'" class="history-list">
                             <div class="compare-actions" x-show="historyRows.length || compareIds.length">
                                 <span class="muted" x-text="'已选 ' + compareIds.length + ' / 4'"></span>
-                                <button type="button" class="btn btn-xs btn-ghost" :disabled="!compareIds.length || comparing" @click="compareIds = []">清空选择</button>
+                                <button type="button" class="btn btn-xs btn-ghost compare-hidden-toggle"
+                                        x-show="hiddenCompareIds.length"
+                                        :aria-expanded="showHiddenCompare"
+                                        @click="showHiddenCompare = !showHiddenCompare"
+                                        x-text="(hasHistoryFilter ? '当前筛选隐藏 ' : '其他页已选 ') + hiddenCompareIds.length + ' 条' + (showHiddenCompare ? '（收起）' : '（查看）')"></button>
+                                <button type="button" class="btn btn-xs btn-ghost"
+                                        x-show="hiddenCompareIds.length" :disabled="comparing"
+                                        @click="removeHiddenCompareIds()">移除隐藏项</button>
+                                <button type="button" class="btn btn-xs btn-ghost" :disabled="!compareIds.length || comparing" @click="clearCompareIds()">清空选择</button>
                                 <button type="button" class="btn btn-xs btn-primary" :disabled="compareIds.length < 2 || comparing"
                                         @click="compareSelected()" x-text="comparing ? '正在对比…' : '对比已选'"></button>
+                            </div>
+                            <div class="compare-hidden-tray" x-show="showHiddenCompare && hiddenCompareItems.length">
+                                <span class="muted">以下已选记录不在当前筛选列表中，点击 × 可取消：</span>
+                                <div class="compare-hidden-chips">
+                                    <template x-for="item in hiddenCompareItems" :key="item.run_id">
+                                        <span class="chip compare-hidden-chip" :title="item.detail">
+                                            <span x-text="item.label"></span>
+                                            <button type="button" class="compare-chip-remove"
+                                                    :disabled="comparing"
+                                                    :aria-label="'取消对比 ' + item.label"
+                                                    @click="removeCompareId(item.run_id)">×</button>
+                                        </span>
+                                    </template>
+                                </div>
                             </div>
                             <template x-for="row in historyRows" :key="row.run_id">
                               <div class="history-entry">
                                 <input type="checkbox" :checked="compareIds.includes(row.run_id)"
                                        :disabled="comparing || row.status === 'running' || (compareIds.length >= 4 && !compareIds.includes(row.run_id))"
                                        :aria-label="'选择对比 ' + (row.codex_model ?? agentName(row.agent_id)) + ' ' + time(row.started_at, true)"
-                                       @change="toggleCompare(row.run_id)">
+                                       @change="toggleCompare(row)">
                                 <button class="history-row" type="button" @click="openHistory(row.run_id)" :class="selectedHistory === row.run_id && 'current'">
                                     <time class="mono muted" x-text="time(row.completed_at ?? row.started_at, true)"></time>
                                     <span x-text="historyTierLabel(row)"></span>
@@ -925,10 +947,15 @@
                                         <th scope="col">指标与题目</th>
                                         <template x-for="(run, index) in (comparison?.runs ?? [])" :key="run.run_id">
                                             <th scope="col">
-                                                <span x-text="(index + 1) + '. ' + (run.codex_model ?? agentName(run.agent_id))"></span>
+                                                <div class="compare-col-head">
+                                                    <span x-text="(index + 1) + '. ' + (run.codex_model ?? agentName(run.agent_id))"></span>
+                                                    <span class="chip" :class="statusTone(run.status)" x-text="statusLabel(run.status)"></span>
+                                                </div>
                                                 <small x-text="[agentName(run.agent_id), historyTierLabel(run), time(run.started_at, true)].join(' · ')"></small>
                                                 <small x-text="run.profile_name ?? '—'"></small>
                                                 <small x-show="run.seed != null" x-text="'Seed ' + run.seed"></small>
+                                                <small class="compare-col-error" x-show="run.status && run.status !== 'completed' && run.error_message"
+                                                       :title="run.error_message" x-text="run.error_message"></small>
                                             </th>
                                         </template>
                                     </tr>
@@ -938,33 +965,37 @@
                                         <tr>
                                             <th scope="row" x-text="metric[1]"></th>
                                             <template x-for="run in (comparison?.runs ?? [])" :key="run.run_id">
-                                                <td class="mono" x-text="fmt(run[metric[0]], 1)"></td>
+                                                <td class="mono" :class="!Number.isFinite(run[metric[0]]) && 'unmeasured'"
+                                                    x-text="compareMetric(run[metric[0]], 'score')"></td>
                                             </template>
                                         </tr>
                                     </template>
                                     <tr>
                                         <th scope="row">单题耗时中位数</th>
                                         <template x-for="run in (comparison?.runs ?? [])" :key="run.run_id">
-                                            <td class="mono" x-text="ms(run.median_case_duration_ms)"></td>
+                                            <td class="mono" :class="!Number.isFinite(run.median_case_duration_ms) && 'unmeasured'"
+                                                x-text="compareMetric(run.median_case_duration_ms, 'ms')"></td>
                                         </template>
                                     </tr>
                                     <tr>
                                         <th scope="row">Token 总数</th>
                                         <template x-for="run in (comparison?.runs ?? [])" :key="run.run_id">
-                                            <td class="mono" x-text="count(run.total_tokens)"></td>
+                                            <td class="mono" :class="!Number.isFinite(run.total_tokens) && 'unmeasured'"
+                                                x-text="compareMetric(run.total_tokens, 'count')"></td>
                                         </template>
                                     </tr>
                                     <tr>
                                         <th scope="row">归因</th>
                                         <template x-for="run in (comparison?.runs ?? [])" :key="run.run_id">
-                                            <td x-text="run.attribution_title ?? '—'"></td>
+                                            <td x-text="compareAttribution(run)"></td>
                                         </template>
                                     </tr>
                                     <template x-for="row in (comparison?.cases ?? [])" :key="row.case_id">
                                         <tr>
                                             <th scope="row" :title="row.case_id" x-text="row.title"></th>
                                             <template x-for="run in comparison.runs" :key="run.run_id">
-                                                <td class="mono" x-text="fmt(row.scores[run.run_id], 1)"></td>
+                                                <td class="mono" :class="!Number.isFinite(row.scores[run.run_id]) && 'unmeasured'"
+                                                    x-text="compareCaseCell(row, run.run_id)"></td>
                                             </template>
                                         </tr>
                                     </template>
@@ -1078,7 +1109,7 @@
                                     <span class="chip" :class="updateBadge[1]" role="status" aria-live="polite" x-text="updateBadge[0]"></span>
                                 </div>
                                 <p class="update-meta">
-                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.5.3')"></b></span>
+                                    <span>当前版本 <b class="mono" x-text="'v' + (updateState?.current_version || '3.5.4')"></b></span>
                                     <span x-show="updateState?.latest_version"> · 最新 <b class="mono" x-text="'v' + updateState?.latest_version"></b></span>
                                     <span x-show="updateState?.checked_at" x-text="' · 上次检查 ' + time(updateState?.checked_at, true)"></span>
                                 </p>
@@ -1213,6 +1244,18 @@
                                         </div>
                                     </fieldset>
                                 </div>
+                                <fieldset class="settings-group">
+                                    <legend>面板外观</legend>
+                                    <div class="settings-segmented companion-surface-options">
+                                        <template x-for="surface in companionSurfaceOptions" :key="surface.id">
+                                            <label class="settings-option" :class="settingsDraft.companion_surface === surface.id && 'current'">
+                                                <input class="sr-only" type="radio" name="companion-surface" :value="surface.id" x-model="settingsDraft.companion_surface">
+                                                <span x-text="surface.label"></span>
+                                            </label>
+                                        </template>
+                                    </div>
+                                    <small>在亮色或动态壁纸上，选择「实色」或「高对比」可显著提升快捷面板可读性。</small>
+                                </fieldset>
                                 <label class="check-inline"><input type="checkbox" x-model="settingsDraft.companion_hide_taskbar">驻留时隐藏 Dock / 任务栏图标</label>
                                 <div class="companion-window-actions">
                                     <label class="check-inline"><input type="checkbox" x-model="settingsDraft.companion_on_top">窗口总在最前（置顶显示）</label>
