@@ -9,7 +9,7 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.5.8`）
+  - 主分支：`main`（最新 Tag：`v3.5.9`）
 - **验证基线**：
   - `pytest -q`：**849 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
@@ -61,6 +61,13 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.9` — 2026-12-09（跨进程配置并发锁、配置路径异常恢复、健康接口版本统一与校验流水线加固）
+- **跨进程配置锁（不依赖 `TMPDIR`）**（`core/config.py`、`api/routes.py`、`app.py`）：
+  - 基于规范化目标路径生成稳定的同目录 `.settings.json.lock`（POSIX `fcntl.flock` `LOCK_EX|LOCK_NB` / Windows `msvcrt.locking` `LK_NBLCK`，支持超时控制）；`PUT /api/config` 在同把锁内重读最新值、合并校验并原子写回，消除双实例共享配置丢写。
+  - 目录只读、同名目录冲突或持锁超时时保留磁盘原数据，返回带精确配置路径与恢复指引的 HTTP `503` 提示，权限恢复后无需重装即可继续保存。
+- **版本号统一与构建校验加固**（`api/routes.py`、`app.py`、`scripts/build_app.py`、`.github/workflows/ci-release.yml`）：
+  - `/api/health` 与 `FastAPI` 应用元数据统一读取 `core/version.py` 的 `APP_VERSION`（`3.5.9`）；构建流水线新增 `--checksums` / `--verify-checksums`，确保单项 `.zip.sha256` 与 `SHA256SUMS.txt` 严格对应当前批次最终 ZIP。
 
 ### `v3.5.8` — 2026-12-09（一体式桌宠气泡窗、切桌面保留扒边状态、损坏配置自动备份恢复与 QA 加固）
 - **损坏 `settings.json` 自动备份与默认恢复**（`core/config.py`、`tests/test_api_ws.py`）：`ConfigManager.load()` 在锁内捕获截断或非法 JSON/编码异常，自动将原文件备份为 `settings.json.corrupt.<时间戳>` 并平滑回退默认配置，不再阻断设置读写与诊断启动。

@@ -1,14 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import logging
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
+import time
 from typing import Any, Literal
 from unicodedata import category
 from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -16,6 +30,70 @@ from core.models import AgentId
 from core.paths import get_settings_path
 
 logger = logging.getLogger(__name__)
+
+
+class ConfigIOError(RuntimeError):
+    """Actionable configuration I/O error that preserves existing data on disk."""
+
+    def __init__(self, message: str, path: Path) -> None:
+        super().__init__(message)
+        self.path = path
+
+
+def lock_path_for(target: Path) -> Path:
+    """Derive a stable lock file beside the canonical target path (independent of TMPDIR)."""
+    resolved = target.resolve(strict=False)
+    return resolved.with_name(f".{resolved.name}.lock")
+
+
+@contextmanager
+def process_file_lock(lock_path: Path, timeout_sec: float = 15.0) -> Iterator[None]:
+    """Cross-process advisory exclusive file lock (POSIX flock / Windows msvcrt)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as handle:
+        if fcntl is not None:
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for file lock: {lock_path}") from None
+                    time.sleep(0.002)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLOCK}:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for file lock: {lock_path}") from None
+                    time.sleep(0.002)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:  # pragma: no cover - fallback
+            yield
 
 
 JudgeProvider = Literal[
@@ -105,67 +183,167 @@ class AppSettings(BaseModel):
 class ConfigManager:
     _lock = RLock()
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, lock_timeout_sec: float = 15.0) -> None:
         self.path = path if path is not None else get_settings_path()
+        self.lock_timeout_sec = lock_timeout_sec
 
-    def _backup_corrupt_file(self) -> Path | None:
+    @property
+    def _lock_path(self) -> Path:
+        return lock_path_for(self.path)
+
+    def _backup_corrupt_file(self, tag: str = "corrupt") -> Path | None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         for idx in range(100):
-            suffix = f".corrupt.{stamp}" if idx == 0 else f".corrupt.{stamp}.{idx}"
+            suffix = f".{tag}.{stamp}" if idx == 0 else f".{tag}.{stamp}.{idx}"
             candidate = self.path.with_name(self.path.name + suffix)
             if not candidate.exists():
                 try:
-                    os.replace(self.path, candidate)
+                    if self.path.is_dir():
+                        self.path.rename(candidate)
+                    else:
+                        os.replace(self.path, candidate)
                     return candidate
                 except OSError:
                     return None
         return None
 
+    def _directory_error(self) -> ConfigIOError:
+        return ConfigIOError(
+            f"配置路径 {self.path} 当前是一个同名目录，且无法自动备份迁移。"
+            f"请手动将该目录移走或重命名，并确认目录 {self.path.parent} 可读写后重试，原有内容已保留，无需重装。",
+            self.path,
+        )
+
+    def _read_error(self, exc: OSError) -> ConfigIOError:
+        return ConfigIOError(
+            f"无法读取配置文件 {self.path}（{exc.strerror or exc.__class__.__name__}）。"
+            f"请检查该文件及目录 {self.path.parent} 的读取权限后重试，原有配置未被修改，无需重装。",
+            self.path,
+        )
+
+    def _write_error(self, exc: OSError) -> ConfigIOError:
+        return ConfigIOError(
+            f"无法写入配置文件 {self.path}（{exc.strerror or exc.__class__.__name__}）。"
+            f"请检查目录 {self.path.parent} 的写入权限或解除文件占用后重试保存，原有配置未被修改，无需重装。",
+            self.path,
+        )
+
+    def _lock_error(self, exc: BaseException) -> ConfigIOError:
+        if isinstance(exc, TimeoutError):
+            return ConfigIOError(
+                f"无法获取配置锁 {self._lock_path}（等待超时，可能正被另一实例占用）。"
+                f"已取消本次写入，原有配置 {self.path} 保持不变，请稍后重试。",
+                self.path,
+            )
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc.__class__.__name__
+        return ConfigIOError(
+            f"无法打开配置锁 {self._lock_path}（{detail}）。"
+            f"请检查目录 {self.path.parent} 的写入权限后重试，原有配置 {self.path} 未被修改，无需重装。",
+            self.path,
+        )
+
+    def _load_unlocked(self) -> AppSettings:
+        if self.path.is_dir():
+            backup = self._backup_corrupt_file("dir-backup")
+            if backup is not None:
+                logger.warning(
+                    "Settings path %s was a directory; preserved as %s and fell back to defaults",
+                    self.path, backup,
+                )
+                return AppSettings()
+            raise self._directory_error()
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return AppSettings()
+        except IsADirectoryError:
+            backup = self._backup_corrupt_file("dir-backup")
+            if backup is not None:
+                logger.warning(
+                    "Settings path %s was a directory; preserved as %s and fell back to defaults",
+                    self.path, backup,
+                )
+                return AppSettings()
+            raise self._directory_error() from None
+        except UnicodeDecodeError as exc:
+            backup = self._backup_corrupt_file()
+            logger.warning("Corrupt settings file %s backed up to %s (%s); using defaults", self.path, backup, exc)
+            return AppSettings()
+        except OSError as exc:
+            raise self._read_error(exc) from None
+        try:
+            return AppSettings.model_validate_json(raw)
+        except (ValidationError, ValueError) as exc:
+            backup = self._backup_corrupt_file()
+            logger.warning("Invalid settings file %s backed up to %s (%s); using defaults", self.path, backup, exc)
+            return AppSettings()
+
+    def _save_unlocked(self, settings: AppSettings) -> AppSettings:
+        if self.path.is_dir():
+            backup = self._backup_corrupt_file("dir-backup")
+            if backup is None:
+                raise self._directory_error()
+            logger.warning("Settings path %s was a directory; preserved as %s before saving", self.path, backup)
+        temporary_path: Path | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.path.parent, delete=False
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+                temporary.write(settings.model_dump_json(indent=2) + "\n")
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_path, self.path)
+            temporary_path = None
+        except OSError as exc:
+            raise self._write_error(exc) from None
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return settings
+
+    def _preview_update_unlocked(self, patch: dict[str, Any]) -> AppSettings:
+        filtered = {key: value for key, value in patch.items()
+                    if key not in {"openai_api_key", "judge_api_key"} or value is not None}
+        merged = self._load_unlocked().model_dump() | filtered
+        return AppSettings.model_validate(merged)
+
     def load(self) -> AppSettings:
         with self._lock:
-            try:
-                raw = self.path.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                return AppSettings()
-            except UnicodeDecodeError as exc:
-                backup = self._backup_corrupt_file()
-                logger.warning("Corrupt settings file %s backed up to %s (%s); using defaults", self.path, backup, exc)
-                return AppSettings()
-            try:
-                return AppSettings.model_validate_json(raw)
-            except (ValidationError, ValueError) as exc:
-                backup = self._backup_corrupt_file()
-                logger.warning("Invalid settings file %s backed up to %s (%s); using defaults", self.path, backup, exc)
-                return AppSettings()
+            return self._load_unlocked()
 
     def save(self, settings: AppSettings) -> AppSettings:
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary_path: Path | None = None
             try:
-                with NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=self.path.parent, delete=False
-                ) as temporary:
-                    temporary_path = Path(temporary.name)
-                    temporary.write(settings.model_dump_json(indent=2) + "\n")
-                    temporary.flush()
-                    os.fsync(temporary.fileno())
-                os.replace(temporary_path, self.path)
-            finally:
-                if temporary_path is not None:
-                    temporary_path.unlink(missing_ok=True)
-        return settings
+                with process_file_lock(self._lock_path, timeout_sec=self.lock_timeout_sec):
+                    return self._save_unlocked(settings)
+            except ConfigIOError:
+                raise
+            except TimeoutError as exc:
+                raise self._lock_error(exc) from None
+            except OSError as exc:
+                raise self._lock_error(exc) from None
 
     def preview_update(self, patch: dict[str, Any]) -> AppSettings:
         with self._lock:
-            filtered = {key: value for key, value in patch.items()
-                        if key not in {"openai_api_key", "judge_api_key"} or value is not None}
-            merged = self.load().model_dump() | filtered
-            return AppSettings.model_validate(merged)
+            return self._preview_update_unlocked(patch)
 
     def update(self, patch: dict[str, Any]) -> AppSettings:
         with self._lock:
-            return self.save(self.preview_update(patch))
+            try:
+                with process_file_lock(self._lock_path, timeout_sec=self.lock_timeout_sec):
+                    updated = self._preview_update_unlocked(patch)
+                    return self._save_unlocked(updated)
+            except (ConfigIOError, ValidationError):
+                raise
+            except TimeoutError as exc:
+                raise self._lock_error(exc) from None
+            except OSError as exc:
+                raise self._lock_error(exc) from None
 
     @staticmethod
     def public_dump(settings: AppSettings) -> dict[str, Any]:

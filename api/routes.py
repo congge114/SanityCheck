@@ -16,7 +16,7 @@ from fastapi import APIRouter, Body, File, HTTPException, Query, Request, Respon
 from pydantic import BaseModel, Field, ValidationError
 
 from core.autostart import AutoStartError, AutoStartManager
-from core.config import AppSettings, ConfigManager
+from core.config import AppSettings, ConfigIOError, ConfigManager
 from core.events import EventBus
 from core.models import (
     AgentId, AgentStatusItem, AppliedModelStandard, BenchmarkReport, BenchmarkSuite, BenchmarkTier, CodexAuthCacheStatus,
@@ -34,6 +34,7 @@ from core.proxy_detect import ProxyDetector
 from core.scorer import SanityScorer, evaluate_effort_gradient
 from core.storage import StorageManager
 from core.updater import AppUpdater, UpdateStatus
+from core.version import APP_VERSION
 from probe.agent_models import clear_agent_models_cache, discover_agent_models
 from probe.benchmark import BenchmarkEngine
 from probe.case_generator import MAX_SEED, resolve_seed
@@ -135,7 +136,10 @@ class AppServices:
         self._agents_cache: tuple[float, list[AgentStatusItem]] | None = None
 
     async def health_snapshot(self) -> dict[str, Any]:
-        settings = await asyncio.to_thread(self.config.load)
+        try:
+            settings = await asyncio.to_thread(self.config.load)
+        except ConfigIOError:
+            settings = AppSettings()
         secrets = judge_secrets(settings)
         config = await asyncio.to_thread(read_codex_config)
         async with self._health_lock:
@@ -156,7 +160,7 @@ class AppServices:
                 routing_mode = cached[2]
         active = self._active
         return {
-            "status": "ok", "version": "0.1.0", "os": platform.system(), "arch": platform.machine(),
+            "status": "ok", "version": APP_VERSION, "os": platform.system(), "arch": platform.machine(),
             "codex_found": cli.available, "codex_path": redact_secrets(str(cli.binary), secrets) if cli.binary is not None else None,
             "codex_version": redact_secrets(cli.version, secrets), "routing_mode": routing_mode,
             "current_model": redact_secrets(config.model, secrets) if config is not None else None,
@@ -696,7 +700,10 @@ async def update_config(request: Request, response: Response, patch: dict[str, A
                 await asyncio.to_thread(services.autostart.set_enabled, validated.launch_at_login)
             except AutoStartError as exc:
                 raise HTTPException(400, str(exc)) from None
-        settings = await asyncio.to_thread(services.config.save, validated)
+        try:
+            settings = await asyncio.to_thread(services.config.update, patch)
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors(include_url=False, include_input=False, include_context=False)) from None
         if set(patch) - _NON_CACHE_BUSTING_CONFIG_KEYS:
             await services.invalidate_health_cache()
         public = await asyncio.to_thread(_config_payload, services, settings)

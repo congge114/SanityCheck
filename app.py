@@ -5,13 +5,15 @@ from contextlib import asynccontextmanager
 import mimetypes
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from api.routes import AppServices, router as api_router
 from api.ws import router as ws_router
+from core.config import ConfigIOError
 from core.paths import get_data_dir, get_static_dir
+from core.version import APP_VERSION
 from probe.codex_runner import CodexRunner
 from probe.network import NetworkProbe
 
@@ -34,8 +36,16 @@ def create_app(
         finally:
             await services.close()
 
-    app = FastAPI(title="SanityCheck", lifespan=lifespan)
+    app = FastAPI(title="SanityCheck", version=APP_VERSION, lifespan=lifespan)
     app.state.services = services
+
+    @app.exception_handler(ConfigIOError)
+    async def config_io_error_handler(_: Request, exc: ConfigIOError) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc), "config_path": str(exc.path)},
+            headers={"Cache-Control": "no-store"},
+        )
     app.include_router(api_router)
     app.include_router(ws_router)
 

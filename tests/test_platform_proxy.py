@@ -298,4 +298,4 @@ def test_config_atomic_update(tmp_data_dir: Path) -> None:
     with pytest.raises(ValueError):
         manager.update({"sniffer_port": 0})
     assert manager.load() == saved
-    assert list(tmp_data_dir.iterdir()) == [manager.path]
+    assert sorted(tmp_data_dir.iterdir()) == sorted([manager.path, manager._lock_path])

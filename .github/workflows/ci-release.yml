@@ -89,11 +89,9 @@ jobs:
           if (-not (Test-Path "dist\SanityCheck\SanityCheck.exe")) {
             throw "Missing dist\SanityCheck\SanityCheck.exe"
           }
-          Remove-Item -Force -ErrorAction SilentlyContinue "dist\SanityCheck-Windows-x64.zip"
+          Remove-Item -Force -ErrorAction SilentlyContinue "dist\SanityCheck-Windows-x64.zip", "dist\*.zip.sha256", "dist\SHA256SUMS.txt"
           Compress-Archive -Path "dist\SanityCheck" -DestinationPath "dist\SanityCheck-Windows-x64.zip" -Force
-          $hash = (Get-FileHash -Algorithm SHA256 "dist\SanityCheck-Windows-x64.zip").Hash.ToLowerInvariant()
-          "$hash  SanityCheck-Windows-x64.zip" | Set-Content -Encoding ascii -NoNewline "dist\SanityCheck-Windows-x64.zip.sha256"
-          "`n" | Add-Content -Encoding ascii -NoNewline "dist\SanityCheck-Windows-x64.zip.sha256"
+          python scripts/build_app.py --checksums
           Get-Content "dist\SanityCheck-Windows-x64.zip.sha256"
 
       - name: Upload Windows artifact

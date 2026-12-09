@@ -257,3 +257,35 @@ def test_windows_exe_config_enables_load_from_remote_sources() -> None:
     remote = root.find("runtime/loadFromRemoteSources")
     assert root.tag == "configuration"
     assert remote is not None and remote.get("enabled") == "true"
+
+
+def test_build_checksums_generate_verify_and_detect_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    mac_zip = dist_dir / "SanityCheck-macOS-arm64.zip"
+    win_zip = dist_dir / "SanityCheck-Windows-x64.zip"
+    mac_zip.write_bytes(b"sc-mac-v1")
+    win_zip.write_bytes(b"sc-win-v1")
+
+    monkeypatch.setattr(build_app, "ROOT", tmp_path)
+    assert build_app.main(["--checksums"]) == 0
+    assert build_app.main(["--verify-checksums"]) == 0
+
+    mac_zip.write_bytes(b"sc-mac-v2")
+    assert build_app.main(["--verify-checksums"]) == 1
+    assert "FAIL SanityCheck-macOS-arm64.zip.sha256" in capsys.readouterr().out
+
+    assert build_app.main(["--checksums"]) == 0
+    assert build_app.main(["--verify-checksums"]) == 0
+
+    sums = dist_dir / "SHA256SUMS.txt"
+    sums.write_text(sums.read_text(encoding="ascii") + f"{'0' * 64}  Missing.zip\n", encoding="ascii")
+    assert build_app.main(["--verify-checksums"]) == 1
+    assert "FAIL SHA256SUMS.txt targets" in capsys.readouterr().out
+
+    (dist_dir / "Stale.zip.sha256").write_text(f"{'0' * 64}  Stale.zip\n", encoding="ascii")
+    assert build_app.main(["--verify-checksums"]) == 1
+    assert build_app.main(["--checksums"]) == 0
+    assert not (dist_dir / "Stale.zip.sha256").exists()
