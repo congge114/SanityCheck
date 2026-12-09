@@ -9,9 +9,9 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.5.9`）
+  - 主分支：`main`（最新 Tag：`v3.5.10`）
 - **验证基线**：
-  - `pytest -q`：**849 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**856 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -61,6 +61,11 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.5.10` — 2026-12-09（修复原生主窗口与伴侣页 `/favicon.ico` 404）
+- **补齐 `/favicon.ico` 路由与页面图标声明**（`app.py`、`static/companion.html`、`tests/test_api_ws.py`）：
+  - 新增 `@app.get("/favicon.ico", include_in_schema=False)`，存在 `static/favicon.png` 时直接以 `image/png` 返回 `200`，缺失时回退 `204`，消除 Windows WebView2 原生主窗口启动时的 `/favicon.ico` `404` 请求；不改动系统托盘图标。
+  - 为 `static/companion.html` 补齐 `<link rel="icon" type="image/png" href="/static/favicon.png">` 声明，并新增 `test_favicon_route_and_html_icon_links` 定向测试。
 
 ### `v3.5.9` — 2026-12-09（跨进程配置并发锁、配置路径异常恢复、健康接口版本统一与校验流水线加固）
 - **跨进程配置锁（不依赖 `TMPDIR`）**（`core/config.py`、`api/routes.py`、`app.py`）：

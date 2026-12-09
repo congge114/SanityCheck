@@ -1498,3 +1498,22 @@ def test_config_unwritable_dir_and_directory_path_errors(tmp_path: Path) -> None
             assert stuck_dir.is_dir() and (stuck_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
         finally:
             os.chmod(ro_dir_case, 0o755)
+
+
+def test_favicon_route_and_html_icon_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app as app_module
+
+    with TestClient(create_app(tmp_path / "data")) as client:
+        response = client.get("/favicon.ico")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("image/png")
+        assert response.content == (Path("static") / "favicon.png").read_bytes()
+        assert client.get("/static/favicon.png").status_code == 200
+        for path in ("/", "/companion"):
+            assert 'href="/static/favicon.png"' in client.get(path).text
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    monkeypatch.setattr(app_module, "get_static_dir", lambda: empty_dir)
+    with TestClient(create_app(tmp_path / "other-data")) as client:
+        assert client.get("/favicon.ico").status_code == 204

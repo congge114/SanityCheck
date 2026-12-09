@@ -73,4 +73,11 @@ def create_app(
             '<main><h1>SanityCheck 桌面伴侣</h1><p>桌面伴侣页面暂不可用。</p><a href="/">主面板</a></main></html>'
         )
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        icon = static_dir / "favicon.png"
+        if icon.is_file():
+            return FileResponse(icon, media_type="image/png")
+        return Response(status_code=204)
+
     return app
