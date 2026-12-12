@@ -17,7 +17,7 @@ MODEL_VENDORS: tuple[ModelVendorInfo, ...] = tuple(
     ModelVendorInfo(vendor_id=key, name=name, short_name=short_name, description=description, example_models=examples)
     for key, name, short_name, description, examples in (
         ("openai", "OpenAI", "OpenAI", "GPT、Codex 与 o 系列推理模型。",
-         ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-luna"]),
+         ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-luna"]),
         ("anthropic", "Anthropic · Claude", "Claude", "Claude Fable、Opus、Sonnet 与 Haiku 系列。",
          ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5"]),
         ("google", "Google · Gemini", "Gemini", "Gemini 与 Gemma 系列。",
@@ -47,7 +47,8 @@ MODEL_VENDOR_MAP: dict[str, ModelVendorInfo] = {vendor.vendor_id: vendor for ven
 VALID_VENDOR_IDS: frozenset[str] = frozenset(MODEL_VENDOR_MAP)
 
 MODEL_TRACK_SPECS: tuple[tuple[str, str, str, CapabilityBand, str], ...] = (
-    ("gpt_6_2_astra", "GPT-6.2 Astra", "openai", "apex", "*gpt-6.2-astra*|*6.2-astra*|*astra*"),
+    ("gpt_6_3_astra", "GPT-6.3 Astra", "openai", "apex", "*gpt-6.3-astra*|*6.3-astra*|*6-3-astra*"),
+    ("gpt_6_2_astra", "GPT-6.2 Astra", "openai", "apex", "*gpt-6.2-astra*|*6.2-astra*|*6-2-astra*"),
     ("gpt_6_2_sol", "GPT-6.2 Sol", "openai", "flagship", "*gpt-6.2-sol*|*6.2-sol*"),
     ("gpt_6_1_terra", "GPT-6.1 Terra", "openai", "balanced", "*gpt-6.1-terra*|*6.1-terra*"),
     ("gpt_6_1_luna", "GPT-6.1 Luna", "openai", "fast", "*gpt-6.1-luna*|*6.1-luna*"),

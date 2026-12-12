@@ -4,7 +4,7 @@ name: 能力分级题库用例
 description: 轻量模型的种子计算与本地代码评测用例。
 tier: vendor
 is_builtin: true
-version: '3.4.3'
+version: '3.6.0'
 metadata:
   estimated_tokens: 5200
   estimated_duration_sec: 110
@@ -513,6 +513,306 @@ cases:
                 assert locks.acquire("b", "shared", "X") is False
       - type: format_check
         id: lock-reply
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            const: {status: ready}
+
+  - id: apex-seeded-migration-planner
+    title: 多波次服务迁移与故障冻结推演
+    category: reasoning
+    sandbox_mode: read-only
+    timeout_sec: 120
+    generator: {kind: migration_plan_v1}
+    prompt: |
+      第一波次停机预算：{{mig_wave1_budget}}，第二波次停机预算：{{mig_wave2_budget}}（波次间剩余预算不结转）。
+      模块配置：{{mig_modules}}。两波次之间发生的事件：{{mig_incident}}。
+      每波次按 impact 降序、模块 ID 升序遍历一遍，跳过已迁移、本波次已选或已 frozen 的模块。
+      每个候选模块与其尚未迁移且本波次尚未选中的全部传递 requires 依赖组成一个原子迁移包。
+      包内不能包含 frozen 模块，包内总 downtime 不能超过本波次剩余预算；同一波次内已选模块与当前包合在一起时，
+      zone 必须互异，且任一方向都不能存在 blocks 互斥关系（跨波次已迁移模块不占本波次 zone 也不触发同波次 blocks）。
+      满足条件则扣减本波次预算、将包内模块按 ID 升序追加到本波次迁移顺序（依赖总在依赖方之前）；否则跳过继续遍历。
+      第一波次结束后应用 rollback_freeze 事件：将目标以及第一波次中直接或间接依赖目标的所有已迁移模块回滚为未迁移
+      （记入 rolled_back），并将目标与这些回滚模块全部标记为 frozen（第二波次不可再迁移）。随后运行第二波次。
+      只返回 JSON 对象：wave1_order（第一波次迁移顺序）、rolled_back（按 ID 排序）、wave2_order（第二波次迁移顺序）、
+      migrated_final（最终仍处于已迁移状态的模块列表，按 ID 排序）和 total_downtime（migrated_final 的总 downtime）。
+    validators:
+      - type: format_check
+        id: migration-plan-json
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            type: object
+            required: [wave1_order, rolled_back, wave2_order, migrated_final, total_downtime]
+            additionalProperties: false
+            properties:
+              wave1_order: {type: array, const: '{{wave1_order}}'}
+              rolled_back: {type: array, const: '{{rolled_back}}'}
+              wave2_order: {type: array, const: '{{wave2_order}}'}
+              migrated_final: {type: array, const: '{{migrated_final}}'}
+              total_downtime: {type: integer, const: '{{total_downtime}}'}
+
+  - id: apex-causal-patch-ledger
+    title: 原子多文件补丁账本与因果回滚
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 120
+    fixtures:
+      - path: patch_engine.py
+        content: |
+          class PatchConflictError(Exception):
+              pass
+
+          class PatchLedger:
+              def __init__(self, initial_files=None):
+                  raise NotImplementedError
+
+              def apply_patch(self, patch_id, ops):
+                  raise NotImplementedError
+
+              def revert_patch(self, patch_id):
+                  raise NotImplementedError
+
+              def snapshot(self):
+                  raise NotImplementedError
+    prompt: |
+      仅编辑 patch_engine.py，实现 PatchConflictError 和 PatchLedger。
+      PatchLedger(initial_files=None) 深拷贝初始文件映射 dict[str, list[str]]（默认空字典）。
+      apply_patch(patch_id, ops) 原子执行一组操作；若 patch_id 曾被成功应用过（即使之后已回滚），抛出 PatchConflictError。
+      每个操作为以下三类元组之一：
+      - ("create", path, lines)：目标文件在补丁前必须不存在，且同补丁内不能对同一 path 附加其他操作；
+      - ("delete", path)：目标文件在补丁前必须存在，且同补丁内不能对同一 path 附加其他操作；
+      - ("replace", path, start, end, new_lines)：目标文件在补丁前必须存在，0 <= start <= end <= len(原行列表)。
+      同一文件的多个 replace 均按补丁前原行号定位：若任意两区间相交（max(s1, s2) < min(e1, e2)）或同一点重复插入
+      （s1 == e1 == s2 == e2），视为冲突；合法的非重叠 replace 同时按原行号生效（可按 (start, end) 降序替换）。
+      任意操作非法或冲突时抛出 PatchConflictError，并保持所有文件与账本状态不变。
+      revert_patch(patch_id)：未知或已回滚的 patch_id 抛出 KeyError；若后续仍有未回滚补丁触及过该补丁修改的任何 path，
+      抛出 PatchConflictError 且不改变状态；否则将该补丁触及的所有文件恢复为应用前状态并标记已回滚。
+      snapshot() 返回当前文件的深拷贝 dict[str, list[str]]。禁止 eval、exec、global 声明和递归。
+    validators:
+      - type: ast_check
+        id: patch-ledger-ast
+        required: true
+        config:
+          target_file: patch_engine.py
+          required_symbols: [PatchConflictError, PatchLedger]
+          forbidden_calls: [eval, exec]
+          forbidden_syntax: [Global, Recursion]
+      - type: sandbox_state
+        id: patch-ledger-sandbox
+        required: true
+        config:
+          files_must_exist: [patch_engine.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: patch-ledger-behavior
+        required: true
+        config:
+          test_code: |
+            from patch_engine import PatchConflictError, PatchLedger
+
+            def test_simultaneous_multi_hunk_and_atomic_conflict():
+                ledger = PatchLedger({"app.py": ["a", "b", "c", "d"]})
+                ledger.apply_patch("p1", [
+                    ("replace", "app.py", 0, 2, ["A"]),
+                    ("replace", "app.py", 2, 2, ["MID"]),
+                    ("replace", "app.py", 2, 4, ["Z"]),
+                    ("create", "new.py", ["x"]),
+                ])
+                snap = ledger.snapshot()
+                assert snap == {"app.py": ["A", "MID", "Z"], "new.py": ["x"]}
+                snap["app.py"].append("mutated")
+                assert ledger.snapshot()["app.py"] == ["A", "MID", "Z"]
+
+                for pid, ops in (
+                    ("bad1", [("replace", "app.py", 0, 2, ["1"]), ("replace", "app.py", 1, 3, ["2"])]),
+                    ("bad2", [("replace", "app.py", 1, 1, ["x"]), ("replace", "app.py", 1, 1, ["y"])]),
+                    ("bad3", [("create", "other.py", ["ok"]), ("delete", "missing.py")]),
+                    ("p1", [("create", "dup.py", ["no"])]),
+                ):
+                    try:
+                        ledger.apply_patch(pid, ops)
+                    except PatchConflictError:
+                        assert ledger.snapshot() == {"app.py": ["A", "MID", "Z"], "new.py": ["x"]}
+                    else:
+                        raise AssertionError(f"expected PatchConflictError for {pid}")
+
+            def test_causal_revert_blocks_dependent_and_allows_independent():
+                ledger = PatchLedger({"a.py": ["1"], "b.py": ["2"]})
+                ledger.apply_patch("p1", [("replace", "a.py", 0, 1, ["1a"]), ("create", "c.py", ["3"])])
+                ledger.apply_patch("p2", [("replace", "a.py", 0, 1, ["1b"])])
+                ledger.apply_patch("p3", [("delete", "b.py")])
+                try:
+                    ledger.revert_patch("p1")
+                except PatchConflictError:
+                    assert ledger.snapshot() == {"a.py": ["1b"], "c.py": ["3"]}
+                else:
+                    raise AssertionError("expected causal conflict on p1")
+
+                ledger.revert_patch("p3")
+                assert ledger.snapshot() == {"a.py": ["1b"], "b.py": ["2"], "c.py": ["3"]}
+                ledger.revert_patch("p2")
+                assert ledger.snapshot() == {"a.py": ["1a"], "b.py": ["2"], "c.py": ["3"]}
+                ledger.revert_patch("p1")
+                assert ledger.snapshot() == {"a.py": ["1"], "b.py": ["2"]}
+
+                for bad in ("p1", "missing"):
+                    try:
+                        ledger.revert_patch(bad)
+                    except KeyError:
+                        pass
+                    else:
+                        raise AssertionError(f"expected KeyError for {bad}")
+                try:
+                    ledger.apply_patch("p1", [("create", "again.py", ["no"])])
+                except PatchConflictError:
+                    pass
+                else:
+                    raise AssertionError("expected duplicate patch_id conflict after revert")
+
+  - id: apex-two-turn-persistent-checkpoint
+    title: 两轮持久化检查点工作流引擎
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 120
+    fixtures:
+      - path: checkpoint_runner.py
+        content: |
+          class StepFailedError(Exception):
+              pass
+
+          class CheckpointRunner:
+              def __init__(self, steps):
+                  raise NotImplementedError
+
+              def run(self, target=None):
+                  raise NotImplementedError
+
+              def completed(self):
+                  raise NotImplementedError
+    prompt: |
+      仅编辑 checkpoint_runner.py，实现 StepFailedError 和 CheckpointRunner。
+      steps 为字典 {step_id: {"deps": list[str], "fn": callable, "retries": int}}，其中 deps 默认 []、retries 默认 0。
+      构造时校验依赖图：若引用未知依赖或存在循环依赖，抛出 ValueError。
+      run(target=None) 按拓扑顺序执行全部步骤（若指定 target，仅执行 target 及其传递依赖；未知 target 抛出 KeyError）。
+      当多个步骤同时就绪时，按 step_id 升序依次执行。每个步骤调用 fn(dep_results)，传入直接依赖的结果字典 {dep_id: value}。
+      已进入检查点缓存的步骤不重复执行；若步骤抛异常，最多额外重试 retries 次（共 1 + retries 次），仍失败则保留此前已完成的
+      检查点并抛出 StepFailedError(step_id)，后续再次调用 run() 从检查点断点续跑。
+      run() 返回本次请求范围内各步骤的结果字典；completed() 返回当前已缓存步骤 ID 的升序列表。
+      禁止 eval、exec、global 声明和递归。
+    follow_up_turns:
+      - |
+        增加 invalidate(step_id) 方法：从检查点缓存中清除 step_id 及其所有直接和间接下游依赖步骤，同时保留无关步骤的缓存；
+        未知 step_id 抛出 KeyError。保留第一轮全部行为。完成后只回复 JSON {"status":"ready"}。
+    validators:
+      - type: ast_check
+        id: checkpoint-ast
+        required: true
+        config:
+          target_file: checkpoint_runner.py
+          required_symbols: [StepFailedError, CheckpointRunner]
+          forbidden_calls: [eval, exec]
+          forbidden_syntax: [Global, Recursion]
+      - type: sandbox_state
+        id: checkpoint-sandbox
+        required: true
+        config:
+          files_must_exist: [checkpoint_runner.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: checkpoint-behavior
+        required: true
+        config:
+          test_code: |
+            from checkpoint_runner import CheckpointRunner, StepFailedError
+
+            def test_validation_order_retry_and_resume():
+                for bad_steps in (
+                    {"a": {"deps": ["missing"], "fn": lambda d: 1}},
+                    {"a": {"deps": ["b"], "fn": lambda d: 1}, "b": {"deps": ["a"], "fn": lambda d: 2}},
+                ):
+                    try:
+                        CheckpointRunner(bad_steps)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError("expected ValueError for invalid graph")
+
+                calls = []
+                flaky = {"b": 0, "c": 0}
+
+                def run_a(d):
+                    calls.append("a")
+                    return 10
+
+                def run_b(d):
+                    calls.append("b")
+                    flaky["b"] += 1
+                    if flaky["b"] == 1:
+                        raise RuntimeError("transient")
+                    return d["a"] + 5
+
+                def run_c(d):
+                    calls.append("c")
+                    flaky["c"] += 1
+                    if flaky["c"] <= 2:
+                        raise RuntimeError("still failing")
+                    return d["a"] * 2
+
+                def run_d(d):
+                    calls.append("d")
+                    return d["b"] + d["c"]
+
+                runner = CheckpointRunner({
+                    "d": {"deps": ["b", "c"], "fn": run_d},
+                    "c": {"deps": ["a"], "fn": run_c, "retries": 1},
+                    "b": {"deps": ["a"], "fn": run_b, "retries": 1},
+                    "a": {"fn": run_a},
+                })
+                try:
+                    runner.run()
+                except StepFailedError:
+                    assert runner.completed() == ["a", "b"]
+                    assert calls == ["a", "b", "b", "c", "c"]
+                else:
+                    raise AssertionError("expected StepFailedError on c")
+
+                result = runner.run()
+                assert result == {"a": 10, "b": 15, "c": 20, "d": 35}
+                assert runner.completed() == ["a", "b", "c", "d"]
+                assert calls == ["a", "b", "b", "c", "c", "c", "d"]
+
+            def test_target_subset_and_cascade_invalidate():
+                runs = []
+                runner = CheckpointRunner({
+                    "root": {"fn": lambda d: (runs.append("root"), 1)[1]},
+                    "left": {"deps": ["root"], "fn": lambda d: (runs.append("left"), d["root"] + 1)[1]},
+                    "right": {"deps": ["root"], "fn": lambda d: (runs.append("right"), d["root"] + 10)[1]},
+                    "leaf": {"deps": ["left"], "fn": lambda d: (runs.append("leaf"), d["left"] * 3)[1]},
+                })
+                assert runner.run("leaf") == {"root": 1, "left": 2, "leaf": 6}
+                assert runner.completed() == ["leaf", "left", "root"]
+                assert runner.run() == {"root": 1, "left": 2, "right": 11, "leaf": 6}
+                assert runs == ["root", "left", "leaf", "right"]
+
+                runner.invalidate("left")
+                assert runner.completed() == ["right", "root"]
+                assert runner.run("leaf") == {"root": 1, "left": 2, "leaf": 6}
+                assert runs == ["root", "left", "leaf", "right", "left", "leaf"]
+
+                for bad_call in (lambda: runner.run("nope"), lambda: runner.invalidate("nope")):
+                    try:
+                        bad_call()
+                    except KeyError:
+                        pass
+                    else:
+                        raise AssertionError("expected KeyError")
+      - type: format_check
+        id: checkpoint-reply
         required: true
         config:
           exact_json: true

@@ -585,6 +585,8 @@ async def test_vendor_test_code_with_python(loader, case_id):
 
 
 @pytest.mark.parametrize(("model", "expected_vendor", "expected_family", "expected_band"), [
+    ("gpt-6.3-astra", "openai", "openai_flagship", "apex"),
+    ("openai/gpt-6.3-astra", "openai", "openai_flagship", "apex"),
     ("gpt-6.2-astra", "openai", "openai_flagship", "apex"),
     ("gpt-6.2-sol", "openai", "openai_flagship", "flagship"),
     ("gpt-6.1-terra", "openai", "openai_balanced", "balanced"),
@@ -638,7 +640,7 @@ def test_adaptive_band_suites_are_cumulative_offline_and_isolated(loader, vendor
 
 
 @pytest.mark.parametrize("track", MODEL_TRACKS, ids=lambda track: track.track_id)
-def test_all_10_dedicated_model_tracks_are_cumulative_offline_and_isolated(loader, track):
+def test_all_11_dedicated_model_tracks_are_cumulative_offline_and_isolated(loader, track):
     tiers = ("lite", "standard", "deep", "ultra")
     tier_labels = ("轻量", "标准", "深度", "极限压测")
     banned = {"codex-shell-bugfix-pipeline", "pipeline-tool", "vision-captcha-probe"}
@@ -665,16 +667,19 @@ def test_all_10_dedicated_model_tracks_are_cumulative_offline_and_isolated(loade
         assert all(case.id.startswith("ultra-") for case in suites[-1].cases[-2:])
 
 
-def test_openai_5_tier_model_tracks_have_distinct_standard_exams(loader):
+def test_openai_6_tier_model_tracks_have_distinct_standard_exams(loader):
     standard_sets = {
         track_id: [c.id for c in loader.get_model_track_suite(track_id, "standard").cases]
-        for track_id in ("gpt_5_6_luna", "gpt_6_1_luna", "gpt_6_1_terra", "gpt_6_2_sol", "gpt_6_2_astra")
+        for track_id in ("gpt_5_6_luna", "gpt_6_1_luna", "gpt_6_1_terra", "gpt_6_2_sol", "gpt_6_2_astra", "gpt_6_3_astra")
     }
-    assert len({tuple(ids) for ids in standard_sets.values()}) == 5
+    assert len({tuple(ids) for ids in standard_sets.values()}) == 6
     assert standard_sets["gpt_5_6_luna"][0] == "fast-seeded-invoice-json"
     assert standard_sets["gpt_6_1_luna"][0] == "fast-plus-seeded-tiered-invoice"
     assert standard_sets["gpt_6_2_sol"][0] == "codex-seeded-ledger-audit"
     assert standard_sets["gpt_6_2_astra"][0] == "apex-seeded-dependency-budget"
+    assert standard_sets["gpt_6_3_astra"][0] == "apex-seeded-migration-planner"
+    assert standard_sets["gpt_6_3_astra"][1] == "apex-causal-patch-ledger"
+    assert standard_sets["gpt_6_3_astra"][3] == "apex-two-turn-persistent-checkpoint"
 
 
 @pytest.mark.asyncio
@@ -684,6 +689,7 @@ async def test_tier_cases_pass_with_reference_solutions(loader):
         "fast-seeded-invoice-json", "fast-clean-csv-normalizer", "fast-two-turn-config-defaults",
         "fast-plus-seeded-tiered-invoice", "fast-plus-rule-router", "fast-plus-two-turn-window-agg",
         "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store", "apex-two-turn-lock-escalation",
+        "apex-seeded-migration-planner", "apex-causal-patch-ledger", "apex-two-turn-persistent-checkpoint",
     }
     with pytest.raises(KeyError, match="tier_cases"):
         loader.get_suite("tier_cases")
@@ -753,7 +759,28 @@ async def test_tier_cases_pass_with_reference_solutions(loader):
                 assert (await evaluate_case_validators(case.validators, ctx))[1] is False
             previous = payload
 
-    # 4. All 6 workspace-write tier cases pass with clean reference implementations.
+    # 3b. Seeded migration planner case (gpt-6.3-astra).
+    previous = None
+    for seed in (0, 42, 917):
+        case, variables = CaseTemplateEngine.materialize_case(tier_cases["apex-seeded-migration-planner"], seed)
+        assert "{{" not in case.prompt
+        payload = json.dumps({
+            "wave1_order": variables["wave1_order"],
+            "rolled_back": variables["rolled_back"],
+            "wave2_order": variables["wave2_order"],
+            "migrated_final": variables["migrated_final"],
+            "total_downtime": variables["total_downtime"],
+        })
+        async with SandboxContext(case.fixtures) as sandbox:
+            ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, payload, "")
+            score, passed, results = await evaluate_case_validators(case.validators, ctx)
+            assert passed is True and score == 100.0, (seed, results)
+            if previous is not None and payload != previous:
+                ctx.agent_message = previous
+                assert (await evaluate_case_validators(case.validators, ctx))[1] is False
+            previous = payload
+
+    # 4. All 8 workspace-write tier cases pass with clean reference implementations.
     tier_references = {
         "fast-clean-csv-normalizer": ("csv_cleaner.py", "", (
             "def normalize_rows(lines):\n"
@@ -979,6 +1006,163 @@ async def test_tier_cases_pass_with_reference_solutions(loader):
             "                    touched.add(res)\n"
             "        for res in touched:\n"
             "            self._wake(res)\n"
+        )),
+        "apex-causal-patch-ledger": ("patch_engine.py", "", (
+            "class PatchConflictError(Exception):\n"
+            "    pass\n"
+            "class PatchLedger:\n"
+            "    def __init__(self, initial_files=None):\n"
+            "        self._files = {k: list(v) for k, v in (initial_files or {}).items()}\n"
+            "        self._seen = set()\n"
+            "        self._history = []\n"
+            "    def apply_patch(self, patch_id, ops):\n"
+            "        if patch_id in self._seen:\n"
+            "            raise PatchConflictError(patch_id)\n"
+            "        by_path = {}\n"
+            "        for op in ops:\n"
+            "            if not op:\n"
+            "                raise PatchConflictError('empty op')\n"
+            "            kind, path = op[0], op[1]\n"
+            "            by_path.setdefault(path, []).append(op)\n"
+            "        next_files = {k: list(v) for k, v in self._files.items()}\n"
+            "        before_map = {}\n"
+            "        for path, path_ops in by_path.items():\n"
+            "            existed = path in self._files\n"
+            "            before_map[path] = list(self._files[path]) if existed else None\n"
+            "            kinds = {item[0] for item in path_ops}\n"
+            "            if kinds == {'create'}:\n"
+            "                if existed or len(path_ops) != 1:\n"
+            "                    raise PatchConflictError(path)\n"
+            "                next_files[path] = list(path_ops[0][2])\n"
+            "            elif kinds == {'delete'}:\n"
+            "                if not existed or len(path_ops) != 1:\n"
+            "                    raise PatchConflictError(path)\n"
+            "                del next_files[path]\n"
+            "            elif kinds == {'replace'}:\n"
+            "                if not existed:\n"
+            "                    raise PatchConflictError(path)\n"
+            "                lines = list(self._files[path])\n"
+            "                spans = []\n"
+            "                for _, _, start, end, new_lines in path_ops:\n"
+            "                    if not (0 <= start <= end <= len(lines)):\n"
+            "                        raise PatchConflictError(path)\n"
+            "                    spans.append((start, end, list(new_lines)))\n"
+            "                spans.sort(key=lambda item: (item[0], item[1]))\n"
+            "                for idx in range(len(spans) - 1):\n"
+            "                    s1, e1, _ = spans[idx]\n"
+            "                    s2, e2, _ = spans[idx + 1]\n"
+            "                    if max(s1, s2) < min(e1, e2) or (s1 == e1 == s2 == e2):\n"
+            "                        raise PatchConflictError(path)\n"
+            "                for start, end, new_lines in reversed(spans):\n"
+            "                    lines[start:end] = new_lines\n"
+            "                next_files[path] = lines\n"
+            "            else:\n"
+            "                raise PatchConflictError(path)\n"
+            "        self._files = next_files\n"
+            "        self._seen.add(patch_id)\n"
+            "        self._history.append({'id': patch_id, 'before': before_map, 'active': True})\n"
+            "    def revert_patch(self, patch_id):\n"
+            "        target_idx = None\n"
+            "        for idx, entry in enumerate(self._history):\n"
+            "            if entry['id'] == patch_id and entry['active']:\n"
+            "                target_idx = idx\n"
+            "                break\n"
+            "        if target_idx is None:\n"
+            "            raise KeyError(patch_id)\n"
+            "        touched = set(self._history[target_idx]['before'])\n"
+            "        for later in self._history[target_idx + 1:]:\n"
+            "            if later['active'] and touched.intersection(later['before']):\n"
+            "                raise PatchConflictError(patch_id)\n"
+            "        for path, old in self._history[target_idx]['before'].items():\n"
+            "            if old is None:\n"
+            "                self._files.pop(path, None)\n"
+            "            else:\n"
+            "                self._files[path] = list(old)\n"
+            "        self._history[target_idx]['active'] = False\n"
+            "    def snapshot(self):\n"
+            "        return {k: list(v) for k, v in self._files.items()}\n"
+        )),
+        "apex-two-turn-persistent-checkpoint": ("checkpoint_runner.py", '{"status":"ready"}', (
+            "class StepFailedError(Exception):\n"
+            "    pass\n"
+            "class CheckpointRunner:\n"
+            "    def __init__(self, steps):\n"
+            "        self._steps = {}\n"
+            "        self._children = {step_id: [] for step_id in steps}\n"
+            "        indeg = {step_id: 0 for step_id in steps}\n"
+            "        for step_id, spec in steps.items():\n"
+            "            deps = list(spec.get('deps', []))\n"
+            "            retries = int(spec.get('retries', 0))\n"
+            "            fn = spec['fn']\n"
+            "            self._steps[step_id] = {'deps': deps, 'fn': fn, 'retries': retries}\n"
+            "            for dep in deps:\n"
+            "                if dep not in steps:\n"
+            "                    raise ValueError(dep)\n"
+            "                self._children[dep].append(step_id)\n"
+            "                indeg[step_id] += 1\n"
+            "        ready = sorted(k for k, v in indeg.items() if v == 0)\n"
+            "        visited = 0\n"
+            "        while ready:\n"
+            "            node = ready.pop(0)\n"
+            "            visited += 1\n"
+            "            for nxt in self._children[node]:\n"
+            "                indeg[nxt] -= 1\n"
+            "                if indeg[nxt] == 0:\n"
+            "                    ready.append(nxt)\n"
+            "            ready.sort()\n"
+            "        if visited != len(steps):\n"
+            "            raise ValueError('cycle')\n"
+            "        self._cache = {}\n"
+            "    def run(self, target=None):\n"
+            "        if target is None:\n"
+            "            scope = set(self._steps)\n"
+            "        else:\n"
+            "            if target not in self._steps:\n"
+            "                raise KeyError(target)\n"
+            "            scope = set()\n"
+            "            stack = [target]\n"
+            "            while stack:\n"
+            "                cur = stack.pop()\n"
+            "                if cur not in scope:\n"
+            "                    scope.add(cur)\n"
+            "                    stack.extend(self._steps[cur]['deps'])\n"
+            "        indeg = {k: sum(1 for d in self._steps[k]['deps'] if d in scope) for k in scope}\n"
+            "        ready = sorted(k for k, v in indeg.items() if v == 0)\n"
+            "        while ready:\n"
+            "            step_id = ready.pop(0)\n"
+            "            if step_id not in self._cache:\n"
+            "                spec = self._steps[step_id]\n"
+            "                dep_results = {d: self._cache[d] for d in spec['deps']}\n"
+            "                ok = False\n"
+            "                for _ in range(1 + spec['retries']):\n"
+            "                    try:\n"
+            "                        self._cache[step_id] = spec['fn'](dep_results)\n"
+            "                        ok = True\n"
+            "                        break\n"
+            "                    except Exception:\n"
+            "                        continue\n"
+            "                if not ok:\n"
+            "                    raise StepFailedError(step_id)\n"
+            "            for nxt in self._children[step_id]:\n"
+            "                if nxt in scope:\n"
+            "                    indeg[nxt] -= 1\n"
+            "                    if indeg[nxt] == 0:\n"
+            "                        ready.append(nxt)\n"
+            "            ready.sort()\n"
+            "        return {k: self._cache[k] for k in scope}\n"
+            "    def completed(self):\n"
+            "        return sorted(self._cache)\n"
+            "    def invalidate(self, step_id):\n"
+            "        if step_id not in self._steps:\n"
+            "            raise KeyError(step_id)\n"
+            "        stack = [step_id]\n"
+            "        seen = set()\n"
+            "        while stack:\n"
+            "            cur = stack.pop()\n"
+            "            if cur not in seen:\n"
+            "                seen.add(cur)\n"
+            "                self._cache.pop(cur, None)\n"
+            "                stack.extend(self._children[cur])\n"
         )),
     }
     for case_id, (filename, message, source) in tier_references.items():

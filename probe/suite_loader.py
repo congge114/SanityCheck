@@ -269,6 +269,12 @@ _APEX_ANCHORS = {
     ),
 }
 _MODEL_TRACK_SEQUENCES = {
+    "gpt_6_3_astra": (
+        "apex-seeded-migration-planner", "apex-causal-patch-ledger",
+        "apex-mvcc-snapshot-store", "apex-two-turn-persistent-checkpoint",
+        "frontier-conflicting-spec-audit", "ultra-async-singleflight",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
     "gpt_6_2_astra": (
         "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
         "ultra-dynamic-ledger", "apex-two-turn-lock-escalation",

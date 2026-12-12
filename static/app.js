@@ -64,7 +64,8 @@ const MODEL_VENDOR_PATTERNS = [
 ].map(([id, leaf, path]) => [id, modelVendorPattern(leaf), modelVendorPattern(path)]);
 // Match the same aliases and precedence as MODEL_TRACK_SPECS.
 const MODEL_TRACK_PATTERNS = [
-    ["gpt_6_2_astra", "*astra*"],
+    ["gpt_6_3_astra", "*6.3-astra*|*6-3-astra*"],
+    ["gpt_6_2_astra", "*6.2-astra*|*6-2-astra*"],
     ["gpt_6_2_sol", "*6.2-sol*"],
     ["gpt_6_1_terra", "*6.1-terra*"],
     ["gpt_6_1_luna", "*6.1-luna*"],

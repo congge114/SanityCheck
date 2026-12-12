@@ -171,7 +171,7 @@ def test_vendors_registry_and_detection(api_client) -> None:
     assert response.status_code == 200
     body = response.json()
     assert len(body["vendors"]) == 13 and body["detected"] is None
-    assert len(body["model_tracks"]) == 10
+    assert len(body["model_tracks"]) == 11
     assert {vendor["vendor_id"] for vendor in body["vendors"]} == {
         "openai", "anthropic", "google", "deepseek", "qwen", "glm", "kimi", "minimax",
         "doubao", "xai", "mistral", "meta", "generic",
@@ -217,6 +217,8 @@ def test_fused_vendor_suites_and_standards(api_client) -> None:
         ({"model": "gpt-6.1-terra", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_1_terra", "balanced", "gpt_6_1_terra"),
         ({"model": "gpt-6.2-sol", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_2_sol", "flagship", "gpt_6_2_sol"),
         ({"model": "gpt-6.2-astra", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_2_astra", "apex", "gpt_6_2_astra"),
+        ({"model": "gpt-6.3-astra", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_3_astra", "apex", "gpt_6_3_astra"),
+        ({"model": "openai/gpt-6.3-astra-xhigh", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_3_astra", "apex", "gpt_6_3_astra"),
         ({"model": "claude-fable-5-2", "capability_band": "auto"}, "model_claude_fable_5_2", "apex", "claude_fable_5_2"),
         ({"model": "gemini-4-carbon-xhigh", "capability_band": "auto"}, "model_gemini_4_carbon", "apex", "gemini_4_carbon"),
         ({"model": "gemini-4-hydrogen", "capability_band": "auto"}, "model_gemini_4_hydrogen", "fast", "gemini_4_hydrogen"),
@@ -227,6 +229,7 @@ def test_fused_vendor_suites_and_standards(api_client) -> None:
         ({"model": "gpt-6.1-luna", "agent_id": "codex", "capability_band": "flagship"}, "openai_flagship", "flagship", None),
         ({"model": "gpt-6.1-luna", "agent_id": "codex", "model_track": "gpt_6_2_sol"}, "model_gpt_6_2_sol", "flagship", "gpt_6_2_sol"),
         ({"model": "gpt-6.1-luna", "agent_id": "codex", "model_track": "gpt_6_2_astra"}, "model_gpt_6_2_astra", "apex", "gpt_6_2_astra"),
+        ({"model": "gpt-6.1-luna", "agent_id": "codex", "model_track": "gpt_6_3_astra"}, "model_gpt_6_3_astra", "apex", "gpt_6_3_astra"),
     ):
         band_resp = client.get("/api/suites", params=params)
         assert band_resp.status_code == 200
@@ -241,6 +244,7 @@ def test_fused_vendor_suites_and_standards(api_client) -> None:
     assert client.delete("/api/suites/openai_fast_standard").status_code == 403
     assert client.delete("/api/suites/openai_apex_standard").status_code == 403
     assert client.delete("/api/suites/model_gpt_6_2_astra_standard").status_code == 403
+    assert client.delete("/api/suites/model_gpt_6_3_astra_standard").status_code == 403
     standards = client.get("/api/standards", params={"model": "deepseek-r1", "agent_id": "codex"})
     assert standards.status_code == 200
     assert standards.json()["detected_vendor"]["vendor_id"] == "deepseek"

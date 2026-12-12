@@ -42,6 +42,8 @@ def test_resolve_manual_vendor(vendor):
     ("gpt-4o", "openai_o200k"),
     ("gpt-4.1", "openai_o200k"),
     ("gpt-6.2-sol", "openai_o200k"),
+    ("gpt-6.3-astra", "openai_o200k"),
+    ("openai/gpt-6.3-astra", "openai_o200k"),
     ("claude-fable-5-2", "anthropic_claude"),
     ("gemini-4-carbon", "google_gemini"),
     ("deepseek-r1", "deepseek_qwen"),

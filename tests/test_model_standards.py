@@ -24,6 +24,7 @@ def loader(tmp_path: Path) -> SuiteLoader:
 
 
 @pytest.mark.parametrize(("model", "family", "mode"), [
+    ("gpt-6.3-astra", "openai_flagship", "tokens_and_duration"),
     ("gpt-6.2-astra", "openai_flagship", "tokens_and_duration"),
     ("gpt-6.2-sol", "openai_flagship", "tokens_and_duration"),
     ("gpt-6.1-terra", "openai_balanced", "tokens_and_duration"),

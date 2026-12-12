@@ -247,6 +247,79 @@ def _dependency_budget(rng: random.Random, params: dict[str, Any]) -> dict[str, 
     }
 
 
+def _migration_plan(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    if params:
+        raise ValueError("Unknown generator parameter")
+    names = [f"M{index}" for index in range(1, 8)]
+    modules = {
+        name: {
+            "downtime": rng.randint(2, 6),
+            "impact": rng.randint(1, 9),
+            "zone": f"Z{rng.randint(1, 4)}",
+            "requires": sorted(rng.sample(names[:index], rng.randint(0, min(index, 2)))),
+            "blocks": sorted(rng.sample(names[:index], rng.randint(0, min(index, 1)))),
+        }
+        for index, name in enumerate(names)
+    }
+    wave1_budget = rng.randint(10, 16)
+    wave2_budget = rng.randint(10, 16)
+    dependencies: dict[str, set[str]] = {}
+    for name, module in modules.items():
+        required = set(module["requires"])
+        dependencies[name] = required.union(*(dependencies[dep] for dep in required))
+
+    migrated: set[str] = set()
+    frozen: set[str] = set()
+
+    def run_wave(budget: int) -> list[str]:
+        remaining = budget
+        selected: set[str] = set()
+        order: list[str] = []
+        for name in sorted(names, key=lambda item: (-modules[item]["impact"], item)):
+            if name in migrated or name in selected or name in frozen:
+                continue
+            bundle = (dependencies[name] | {name}) - migrated - selected
+            if bundle & frozen:
+                continue
+            cost = sum(modules[item]["downtime"] for item in bundle)
+            if cost > remaining:
+                continue
+            combined = selected | bundle
+            if len({modules[item]["zone"] for item in combined}) != len(combined):
+                continue
+            if any(combined.intersection(modules[item]["blocks"]) for item in combined):
+                continue
+            selected.update(bundle)
+            order.extend(sorted(bundle))  # Earlier IDs always precede their dependents.
+            remaining -= cost
+        migrated.update(selected)
+        return order
+
+    wave1_order = run_wave(wave1_budget)
+    rollback_target = rng.choice(sorted(migrated) or names)
+    rolled_back = {
+        name for name in migrated
+        if name == rollback_target or rollback_target in dependencies[name]
+    }
+    migrated.difference_update(rolled_back)
+    frozen.add(rollback_target)
+    frozen.update(rolled_back)
+    wave2_order = run_wave(wave2_budget)
+    migrated_final = sorted(migrated)
+    total_downtime = sum(modules[name]["downtime"] for name in migrated_final)
+    return {
+        "mig_wave1_budget": wave1_budget,
+        "mig_wave2_budget": wave2_budget,
+        "mig_modules": modules,
+        "mig_incident": ["rollback_freeze", rollback_target],
+        "wave1_order": wave1_order,
+        "rolled_back": sorted(rolled_back),
+        "wave2_order": wave2_order,
+        "migrated_final": migrated_final,
+        "total_downtime": total_downtime,
+    }
+
+
 GENERATOR_REGISTRY: dict[str, Callable[[random.Random, dict[str, Any]], dict[str, Any]]] = {
     "ledger_matrix_v1": _ledger,
     "dag_params_v1": _dag,
@@ -254,6 +327,7 @@ GENERATOR_REGISTRY: dict[str, Callable[[random.Random, dict[str, Any]], dict[str
     "invoice_calc_v1": _invoice_calc,
     "tiered_invoice_v1": _tiered_invoice,
     "dependency_budget_v1": _dependency_budget,
+    "migration_plan_v1": _migration_plan,
 }
 
 

@@ -9,9 +9,9 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.5.10`）
+  - 主分支：`main`（最新 Tag：`v3.6.0`）
 - **验证基线**：
-  - `pytest -q`：**856 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**862 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -43,7 +43,7 @@
 | `probe/benchmark.py` | 评测编排引擎、LLM/校验超时解耦、Turn-1 0-token 重试、A/B 梯度校验、用例间冷却 |
 | `probe/validators.py` | 单测校验器与 Windows AppContainer 沙箱（含只读 Python 运行时缓存） |
 | `probe/case_generator.py` | 基于固定种子的动态题目生成器（含 `schedule_state_v1`、`vision_captcha` 纯 stdlib PNG） |
-| `suites/builtin/` | 原 9 套兼容内置题库 + `vendor_cases.yaml`（9 大新增厂商 18 道零 Bash 招牌题）+ `tier_cases.yaml`（9 道分级与顶级旗舰专属题），动态组合 10 型号专属题库（×4 档 = 40 套）与 13 厂商×4 能力档×4 档融合题库 + `template.yaml` & `suites/schema.json` |
+| `suites/builtin/` | 原 9 套兼容内置题库 + `vendor_cases.yaml`（9 大新增厂商 18 道零 Bash 招牌题）+ `tier_cases.yaml`（12 道分级与顶级旗舰专属题），动态组合 11 型号专属题库（×4 档 = 44 套）与 13 厂商×4 能力档×4 档融合题库 + `template.yaml` & `suites/schema.json` |
 | `api/routes.py` | REST API 与 WebSocket 实时事件流（含 `GET /api/vendors`、`GET /api/agents`、`GET /api/standards`、`GET /api/suites`） |
 | `static/` | 离线前端（`index.html`、`app.js`、`styles.css`、`favicon.png`、`vendor/`） |
 | `scripts/build_app.py` / `sanitycheck.spec` | PyInstaller 打包脚本、资源校验（`--check`）、vendored 资源拉取（`--fetch-vendor`） |
@@ -61,6 +61,13 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.6.0` — 2026-12-13（新增 OpenAI GPT-6.3 Astra 指纹识别与专属顶级题库）
+- **GPT-6.3 Astra 指纹、模型轨道与前端同步识别**（`core/profiles.py`、`static/app.js`、`probe/tokenizer_fingerprint.py`）：
+  - 新增 `gpt_6_3_astra`（`GPT-6.3 Astra`、`openai`、`apex` 能力档、`openai_flagship` 满血标准矩阵、`openai_o200k` 前置 Tokenizer 家族指纹），精确区分 `gpt-6.3-astra` / `6.3-astra` / `6-3-astra` 与 `gpt-6.2-astra` / `6.2-astra` / `6-2-astra`，避免 `gpt-6.3-astra` 被误归类到 `gpt_6_2_astra`；同步更新 OpenAI 预设模型与前端 `MODEL_TRACK_PATTERNS`。
+- **GPT-6.3 Astra 专属顶级题库与 3 道全新招牌题**（`probe/case_generator.py`、`suites/builtin/tier_cases.yaml`、`probe/suite_loader.py`）：
+  - 新增确定性动态种子生成器 `migration_plan_v1` 与 3 道离线零 Bash 顶配题：`apex-seeded-migration-planner`（多波次服务迁移与故障冻结推演）、`apex-causal-patch-ledger`（原子多文件补丁账本与因果回滚）、`apex-two-turn-persistent-checkpoint`（两轮持久化检查点与级联失效引擎），组成独立 4 档专属题库 `model_gpt_6_3_astra_{lite,standard,deep,ultra}`（内置专属轨道增至 11 个 / 44 套）。
+- **测试覆盖**（`tests/test_tokenizer_fingerprint.py`、`tests/test_model_standards.py`、`tests/test_api_ws.py`、`tests/test_vendor_matrix.py`）：补齐 GPT-6.3 Astra Tokenizer 指纹、标准矩阵、API 路由、6 档 OpenAI 专属题库差异化与 3 道新题 100 分参考解端到端验证。
 
 ### `v3.5.10` — 2026-12-09（修复原生主窗口与伴侣页 `/favicon.ico` 404）
 - **补齐 `/favicon.ico` 路由与页面图标声明**（`app.py`、`static/companion.html`、`tests/test_api_ws.py`）：
