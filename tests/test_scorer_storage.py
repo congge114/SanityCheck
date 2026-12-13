@@ -798,3 +798,102 @@ async def test_init_db_handles_cross_thread_contention_retries_and_releases_lock
     gc.collect()
     loop_locks = storage_mod._INIT_LOCKS.get(asyncio.get_running_loop())
     assert loop_locks is None or len(loop_locks) == 0
+
+
+@pytest.mark.asyncio
+async def test_storage_get_runs_batch_order_missing_legacy_and_single_connection(
+    tmp_storage: StorageManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from contextlib import asynccontextmanager
+    from core import storage as storage_mod
+
+    for run_id, score in (("run-1", 91.0), ("run-2", 72.0)):
+        await tmp_storage.save_run(DiagnosticRunRecord(
+            run_id=run_id, tier="standard", status="completed", codex_model="gpt-5.4",
+            benchmark_report=benchmark(score),
+        ))
+
+    # Insert a Phase-1 legacy payload with old enum strings to verify shared migration parity.
+    legacy_record = DiagnosticRunRecord(
+        run_id="run-legacy", tier="standard", status="completed", codex_model="gpt-5.4",
+        network_report=network_sample(10),
+    )
+    legacy_payload = json.loads(legacy_record.model_dump_json())
+    legacy_payload["score_result"] = {}
+    legacy_payload["network_report"]["ippure"]["ip_type"] = "residential"
+    legacy_payload["network_report"]["ippure"]["data_source"] = "ippure"
+    legacy_payload["network_report"]["ip_composite_score"] = None
+    async with tmp_storage._connect() as db:
+        await db.execute(
+            "INSERT INTO diagnostic_runs (run_id, status, started_at, tier, payload_json) VALUES (?, ?, ?, ?, ?)",
+            ("run-legacy", "completed", "2026-01-01T00:00:00+00:00", "standard", json.dumps(legacy_payload)),
+        )
+        await db.commit()
+
+    # Empty list opens 0 connections
+    connect_calls = 0
+    original_connect = tmp_storage._connect
+
+    @asynccontextmanager
+    async def counted_connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        async with original_connect() as db:
+            yield db
+
+    monkeypatch.setattr(tmp_storage, "_connect", counted_connect)
+    assert await tmp_storage.get_runs([]) == []
+    assert connect_calls == 0
+
+    # Batch fetch opens ONE connection, parses in a worker thread, preserves order and None for missing IDs
+    loop_thread_id = threading.get_ident()
+    parse_thread_ids: list[int] = []
+    original_parse = storage_mod._parse_run_payload
+
+    def spy_parse(payload_json: str) -> DiagnosticRunRecord:
+        parse_thread_ids.append(threading.get_ident())
+        return original_parse(payload_json)
+
+    monkeypatch.setattr(storage_mod, "_parse_run_payload", spy_parse)
+
+    requested = ["run-2", "missing-id", "run-legacy", "run-1", "run-2"]
+    records = await tmp_storage.get_runs(requested)
+    assert connect_calls == 1
+    assert [r.run_id if r is not None else None for r in records] == [
+        "run-2", None, "run-legacy", "run-1", "run-2",
+    ]
+    assert records[0] is not None and records[0].benchmark_report.weighted_score == 72.0
+    assert records[3] is not None and records[3].benchmark_report.weighted_score == 91.0
+    assert records[2] is not None and records[2].network_report is not None
+    assert records[2].network_report.ippure.ip_type is IPType.RESIDENTIAL_ISP
+    assert records[2].network_report.ippure.data_source is DataSourceType.IPPURE_API
+    assert records[2].network_report.ip_composite_score == 0.0
+    assert len(parse_thread_ids) == 3
+    assert all(tid != loop_thread_id for tid in parse_thread_ids)
+
+    # Parity check with single get_run on legacy payload
+    single_legacy = await tmp_storage.get_run("run-legacy")
+    assert single_legacy is not None
+    assert single_legacy.model_dump() == records[2].model_dump()
+
+
+@pytest.mark.asyncio
+async def test_adversarial_storage_batch(tmp_storage):
+    async def write(i):
+        await tmp_storage.save_run(DiagnosticRunRecord(
+            run_id=f"wal-{i}", tier="standard", status="completed", codex_model="test",
+        ))
+
+    await write(0)
+    ids = ["wal-0", "' OR 1=1 --", "x" * 100000, "wal-0"]
+
+    async def read():
+        rows = await tmp_storage.get_runs(ids)
+        assert [r.run_id if r else None for r in rows] == ["wal-0", None, None, "wal-0"]
+
+    await asyncio.gather(*(write(i) for i in range(1, 13)), *(read() for _ in range(24)))
+    many = ["wal-12", *map(str, range(33000)), "wal-0", "wal-12"]
+    rows = await tmp_storage.get_runs(many)
+    assert len(rows) == len(many)
+    assert [r.run_id for r in rows if r] == ["wal-12", "wal-0", "wal-12"]

@@ -1521,3 +1521,274 @@ def test_favicon_route_and_html_icon_links(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(app_module, "get_static_dir", lambda: empty_dir)
     with TestClient(create_app(tmp_path / "other-data")) as client:
         assert client.get("/favicon.ico").status_code == 204
+
+
+def test_config_windows_transient_replace_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    from core import config as config_mod
+    from core.config import AppSettings, ConfigIOError, ConfigManager
+
+    def make_winerror(code: int, message: str = "sharing violation") -> PermissionError:
+        err = PermissionError(message)
+        err.winerror = code  # type: ignore[attr-defined]
+        return err
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(config_mod.time, "sleep", sleeps.append)
+    monkeypatch.setattr(config_mod.sys, "platform", "win32")
+
+    real_replace = os.replace
+
+    # 1. Transient winerrors {5, 32, 33} retry with bounded backoff (0.03, 0.08, 0.16) and succeed on 4th try
+    attempts = 0
+    transient_codes = [32, 5, 33]
+
+    def flaky_replace(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        if attempts < len(transient_codes):
+            code = transient_codes[attempts]
+            attempts += 1
+            raise make_winerror(code)
+        attempts += 1
+        real_replace(src, dst)
+
+    monkeypatch.setattr(config_mod.os, "replace", flaky_replace)
+    manager = ConfigManager(tmp_path / "settings.json")
+    saved = manager.save(AppSettings(theme="dark"))
+    assert saved.theme == "dark"
+    assert attempts == 4
+    assert sleeps == [0.03, 0.08, 0.16]
+    assert json.loads(manager.path.read_text(encoding="utf-8"))["theme"] == "dark"
+
+    # 2. _backup_corrupt_file also uses _atomic_replace and survives transient winerror 32
+    sleeps.clear()
+    backup_attempts = 0
+
+    def flaky_backup_replace(src: Path, dst: Path) -> None:
+        nonlocal backup_attempts
+        backup_attempts += 1
+        if backup_attempts == 1:
+            raise make_winerror(32)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(config_mod.os, "replace", flaky_backup_replace)
+    manager.path.write_text("{corrupt", encoding="utf-8")
+    loaded = manager.load()
+    assert loaded.theme == "light"
+    assert backup_attempts == 2
+    assert sleeps == [0.03]
+    assert len(list(tmp_path.glob("settings.json.corrupt.*"))) == 1
+
+    # 3. Permanent error (non-transient winerror) fails immediately without sleeping
+    sleeps.clear()
+
+    def permanent_fail(src: Path, dst: Path) -> None:
+        raise make_winerror(2, "file not found")
+
+    monkeypatch.setattr(config_mod.os, "replace", permanent_fail)
+    with pytest.raises(ConfigIOError):
+        manager.save(AppSettings(theme="dark"))
+    assert sleeps == []
+
+    # 4. Non-Windows platform does NOT retry even if an OSError happens to carry winerror=32
+    monkeypatch.setattr(config_mod.sys, "platform", "darwin")
+    darwin_attempts = 0
+
+    def darwin_fail(src: Path, dst: Path) -> None:
+        nonlocal darwin_attempts
+        darwin_attempts += 1
+        raise make_winerror(32)
+
+    monkeypatch.setattr(config_mod.os, "replace", darwin_fail)
+    with pytest.raises(ConfigIOError):
+        manager.save(AppSettings(theme="dark"))
+    assert darwin_attempts == 1
+    assert sleeps == []
+
+
+def test_config_corrupt_recovery_rechecks_under_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    from core import config as config_mod
+    from core.config import AppSettings, ConfigManager
+
+    settings_path = tmp_path / "settings.json"
+    manager = ConfigManager(settings_path)
+    manager.save(AppSettings(theme="dark"))
+
+    real_lock = config_mod.process_file_lock
+    lock_entries = 0
+
+    @contextmanager
+    def counted_lock(lock_path: Path, timeout_sec: float = 15.0):
+        nonlocal lock_entries
+        lock_entries += 1
+        with real_lock(lock_path, timeout_sec=timeout_sec):
+            yield
+
+    monkeypatch.setattr(config_mod, "process_file_lock", counted_lock)
+
+    # 1. Valid reads (load / preview_update) do NOT acquire the cross-process lock
+    assert manager.load().theme == "dark"
+    assert manager.preview_update({"pet_size": "lg"}).pet_size == "lg"
+    assert lock_entries == 0
+
+    # 2. Initially corrupt file that becomes valid by the time the lock is acquired -> NO backup, returns valid config
+    settings_path.write_text("{truncated-mid-write", encoding="utf-8")
+    healed = False
+
+    @contextmanager
+    def healing_lock(lock_path: Path, timeout_sec: float = 15.0):
+        nonlocal lock_entries, healed
+        lock_entries += 1
+        with real_lock(lock_path, timeout_sec=timeout_sec):
+            if not healed:
+                settings_path.write_text(AppSettings(theme="system").model_dump_json(), encoding="utf-8")
+                healed = True
+            yield
+
+    monkeypatch.setattr(config_mod, "process_file_lock", healing_lock)
+    recovered = manager.load()
+    assert recovered.theme == "system"
+    assert lock_entries == 1
+    assert list(tmp_path.glob("settings.json.corrupt.*")) == []
+
+    # 3. Still-corrupt file (invalid UTF-8 and invalid JSON) backs up under lock and returns defaults
+    monkeypatch.setattr(config_mod, "process_file_lock", counted_lock)
+    lock_entries = 0
+    settings_path.write_bytes(b"\xff\xfe\x00invalid-utf8")
+    assert manager.load().theme == "light"
+    assert lock_entries == 1
+    assert len(list(tmp_path.glob("settings.json.corrupt.*"))) == 1
+
+    # 4. update() on a corrupt file acquires the cross-process lock ONCE (locked=True avoids re-acquiring)
+    lock_entries = 0
+    settings_path.write_text("{still-bad-json", encoding="utf-8")
+    updated = manager.update({"theme": "dark"})
+    assert updated.theme == "dark"
+    assert lock_entries == 1
+    assert len(list(tmp_path.glob("settings.json.corrupt.*"))) == 2
+
+
+def test_compare_endpoint_uses_batch_get_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.models import BenchmarkReport, CaseResult, DiagnosticRunRecord
+
+    app = create_app(tmp_path / "compare-batch")
+    with TestClient(app) as client:
+        storage = app.state.services.storage
+        for run_id, score in (("run-a", 88.0), ("run-b", 64.0)):
+            report = BenchmarkReport(
+                suite_id="standard", suite_name="Standard", tier="standard", codex_model="gpt-5.4",
+                weighted_score=score, median_case_duration_ms=1000.0, total_cases=1,
+                case_results=[CaseResult(
+                    case_id="c1", title="Case 1", category="logic", status="passed",
+                    score=score, duration_ms=1000.0, input_tokens=10, output_tokens=5,
+                )],
+            )
+            asyncio.run(storage.save_run(DiagnosticRunRecord(
+                run_id=run_id, tier="standard", status="completed", codex_model="gpt-5.4",
+                benchmark_report=report,
+            )))
+
+        batch_calls: list[list[str]] = []
+        original_get_runs = storage.get_runs
+
+        async def spy_get_runs(run_ids: list[str]):
+            batch_calls.append(list(run_ids))
+            return await original_get_runs(run_ids)
+
+        async def forbidden_get_run(_run_id: str):
+            raise AssertionError("compare endpoint must batch via get_runs, not call get_run")
+
+        monkeypatch.setattr(storage, "get_runs", spy_get_runs)
+        monkeypatch.setattr(storage, "get_run", forbidden_get_run)
+
+        resp = client.get("/api/compare", params={"run_ids": "run-b,run-a"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["run_id"] for item in body["runs"]] == ["run-b", "run-a"]
+        assert body["cases"][0]["scores"] == {"run-b": 64.0, "run-a": 88.0}
+        assert batch_calls == [["run-b", "run-a"]]
+
+        assert client.get("/api/compare", params={"run_ids": "run-a,missing-id"}).status_code == 404
+        assert client.get("/api/compare", params={"run_ids": "run-a,run-a"}).status_code == 422
+
+        async def corrupt():
+            async with storage._connect() as db:
+                await db.execute("UPDATE diagnostic_runs SET payload_json='{' WHERE run_id='run-a'")
+                await db.commit()
+
+        asyncio.run(corrupt())
+        assert client.get("/api/compare", params={"run_ids": "run-b,run-a"}).status_code == 500
+
+
+@pytest.mark.parametrize("bad", [b"{", b"\xff"])
+def test_adversarial_config_failed_backup(tmp_path, monkeypatch, bad):
+    from core.config import ConfigIOError, ConfigManager
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.path.write_bytes(bad)
+    monkeypatch.setattr(manager, "_backup_corrupt_file", lambda: None)
+    with pytest.raises(ConfigIOError):
+        manager.update({"theme": "dark"})
+    assert manager.path.read_bytes() == bad
+
+
+@pytest.mark.parametrize("code", [5, 32, 33, 87])
+def test_adversarial_replace_boundaries(tmp_path, monkeypatch, code):
+    from unittest.mock import Mock
+    from core import config
+
+    error = OSError("locked")
+    error.winerror = code
+    with monkeypatch.context() as patch:
+        patch.setattr(config.sys, "platform", "win32")
+        sleep = Mock()
+        patch.setattr(config.time, "sleep", sleep)
+        for failures in range(5):
+            replace = Mock(side_effect=[error] * failures + [None])
+            patch.setattr(config.os, "replace", replace)
+            sleep.reset_mock()
+            retries = 0 if code == 87 else 3
+            if failures > retries:
+                with pytest.raises(OSError) as exc:
+                    config._atomic_replace(tmp_path / "a", tmp_path / "b")
+                assert exc.value is error
+            else:
+                config._atomic_replace(tmp_path / "a", tmp_path / "b")
+            assert replace.call_count == min(failures, retries) + 1
+            assert sleep.call_count == min(failures, retries)
+
+
+def test_adversarial_config_recovery_process(tmp_path):
+    import subprocess
+    from core.config import ConfigIOError, ConfigManager, process_file_lock
+
+    path = tmp_path / "settings.json"
+    manager = ConfigManager(path, lock_timeout_sec=0.05)
+    worker = """
+import sys
+from pathlib import Path
+from core.config import ConfigManager
+manager = ConfigManager(Path(sys.argv[1]))
+recover = manager._load_with_recovery_lock
+def signal_ready():
+    print('ready', flush=True)
+    sys.stdin.readline()
+    return recover()
+manager._load_with_recovery_lock = signal_ready
+settings = manager.load() if sys.argv[2] == 'load' else manager.preview_update({})
+assert settings.theme == 'dark'
+"""
+    for mode in ("load", "preview"):
+        path.write_bytes(b"{")
+        with process_file_lock(manager._lock_path):
+            with pytest.raises(ConfigIOError, match="超时"):
+                manager.load() if mode == "load" else manager.preview_update({})
+        with subprocess.Popen([sys.executable, "-c", worker, str(path), mode],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+            assert child.stdout.readline().strip() == "ready"
+            manager.update({"theme": "dark"})
+            child.communicate("continue\n", timeout=10)
+            assert child.returncode == 0
+        assert manager.load().theme == "dark"
+    assert [p.read_bytes() for p in tmp_path.glob("*.corrupt.*")] == [b"{", b"{"]

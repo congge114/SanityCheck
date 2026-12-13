@@ -7,6 +7,7 @@ import errno
 import logging
 import os
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 from threading import RLock
 import time
@@ -30,6 +31,22 @@ from core.models import AgentId
 from core.paths import get_settings_path
 
 logger = logging.getLogger(__name__)
+
+_WINDOWS_TRANSIENT_REPLACE_ERRORS = frozenset({5, 32, 33})
+_REPLACE_RETRY_DELAYS = (0.03, 0.08, 0.16)
+
+
+def _atomic_replace(src: Path, dst: Path) -> None:
+    """Atomically replace dst with src, retrying briefly on Windows transient sharing locks."""
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) not in _WINDOWS_TRANSIENT_REPLACE_ERRORS:
+                raise
+            time.sleep(delay)
+    os.replace(src, dst)
 
 
 class ConfigIOError(RuntimeError):
@@ -201,7 +218,7 @@ class ConfigManager:
                     if self.path.is_dir():
                         self.path.rename(candidate)
                     else:
-                        os.replace(self.path, candidate)
+                        _atomic_replace(self.path, candidate)
                     return candidate
                 except OSError:
                     return None
@@ -242,8 +259,21 @@ class ConfigManager:
             self.path,
         )
 
-    def _load_unlocked(self) -> AppSettings:
+    def _load_with_recovery_lock(self) -> AppSettings:
+        try:
+            with process_file_lock(self._lock_path, timeout_sec=self.lock_timeout_sec):
+                return self._load_unlocked(locked=True)
+        except ConfigIOError:
+            raise
+        except TimeoutError as exc:
+            raise self._lock_error(exc) from None
+        except OSError as exc:
+            raise self._lock_error(exc) from None
+
+    def _load_unlocked(self, *, locked: bool = False) -> AppSettings:
         if self.path.is_dir():
+            if not locked:
+                return self._load_with_recovery_lock()
             backup = self._backup_corrupt_file("dir-backup")
             if backup is not None:
                 logger.warning(
@@ -253,10 +283,12 @@ class ConfigManager:
                 return AppSettings()
             raise self._directory_error()
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_bytes()
         except FileNotFoundError:
             return AppSettings()
         except IsADirectoryError:
+            if not locked:
+                return self._load_with_recovery_lock()
             backup = self._backup_corrupt_file("dir-backup")
             if backup is not None:
                 logger.warning(
@@ -265,17 +297,17 @@ class ConfigManager:
                 )
                 return AppSettings()
             raise self._directory_error() from None
-        except UnicodeDecodeError as exc:
-            backup = self._backup_corrupt_file()
-            logger.warning("Corrupt settings file %s backed up to %s (%s); using defaults", self.path, backup, exc)
-            return AppSettings()
         except OSError as exc:
             raise self._read_error(exc) from None
         try:
             return AppSettings.model_validate_json(raw)
-        except (ValidationError, ValueError) as exc:
+        except (ValidationError, ValueError):
+            if not locked:
+                return self._load_with_recovery_lock()
             backup = self._backup_corrupt_file()
-            logger.warning("Invalid settings file %s backed up to %s (%s); using defaults", self.path, backup, exc)
+            if backup is None:
+                raise ConfigIOError(f"无法备份损坏的配置文件 {self.path}，已保留原文件并取消恢复。", self.path) from None
+            logger.warning("Invalid settings file %s backed up to %s; using defaults", self.path, backup)
             return AppSettings()
 
     def _save_unlocked(self, settings: AppSettings) -> AppSettings:
@@ -294,7 +326,7 @@ class ConfigManager:
                 temporary.write(settings.model_dump_json(indent=2) + "\n")
                 temporary.flush()
                 os.fsync(temporary.fileno())
-            os.replace(temporary_path, self.path)
+            _atomic_replace(temporary_path, self.path)
             temporary_path = None
         except OSError as exc:
             raise self._write_error(exc) from None
@@ -306,15 +338,15 @@ class ConfigManager:
                     pass
         return settings
 
-    def _preview_update_unlocked(self, patch: dict[str, Any]) -> AppSettings:
+    def _preview_update_unlocked(self, patch: dict[str, Any], *, locked: bool = False) -> AppSettings:
         filtered = {key: value for key, value in patch.items()
                     if key not in {"openai_api_key", "judge_api_key"} or value is not None}
-        merged = self._load_unlocked().model_dump() | filtered
+        merged = self._load_unlocked(locked=locked).model_dump() | filtered
         return AppSettings.model_validate(merged)
 
     def load(self) -> AppSettings:
         with self._lock:
-            return self._load_unlocked()
+            return self._load_unlocked(locked=False)
 
     def save(self, settings: AppSettings) -> AppSettings:
         with self._lock:
@@ -330,13 +362,13 @@ class ConfigManager:
 
     def preview_update(self, patch: dict[str, Any]) -> AppSettings:
         with self._lock:
-            return self._preview_update_unlocked(patch)
+            return self._preview_update_unlocked(patch, locked=False)
 
     def update(self, patch: dict[str, Any]) -> AppSettings:
         with self._lock:
             try:
                 with process_file_lock(self._lock_path, timeout_sec=self.lock_timeout_sec):
-                    updated = self._preview_update_unlocked(patch)
+                    updated = self._preview_update_unlocked(patch, locked=True)
                     return self._save_unlocked(updated)
             except (ConfigIOError, ValidationError):
                 raise

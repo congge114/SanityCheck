@@ -529,3 +529,200 @@ require('./static/app.js');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         subprocess.run(["node", "-e", node_test], cwd=root, check=True, timeout=15)
+
+
+def test_updater_post_launch_failure_preserves_staging_dir(tmp_path, supported_install, monkeypatch, caplog):
+    payload = b"x" * (512 * 1024)
+    digest = hashlib.sha256(payload).hexdigest()
+    captured_staging: list[Path] = []
+
+    def handler(request):
+        if str(request.url) == ASSET_URL:
+            return httpx.Response(200, stream=FixtureStream())
+        return httpx.Response(200, json=release(digest=f"sha256:{digest}"))
+
+    def extract(archive: Path, extract_dir: Path, *, target_kind: str):
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        (extract_dir / "SanityCheck.exe").write_bytes(b"new-binary")
+        return extract_dir
+
+    def launch(_target, _extracted, staging: Path):
+        captured_staging.append(staging)
+        (staging / "helper-marker.txt").write_text("helper-reading-me", encoding="utf-8")
+
+    monkeypatch.setattr(updater, "extract_verified_archive", extract)
+    monkeypatch.setattr(updater, "launch_update_helper", launch)
+
+    async def run():
+        events = RecordedEvents()
+        app = AppUpdater(
+            tmp_path, ConfigManager(tmp_path / "settings.json"), events, client_factory=client_factory(handler),
+        )
+        await app.check_for_updates()
+
+        def failing_restart() -> None:
+            raise RuntimeError("quit_app failed after launch")
+
+        await app.start_install(on_ready_to_restart=failing_restart)
+        assert app._install_task is not None
+        await app._install_task
+
+        assert len(captured_staging) == 1
+        staging = captured_staging[0]
+        assert staging.is_dir()
+        assert (staging / "helper-marker.txt").read_text(encoding="utf-8") == "helper-reading-me"
+        status = app.get_status()
+        assert status.state == "error"
+        assert "quit_app failed after launch" in (status.error or "")
+
+        # Post-launch publish failure during state="installing" also preserves staging and exits cleanly.
+        class FailingPublishEvents:
+            async def publish(self, _topic, payload):
+                if payload.get("state") in {"installing", "error"}:
+                    raise RuntimeError("event bus offline")
+
+        app_pub = AppUpdater(
+            tmp_path / "pubfail", ConfigManager(tmp_path / "pubfail" / "settings.json"),
+            FailingPublishEvents(), client_factory=client_factory(handler),
+        )
+        await app_pub.check_for_updates()
+        await app_pub.start_install()
+        assert app_pub._install_task is not None
+        await app_pub._install_task
+        assert len(captured_staging) == 2
+        assert captured_staging[1].is_dir()
+        assert app_pub.get_status().state == "error"
+        assert "event bus offline" in (app_pub.get_status().error or "")
+
+        app_change = AppUpdater(tmp_path, ConfigManager(tmp_path / "settings.json"), events,
+                                client_factory=client_factory(handler))
+        await app_change.check_for_updates()
+        change = app_change._change
+
+        async def fail_change(**updates):
+            if updates.get("state") == "installing":
+                raise RuntimeError("handoff failed")
+            await change(**updates)
+
+        monkeypatch.setattr(app_change, "_change", fail_change)
+        await app_change.start_install()
+        await app_change._install_task
+        assert app_change.get_status().state == "error"
+        assert captured_staging[2].is_dir()
+        for error in ("quit_app failed after launch", "event bus offline", "handoff failed"):
+            assert error in caplog.text
+
+        # Pre-launch failure (launch_update_helper raises) MUST still clean up staging.
+        def failing_launch(_target, _extracted, _staging: Path):
+            raise OSError("cannot spawn helper")
+
+        monkeypatch.setattr(updater, "launch_update_helper", failing_launch)
+        app2 = AppUpdater(
+            tmp_path / "prelaunch", ConfigManager(tmp_path / "prelaunch" / "settings.json"),
+            events, client_factory=client_factory(handler),
+        )
+        await app2.check_for_updates()
+        await app2.start_install()
+        assert app2._install_task is not None
+        await app2._install_task
+        assert app2.get_status().state == "error"
+        assert not list((tmp_path / "prelaunch" / "updates").glob("staging-*"))
+
+    asyncio.run(run())
+
+
+def test_start_run_returns_409_during_update_install(tmp_path, supported_install):
+    services = AppServices(tmp_path, None, None)
+    assert not services.updater.is_installing()
+
+    for active_state in ("downloading", "verifying", "extracting", "installing"):
+        services.updater._status = services.updater._status.model_copy(update={"state": active_state})
+        assert services.updater.is_installing()
+
+    services.updater._status = services.updater._status.model_copy(update={"state": "idle"})
+    assert not services.updater.is_installing()
+
+    services.updater._install_task = SimpleNamespace(done=lambda: False)
+    assert services.updater.is_installing()
+    services.updater._install_task = SimpleNamespace(done=lambda: True)
+    assert not services.updater.is_installing()
+    services.updater._install_task = None
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.services = services
+
+    with TestClient(app) as client:
+        for state in ("downloading", "verifying", "extracting", "installing"):
+            services.updater._status = services.updater._status.model_copy(update={"state": state})
+            resp = client.post("/api/diagnostics/run", json={"run_network": True, "suite_id": None})
+            assert resp.status_code == 409
+            assert resp.json()["detail"] == "An application update is currently being installed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["close", "publish", "overlap"])
+async def test_adversarial_install_start(tmp_path, supported_install, monkeypatch, mode):
+    app = AppUpdater(tmp_path, ConfigManager(tmp_path / "settings.json"), RecordedEvents(),
+                     client_factory=client_factory(lambda _: httpx.Response(200, json=release())))
+    await app.check_for_updates()
+    started = []
+
+    async def install(*args):
+        started.append(True)
+
+    monkeypatch.setattr(app, "_install", install)
+    if mode == "close":
+        await app.start_install()
+        await app.close()
+    else:
+        async def publish():
+            if mode == "publish":
+                raise RuntimeError("offline")
+            await app.close()
+
+        monkeypatch.setattr(app, "_publish", publish)
+        with pytest.raises((RuntimeError, ValueError)):
+            await app.start_install()
+    await asyncio.sleep(0)
+    assert not started
+    assert not app.is_installing()
+    assert app.get_status().state == "available"
+
+
+@pytest.mark.asyncio
+async def test_adversarial_cancel_extraction(tmp_path, supported_install, monkeypatch):
+    import threading
+
+    entered = asyncio.Event()
+    release_worker = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def extract(archive, directory, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        release_worker.wait(5)
+        directory.mkdir(parents=True)
+        return directory
+
+    async def download(client, status, archive):
+        return status.asset_sha256
+
+    app = AppUpdater(tmp_path, ConfigManager(tmp_path / "settings.json"), RecordedEvents(),
+                     client_factory=client_factory(lambda _: httpx.Response(200, json=release())))
+    monkeypatch.setattr(updater, "extract_verified_archive", extract)
+    monkeypatch.setattr(updater, "launch_update_helper", lambda *_: pytest.fail("unexpected launch"))
+    monkeypatch.setattr(app, "_download", download)
+    await app.check_for_updates()
+    await app.start_install()
+    await asyncio.wait_for(entered.wait(), 3)
+    app._install_task.cancel()
+    await asyncio.sleep(0)
+    closing = asyncio.create_task(app.close())
+    try:
+        await asyncio.sleep(.05)
+        assert not closing.done()
+    finally:
+        release_worker.set()
+        await closing
+    assert not list((tmp_path / "updates").glob("staging-*"))
+    assert app.get_status().state == "available"

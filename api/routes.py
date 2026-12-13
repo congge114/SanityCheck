@@ -32,7 +32,7 @@ from core.profiles import (
 )
 from core.proxy_detect import ProxyDetector
 from core.scorer import SanityScorer, evaluate_effort_gradient
-from core.storage import StorageManager
+from core.storage import CorruptRunError, StorageManager
 from core.updater import AppUpdater, UpdateStatus
 from core.version import APP_VERSION
 from probe.agent_models import clear_agent_models_cache, discover_agent_models
@@ -262,6 +262,8 @@ class AppServices:
         async with self._run_lock:
             if self._closing:
                 raise HTTPException(503, "SanityCheck is shutting down")
+            if self.updater.is_installing():
+                raise HTTPException(409, "An application update is currently being installed")
             if self._active is not None:
                 raise HTTPException(409, "A diagnostic run is already in progress")
             for effort_option in (args.compare_low_effort, args.compare_high_effort):
@@ -978,7 +980,10 @@ async def compare(request: Request, run_ids: Annotated[str, Query(min_length=3, 
     if not 2 <= len(ids) <= 6 or not all(ids) or len(set(ids)) != len(ids):
         raise HTTPException(422, "Specify 2–6 distinct run IDs")
     storage = _services(request).storage
-    records = await asyncio.gather(*(storage.get_run(run_id) for run_id in ids))
+    try:
+        records = await storage.get_runs(ids)
+    except CorruptRunError:
+        raise HTTPException(500, "A stored diagnostic run is corrupt") from None
     runs, matrix = [], {}
     for record in records:
         if record is None:

@@ -84,6 +84,28 @@ def _timestamp(value: datetime | None) -> str | None:
     return value.isoformat(timespec="microseconds")
 
 
+class CorruptRunError(ValueError):
+    """A saved diagnostic record cannot be decoded."""
+
+
+def _parse_run_payload(payload_json: str) -> DiagnosticRunRecord:
+    payload = json.loads(payload_json)
+    if "score_result" in payload and (report := payload.get("network_report")) is not None:
+        # Phase 1 persisted these values before the network enums were finalized.
+        ip = report["ippure"]
+        legacy_ip_types = {
+            "residential": IPType.RESIDENTIAL_ISP.value,
+            "datacenter": IPType.DATACENTER_IDC.value,
+        }
+        if ip.get("ip_type") in legacy_ip_types:
+            ip["ip_type"] = legacy_ip_types[ip["ip_type"]]
+        if ip.get("data_source") == "ippure":
+            ip["data_source"] = DataSourceType.IPPURE_API.value
+        if report.get("ip_composite_score") is None:
+            report["ip_composite_score"] = 0.0
+    return DiagnosticRunRecord.model_validate(payload)
+
+
 class StorageManager:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -247,21 +269,37 @@ class StorageManager:
                 row = await query.fetchone()
         if row is None:
             return None
-        payload = json.loads(row[0])
-        if "score_result" in payload and (report := payload.get("network_report")) is not None:
-            # Phase 1 persisted these values before the network enums were finalized.
-            ip = report["ippure"]
-            legacy_ip_types = {
-                "residential": IPType.RESIDENTIAL_ISP.value,
-                "datacenter": IPType.DATACENTER_IDC.value,
-            }
-            if ip.get("ip_type") in legacy_ip_types:
-                ip["ip_type"] = legacy_ip_types[ip["ip_type"]]
-            if ip.get("data_source") == "ippure":
-                ip["data_source"] = DataSourceType.IPPURE_API.value
-            if report.get("ip_composite_score") is None:
-                report["ip_composite_score"] = 0.0
-        return DiagnosticRunRecord.model_validate(payload)
+        return _parse_run_payload(row[0])
+
+    async def get_runs(self, run_ids: list[str]) -> list[DiagnosticRunRecord | None]:
+        if not run_ids:
+            return []
+        unique_ids = list(dict.fromkeys(run_ids))
+        raw_by_id = {}
+        # Keep one read snapshot across chunks, even with SQLite's older 999-variable limit.
+        async with self._connect() as db:
+            await db.execute("BEGIN")
+            for offset in range(0, len(unique_ids), 999):
+                chunk = unique_ids[offset:offset + 999]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = await db.execute_fetchall(
+                    f"SELECT run_id, payload_json FROM diagnostic_runs WHERE run_id IN ({placeholders})",
+                    chunk,
+                )
+                raw_by_id.update((row["run_id"], row["payload_json"]) for row in rows)
+        if not raw_by_id:
+            return [None for _ in run_ids]
+
+        def _parse_batch() -> list[DiagnosticRunRecord | None]:
+            parsed = {}
+            for run_id, payload_json in raw_by_id.items():
+                try:
+                    parsed[run_id] = _parse_run_payload(payload_json)
+                except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                    raise CorruptRunError("Invalid diagnostic run payload") from exc
+            return [parsed.get(run_id) for run_id in run_ids]
+
+        return await asyncio.to_thread(_parse_batch)
 
     async def list_runs(
         self, tier: str | None = None, limit: int = 30, offset: int = 0, model: str | None = None,

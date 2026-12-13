@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 from time import perf_counter
 from typing import Any
@@ -282,7 +282,7 @@ load_error = None
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
     try:
         if sys.argv[1] == "-":
-            namespace = {"__name__": "__sanitycheck_tests__", "__file__": str(root / "_sanitycheck_test_runner.py")}
+            namespace = {"__name__": "__sanitycheck_tests__", "__file__": globals().get("__file__", str(root / "_sanitycheck_test_runner.py"))}
             exec(compile(sys.stdin.buffer.read().decode("utf-8"), "<unit_test>", "exec"), namespace)
         else:
             namespace = runpy.run_path(sys.argv[1], run_name="__sanitycheck_tests__")
@@ -445,11 +445,13 @@ class UnitTestValidator(BaseValidator):
 
         root = ctx.sandbox_dir.resolve(strict=True)
         target = str(_regular_file(ctx, config.test_file)) if config.test_file is not None else "-"
-        python_exe = _resolve_unit_python()
-        script = safe_resolve_under_sandbox(root, "_sanitycheck_test_runner.py")
-        with script.open("x", encoding="utf-8", newline="") as stream:
-            stream.write(_UNIT_RUNNER)
+        python_exe = await asyncio.to_thread(_resolve_unit_python)
+        stream = NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=root,
+                                    prefix="_sanitycheck_test_runner_", suffix=".py", delete=False)
+        script = Path(stream.name)
         try:
+            with stream:
+                stream.write(_UNIT_RUNNER)
             with ExitStack() as stack:
                 appcontainer = None
                 if is_windows():

@@ -231,6 +231,8 @@ const SETTINGS_FIELD_TABS = {
     judge_api_key_env: "judge", judge_api_key: "judge", agy_binary: "judge",
 };
 const HISTORY_SIZE = 30;
+const POLL_ACTIVE_MS = 8000;
+const POLL_HIDDEN_IDLE_MS = 45000;
 const BACKOFF = [1000, 2000, 4000, 10000];
 const MANUAL_MODEL = "@manual";
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.:\/-]{0,127}$/;
@@ -295,7 +297,7 @@ function inferVendorLocally(model, agent, modelTracks = []) {
         : { vendor_id: "generic", matched_by: "fallback" };
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener?.("DOMContentLoaded", () => {
     if (!window.Alpine) document.getElementById("cdn-error").hidden = false;
 });
 
@@ -349,6 +351,8 @@ window.sanityDashboard = function () {
     const reportCache = new Map();
     const modelSelections = new Map();
     let poll = null;
+    let lastPollAt = 0;
+    let onVisibilityChange = null;
     let healthRequest = null;
     let snifferRequest = null;
     let snifferEpoch = 0;
@@ -453,6 +457,7 @@ window.sanityDashboard = function () {
             this.$watch("standardQuery", query => this.queueStandard(query));
             this.$watch("dimensions", () => this.queueRadar());
             this.connectFeed("global");
+            lastPollAt = Date.now();
             this.refreshHealth();
             this.refreshSniffer(true);
             api("/api/profiles").then(profiles => this.profiles = profiles)
@@ -463,6 +468,7 @@ window.sanityDashboard = function () {
             })
                 .catch(error => this.reportError(error, "加载模型厂商失败"));
             Promise.all([vendors, this.loadConfig()]).then(() => {
+                if (disposed) return;
                 this.detectedVendor = inferVendorLocally(this.effectiveModel, this.agent, this.modelTracks);
                 vendorContextReady = true;
                 this.refreshUpdateStatus();
@@ -475,22 +481,42 @@ window.sanityDashboard = function () {
             }).catch(error => {
                 this.reportError(error, "加载配置或题库失败");
             });
-            poll = window.setInterval(() => {
-                for (const feed of Object.values(feeds)) {
-                    if (feed.socket?.readyState === WebSocket.OPEN && Date.now() - feed.seen > 40000) {
-                        feed.socket.close();
-                    }
-                }
-                this.refreshHealth();
-                this.refreshSniffer(this.tab === "sniffer" && feeds.global.socket?.readyState !== WebSocket.OPEN);
-            }, 8000);
+            if (document.addEventListener) {
+                onVisibilityChange = () => {
+                    if (!disposed && !document.hidden) this.runPollTick(true);
+                };
+                document.addEventListener("visibilitychange", onVisibilityChange);
+            }
+            if (poll !== null) window.clearInterval(poll);
+            poll = window.setInterval(() => this.runPollTick(false), POLL_ACTIVE_MS);
             this.queueChart();
+        },
+
+        runPollTick(force = false) {
+            if (disposed) return;
+            const now = Date.now();
+            const wsOpen = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+            for (const feed of Object.values(feeds)) {
+                if (feed.socket?.readyState === wsOpen && now - feed.seen > 40000) {
+                    feed.socket.close();
+                }
+            }
+            const hiddenIdle = Boolean(document.hidden)
+                && !this.activeId && !this.starting && !this.cancelling && !this.probing && !this.updateBusy;
+            if (!force && hiddenIdle && now - lastPollAt < POLL_HIDDEN_IDLE_MS) return;
+            lastPollAt = now;
+            this.refreshHealth();
+            this.refreshSniffer(this.tab === "sniffer" && feeds.global.socket?.readyState !== wsOpen);
         },
 
         destroy() {
             disposed = true;
             if (onDesktopReady) window.removeEventListener("pywebviewready", onDesktopReady);
             window.removeEventListener("focus", this.refreshNativeTransparency);
+            if (onVisibilityChange && document.removeEventListener) {
+                document.removeEventListener("visibilitychange", onVisibilityChange);
+                onVisibilityChange = null;
+            }
             if (colorSchemeQuery && onColorSchemeChange) {
                 if (colorSchemeQuery.removeEventListener) colorSchemeQuery.removeEventListener("change", onColorSchemeChange);
                 else if (colorSchemeQuery.removeListener) colorSchemeQuery.removeListener(onColorSchemeChange);
@@ -499,7 +525,10 @@ window.sanityDashboard = function () {
                 if (reducedMotionQuery.removeEventListener) reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
                 else if (reducedMotionQuery.removeListener) reducedMotionQuery.removeListener(onReducedMotionChange);
             }
-            window.clearInterval(poll);
+            if (poll !== null) {
+                window.clearInterval(poll);
+                poll = null;
+            }
             window.clearTimeout(updateCheckTimer);
             this.closeFeed("global");
             this.closeFeed("run");
@@ -1684,12 +1713,12 @@ window.sanityDashboard = function () {
 
         updateWsStatus() {
             const main = this.activeId ? feeds.run : feeds.global;
-            this.wsStatus = main.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting";
+            this.wsStatus = main.socket && main.socket.readyState === WebSocket.OPEN ? "connected" : "connecting";
         },
 
         connectFeed(name) {
             this.closeFeed(name);
-            if (disposed || (name === "run" && !this.activeId)) return;
+            if (disposed || typeof WebSocket === "undefined" || (name === "run" && !this.activeId)) return;
             const feed = feeds[name];
             const runId = name === "run" ? this.activeId : "";
             const url = new URL("/ws/events", location.href);

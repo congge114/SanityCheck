@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import platform
 import re
@@ -35,6 +36,7 @@ from probe.network import _proxy_for_httpx
 from probe.runners.base import redact_secrets
 
 _MAX_DOWNLOAD = 300 * 1024 * 1024
+logger = logging.getLogger(__name__)
 _MAX_EXTRACTED = 1024 * 1024 * 1024
 _MAX_METADATA = 4 * 1024 * 1024
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
@@ -509,6 +511,10 @@ class AppUpdater:
     def get_status(self) -> UpdateStatus:
         return self._status.model_copy()
 
+    def is_installing(self) -> bool:
+        task = self._install_task
+        return (task is not None and not task.done()) or self._status.state in _ACTIVE_STATES
+
     async def _publish(self) -> None:
         if self._event_bus is not None:
             await self._event_bus.publish("update.status", self._status.model_dump(mode="json"))
@@ -730,8 +736,21 @@ class AppUpdater:
                 "state": "downloading", "error": None, "downloaded_bytes": 0,
                 "total_bytes": status.asset_size, "progress_percent": 0.0,
             })
-            await self._publish()
-            self._install_task = asyncio.create_task(self._install(status, on_ready_to_restart))
+            try:
+                await self._publish()
+                if self._closed:
+                    raise ValueError("更新服务已关闭")
+                self._install_task = asyncio.create_task(self._install(status, on_ready_to_restart))
+            except (Exception, asyncio.CancelledError):
+                self._status = status
+                raise
+
+            def restore_if_cancelled(task: asyncio.Task) -> None:
+                # A task cancelled before its first step never enters _install's cleanup.
+                if task is self._install_task and task.cancelled() and self._status.state == "downloading":
+                    self._status = status
+
+            self._install_task.add_done_callback(restore_if_cancelled)
             return self.get_status()
 
     async def _download(
@@ -791,14 +810,16 @@ class AppUpdater:
             try:
                 extracted = await asyncio.shield(extraction)
             except asyncio.CancelledError:
-                await asyncio.gather(extraction, return_exceptions=True)
+                # Repeated cancellation must not detach the worker while it still writes staging.
+                finished = asyncio.gather(extraction, return_exceptions=True)
+                while not finished.done():
+                    try:
+                        await asyncio.shield(finished)
+                    except asyncio.CancelledError:
+                        continue
                 raise
             launch_update_helper(target, extracted, staging)
             helper_started = True
-            await self._change(state="installing")
-            await asyncio.sleep(0.25)
-            if restart is not None:
-                restart()
         except asyncio.CancelledError:
             if not helper_started:
                 await self._change(
@@ -806,11 +827,28 @@ class AppUpdater:
                 )
             raise
         except Exception as exc:
-            helper_started = False
             await self._change(state="error", error=_error_text(exc, settings, secrets))
+            return
         finally:
             if staging is not None and not helper_started:
                 await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
+
+        # Helper process is live and owns `staging`; never delete `staging` on post-launch failure.
+        try:
+            await self._change(state="installing")
+            await asyncio.sleep(0.25)
+            if restart is not None:
+                restart()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            error_msg = _error_text(exc, settings, secrets)
+            logger.warning("Post-launch update handoff failed while helper is running: %s", error_msg)
+            self._status = self._status.model_copy(update={"state": "error", "error": error_msg})
+            try:
+                await self._publish()
+            except Exception:
+                logger.debug("Failed to publish post-launch updater error status", exc_info=True)
 
     async def set_ignored_version(self, version: str | None) -> UpdateStatus:
         async with self._lock:
@@ -828,5 +866,6 @@ class AppUpdater:
         self._closed = True
         task = self._install_task
         if task is not None and not task.done() and self._status.state != "installing":
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            if not task.cancelling():
+                task.cancel()
+            await asyncio.shield(asyncio.gather(task, return_exceptions=True))

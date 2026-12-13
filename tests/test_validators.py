@@ -266,7 +266,7 @@ async def test_unit_without_os_sandbox_runs_directly(
         )
         assert (score, passed) == (100, True), results
         assert profile_attempts == ([(sandbox.sandbox_dir, Path(sys.executable))] if windows else [])
-        assert not (sandbox.sandbox_dir / "_sanitycheck_test_runner.py").exists()
+        assert not list(sandbox.sandbox_dir.glob("_sanitycheck_test_runner*.py"))
 
 
 async def test_ast_accepts_fenced_python_and_top_level_symbols() -> None:
@@ -341,7 +341,7 @@ async def test_unit_reports_partial_credit_and_accepts_tests_from_file() -> None
             ("test_fail", "FAIL"), ("test_pass", "PASS"),
         ]
         assert "expected failure" in result.details["tests"][0]["error"]
-        assert not (sandbox.sandbox_dir / "_sanitycheck_test_runner.py").exists()
+        assert not list(sandbox.sandbox_dir.glob("_sanitycheck_test_runner*.py"))
 
 
 async def test_unit_timeout_strict_threshold_and_execution_limit() -> None:
@@ -353,7 +353,7 @@ async def test_unit_timeout_strict_threshold_and_execution_limit() -> None:
         )
         assert perf_counter() - started < 4
         assert (score, passed, result.summary) == (0, False, "Unit tests timed out")
-        assert not (sandbox.sandbox_dir / "_sanitycheck_test_runner.py").exists()
+        assert not list(sandbox.sandbox_dir.glob("_sanitycheck_test_runner*.py"))
 
         score, passed, [result] = await evaluate_case_validators(
             [spec("unit_test", test_code="def test_slow():\n    import time\n    time.sleep(.04)\n",
@@ -773,3 +773,84 @@ async def test_required_unit_partial_credit_and_optional_completion_receipt() ->
             [unit, ast, ack], context(sandbox, '\x60\x60\x60json\n{}\n\x60\x60\x60'),
         )
         assert passed and score >= 90 and not results[-1].passed
+
+
+async def test_unit_test_validator_offloads_resolve_unit_python_to_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+    import time
+
+    loop_thread_id = threading.get_ident()
+    resolver_thread_ids: list[int] = []
+    entered = threading.Event()
+    release = threading.Event()
+    real_python = Path(sys.executable)
+
+    def slow_resolver() -> Path:
+        resolver_thread_ids.append(threading.get_ident())
+        entered.set()
+        release.wait(timeout=5)
+        return real_python
+
+    monkeypatch.setattr(validators, "_resolve_unit_python", slow_resolver)
+
+    async with SandboxContext() as sandbox:
+        unit = spec("unit_test", test_code="def test_ok(): assert 1 + 1 == 2")
+        eval_task = asyncio.create_task(evaluate_case_validators([unit], context(sandbox)))
+        # Wait on the event loop while slow_resolver blocks in the worker thread.
+        loop_ticks = 0
+        deadline = perf_counter() + 5.0
+        while not entered.is_set() and perf_counter() < deadline:
+            loop_ticks += 1
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        # Event loop remains responsive while resolver is blocked.
+        await asyncio.sleep(0.01)
+        loop_ticks += 1
+        release.set()
+        score, passed, (result,) = await eval_task
+        assert passed and score == 100.0 and result.passed
+        assert loop_ticks >= 1
+        assert len(resolver_thread_ids) == 1
+        assert resolver_thread_ids[0] != loop_thread_id
+
+
+async def test_adversarial_parallel_unit_resolution(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    ctx = ValidationContext(tmp_path, {}, "", "")
+    unit = validators.UnitTestValidator(spec("unit_test", test_code="def test_ok(): pass"))
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked():
+        entered.set()
+        release.wait(5)
+        return Path(sys.executable)
+
+    monkeypatch.setattr(validators, "_resolve_unit_python", blocked)
+    task = asyncio.create_task(unit.evaluate(ctx))
+    while not entered.is_set():
+        await asyncio.sleep(.001)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setattr(validators, "_resolve_unit_python", Mock(side_effect=FileNotFoundError("missing")))
+    with pytest.raises(FileNotFoundError, match="missing"):
+        await unit.evaluate(ctx)
+
+    async def run(*args, **kwargs):
+        await asyncio.sleep(.03)
+        return {"tests": [{"status": "PASS"}], "duration_ms": 1}
+
+    monkeypatch.setattr(unit, "_run", run)
+    monkeypatch.setattr(validators, "_resolve_unit_python", lambda: Path(sys.executable))
+    monkeypatch.setattr(validators, "is_windows", lambda: False)
+    results = await asyncio.gather(*(unit.evaluate(ctx) for _ in range(16)), return_exceptions=True)
+    assert all(getattr(result, "passed", False) for result in results), results
+    assert not list(tmp_path.iterdir())
