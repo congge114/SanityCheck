@@ -9,9 +9,9 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.6.0`）
+  - 主分支：`main`（最新 Tag：`v3.6.1`）
 - **验证基线**：
-  - `pytest -q`：**862 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**885 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -61,6 +61,16 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.6.1` — 2026-12-13（跨平台可靠性、并发锁安全、更新器防护与常驻功耗优化）
+- **配置与存储并发加固**（`core/config.py`、`core/storage.py`、`api/routes.py`）：
+  - 新增 Windows 瞬态替换退避重试（`winerror in {5, 32, 33}`），损坏恢复前先获取跨进程文件锁并二次复验，备份失败时立即中止保留原文件。
+  - `/api/compare` 升级为单连接分块批量查询 `get_runs(ids)`（支持超大规模 ID 分批、顺序对齐与损坏 JSON 容错）。
+- **更新器与判分器安全增强**（`core/updater.py`、`api/routes.py`、`probe/validators.py`）：
+  - 更新助手启动成功后不再误删 `staging` 目录，修复发布失败/启动即取消/关闭竞态与解压未完成清理；新增 `is_installing()` 并在 `start_run()` 内互斥拦截（HTTP `409`）。
+  - 打包版单测判分器将 `_resolve_unit_python()` 移入线程池执行，临时运行脚本改用唯一 `NamedTemporaryFile` 消除并发重名冲突。
+- **常驻功耗与后台轮询优化**（`static/pet-animator.js`、`static/app.js`）：
+  - 桌宠纯待机自适应降至 ~28 FPS，拖拽/行走/交互即刻恢复 60 FPS（限制 144Hz 拖拽不突破 60 FPS）；主窗口隐藏且空闲时轮询降至 ~45s，恢复可见即刷并防止销毁后定时器复活。
 
 ### `v3.6.0` — 2026-12-13（新增 OpenAI GPT-6.3 Astra 指纹识别与专属顶级题库）
 - **GPT-6.3 Astra 指纹、模型轨道与前端同步识别**（`core/profiles.py`、`static/app.js`、`probe/tokenizer_fingerprint.py`）：
