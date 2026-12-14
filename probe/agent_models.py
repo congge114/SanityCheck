@@ -21,10 +21,12 @@ from probe.runners.base import _PROXY_KEYS, build_cli_proxy_env, cli_secrets, re
 from probe.runners.openai_api import api_client, api_key, api_secrets, valid_api_model
 
 _LOCAL_MODELS = {
+    "deepseek_harness": (".dsh", ("deepseek-v4-pro", "deepseek-flash", "deepseek-reasoner",
+                                 "deepseek-chat", "deepseek-r1")),
     "claude_code": (".claude", ("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5")),
     "gemini_cli": (".gemini", ("gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro-preview")),
 }
-_AGY_TIMEOUT = 8.0
+_AGY_TIMEOUT = 25.0
 _AGY_OUTPUT_LIMIT = 1024 * 1024
 _AGY_CACHE_TTL = 60.0
 _ANSI_CONTROL = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
@@ -156,8 +158,59 @@ async def _cached_agy_models(
         return models
 
 
+_DSH_FIELD = lambda key: re.compile(rf"""^[ \t]*{key}:[ \t]*(['"]?)([^\s'"]+)\1[ \t]*(?:#.*)?$""", re.M)
+_DSH_MODEL_RE = _DSH_FIELD("model")
+_DSH_PROVIDER_RE = _DSH_FIELD("provider")
+
+
+def read_dsh_default_model_config() -> tuple[str | None, str | None, bool]:
+    directory = Path.home() / ".dsh"
+    sources = (
+        (directory,),
+        (directory, directory / "profiles", directory / "profiles" / "headless"),
+        (directory, directory / "profiles", directory / "profiles" / "desktop"),
+    )
+    available = False
+    provider: str | None = None
+    secrets = cli_secrets()
+    for parents in sources:
+        try:
+            for parent in parents:
+                info = parent.lstat()
+                if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise OSError("Model settings directory is a link or not a directory")
+            patch = parents[-1] / "cordis.patch.yml"
+            info = patch.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+                continue
+            raw = _read_local_file(patch, max_bytes=2 * 1024 * 1024)
+            available = True
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            prov_match = _DSH_PROVIDER_RE.search(raw)
+            if prov_match and MODEL_ID_PATTERN.fullmatch(cand_prov := prov_match[2]) and not any(
+                secret in cand_prov for secret in secrets
+            ):
+                provider = cand_prov
+            match = _DSH_MODEL_RE.search(raw)
+            if match and MODEL_ID_PATTERN.fullmatch(model := match[2]) and not model.startswith("sk-") and not any(
+                secret in model for secret in secrets
+            ):
+                return model, provider, True
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return None, provider, available
+
+
 def _local_models(agent_id: AgentId) -> CodexModelsResponse:
     folder, candidates = _LOCAL_MODELS[agent_id]
+    if agent_id == "deepseek_harness":
+        current, _, available = read_dsh_default_model_config()
+        names = dict.fromkeys((current, *candidates) if current else candidates)
+        return CodexModelsResponse(
+            current_model=current, source_available=available,
+            models=[CodexModelOption(slug=name, display_name=name, is_current=name == current) for name in names],
+        )
     current = None
     available = False
     directory = Path.home() / folder

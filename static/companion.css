@@ -424,7 +424,9 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .6;
     border-radius: 10px;
     background: var(--control);
 }
+.segmented-row.agent-options { display: flex; }
 .panel .segmented-row button { min-width: 0; padding: 2px 1px; background: transparent; border-color: transparent; }
+.panel .agent-options button { flex: 1 1 auto; padding: 2px 4px; font-size: 11px; white-space: nowrap; }
 .panel .segmented-row button[aria-pressed="true"] {
     background: var(--glass-elevated);
     border-color: var(--hairline);

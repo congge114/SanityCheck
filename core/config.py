@@ -158,6 +158,7 @@ class AppSettings(BaseModel):
     default_agent: AgentId = "codex"
     claude_binary: str | None = None
     gemini_binary: str | None = None
+    dsh_binary: str | None = None
     agy_binary: str | None = None
     openai_api_base_url: str = "https://api.openai.com/v1"
     openai_api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")

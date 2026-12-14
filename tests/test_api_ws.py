@@ -171,7 +171,7 @@ def test_vendors_registry_and_detection(api_client) -> None:
     assert response.status_code == 200
     body = response.json()
     assert len(body["vendors"]) == 13 and body["detected"] is None
-    assert len(body["model_tracks"]) == 11
+    assert len(body["model_tracks"]) == 14
     assert {vendor["vendor_id"] for vendor in body["vendors"]} == {
         "openai", "anthropic", "google", "deepseek", "qwen", "glm", "kimi", "minimax",
         "doubao", "xai", "mistral", "meta", "generic",
@@ -215,13 +215,17 @@ def test_fused_vendor_suites_and_standards(api_client) -> None:
         ({"model": "gpt-5.6-luna", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_5_6_luna", "fast", "gpt_5_6_luna"),
         ({"model": "gpt-6.1-luna", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_1_luna", "fast", "gpt_6_1_luna"),
         ({"model": "gpt-6.1-terra", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_1_terra", "balanced", "gpt_6_1_terra"),
+        ({"model": "gpt-6.1-sol", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_1_sol", "flagship", "gpt_6_1_sol"),
         ({"model": "gpt-6.2-sol", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_2_sol", "flagship", "gpt_6_2_sol"),
         ({"model": "gpt-6.2-astra", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_2_astra", "apex", "gpt_6_2_astra"),
         ({"model": "gpt-6.3-astra", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_3_astra", "apex", "gpt_6_3_astra"),
         ({"model": "openai/gpt-6.3-astra-xhigh", "agent_id": "codex", "capability_band": "auto"}, "model_gpt_6_3_astra", "apex", "gpt_6_3_astra"),
         ({"model": "claude-fable-5-2", "capability_band": "auto"}, "model_claude_fable_5_2", "apex", "claude_fable_5_2"),
+        ({"model": "gemini-4-neon-high", "capability_band": "auto"}, "model_gemini_4_neon", "apex", "gemini_4_neon"),
         ({"model": "gemini-4-carbon-xhigh", "capability_band": "auto"}, "model_gemini_4_carbon", "apex", "gemini_4_carbon"),
-        ({"model": "gemini-4-hydrogen", "capability_band": "auto"}, "model_gemini_4_hydrogen", "fast", "gemini_4_hydrogen"),
+        ({"model": "gemini-4-hydrogen", "capability_band": "auto"}, "model_gemini_4_hydrogen", "balanced", "gemini_4_hydrogen"),
+        ({"model": "deepseek-v4-pro", "agent_id": "deepseek_harness", "capability_band": "auto"}, "model_deepseek_v4_pro", "balanced", "deepseek_v4_pro"),
+        ({"model": "deepseek-flash", "agent_id": "deepseek_harness", "capability_band": "auto"}, "model_deepseek_v4_1_flash", "fast", "deepseek_v4_1_flash"),
         # Unlisted models fall back seamlessly to 4-band vendor suites.
         ({"model": "o4-mini", "agent_id": "codex", "capability_band": "auto"}, "openai_fast", "fast", None),
         ({"model": "deepseek-r1", "capability_band": "auto"}, "deepseek_flagship", "flagship", None),
@@ -351,7 +355,7 @@ def test_multi_agent_routes_and_config_never_return_key(api_client, tmp_path: Pa
     monkeypatch.delenv("SANITYCHECK_API_FIXTURE", raising=False)
     assert client.put("/api/config", json={"openai_api_key_env": "SANITYCHECK_API_FIXTURE"}).status_code == 200
     rows = {row["agent_id"]: row for row in client.get("/api/agents").json()}
-    assert list(rows) == ["codex", "claude_code", "gemini_cli", "openai_api"]
+    assert list(rows) == ["codex", "claude_code", "gemini_cli", "deepseek_harness", "openai_api"]
     assert rows["claude_code"]["available"] and not rows["claude_code"]["supports_reasoning_effort"]
     assert not rows["gemini_cli"]["available"] and not rows["openai_api"]["available"]
 

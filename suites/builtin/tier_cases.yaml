@@ -954,3 +954,675 @@ cases:
                 assert not m.acquire("d","r","X")
                 assert m.acquire_or_abort("c","r","X") == {"granted":True,"aborted":"d"}
                 assert m.holders("r") == {"c":"X"} and not m.waiters("r")
+
+  - id: flagship-seeded-retroactive-window
+    title: 乱序水位线、迟到丢弃与级联撤销窗口聚合
+    category: reasoning
+    sandbox_mode: read-only
+    timeout_sec: 120
+    generator: {kind: retroactive_window_v1}
+    prompt: |
+      按到达顺序处理事件流 {{rw_events}}，键集合 {{rw_keys}}，窗口宽度 W={{rw_width}}，允许迟到 L={{rw_lateness}}。
+      初始水位线 watermark = -1，记录集合 stored 为空，已见 ID 集合 seen 为空，dropped_late 为空，retracted 为空。
+      事件有两类：
+      1. ["emit", eid, ts, key, amount, depends_on]：
+         - 若 eid 已在 seen 中，视为重复投递并完全忽略（不更新 watermark、不计入 dropped_late）。
+         - 否则加入 seen；若 watermark >= 0 且 ts < watermark - L，将 eid 追加到 dropped_late 且不存入 stored。
+         - 否则（含边界 ts == watermark - L）更新 watermark = max(watermark, ts) 并存入 stored。
+         - 若 depends_on 非 null 且 depends_on 不在 stored 中或已在 retracted 中，立即将 eid 标记进 retracted。
+      2. ["retract", target_id]：
+         - 若 target_id 在 stored 中且尚未在 retracted 中，将 target_id 以及 stored 中所有直接或传递依赖（depends_on）它的事件全部加入 retracted；重复撤销幂等无副作用。
+      某时刻对每个 key 的窗口聚合值定义为：stored 中所有未在 retracted 内、且满足 watermark - W + 1 <= ts <= watermark（闭区间）的事件 amount 之和（无记录则为 0）。
+      记录处理完第 {{rw_checkpoint}} 条事件（1-based）后的 checkpoint_sums，以及处理完整个事件流后的 final_watermark、final_window_sums、dropped_late（按丢弃顺序）与 retracted_ids（升序去重）。
+      只返回 JSON 对象，包含上述 5 个字段。
+    validators:
+      - type: format_check
+        id: retroactive-window-json
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            type: object
+            required: [final_watermark, checkpoint_sums, final_window_sums, dropped_late, retracted_ids]
+            additionalProperties: false
+            properties:
+              final_watermark: {type: integer, const: '{{final_watermark}}'}
+              checkpoint_sums: {type: object, const: '{{checkpoint_sums}}'}
+              final_window_sums: {type: object, const: '{{final_window_sums}}'}
+              dropped_late: {type: array, const: '{{dropped_late}}'}
+              retracted_ids: {type: array, const: '{{retracted_ids}}'}
+
+  - id: apex-seeded-bitemporal-index
+    title: 双时间轴区间索引、分裂合并与历史快照
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 120
+    generator: {kind: bitemporal_index_v1}
+    fixtures:
+      - path: bitemporal.py
+        content: |
+          class BitemporalStore:
+              def __init__(self):
+                  raise NotImplementedError
+
+              def upsert(self, entity, v_start, v_end, value):
+                  raise NotImplementedError
+
+              def delete(self, entity, v_start, v_end):
+                  raise NotImplementedError
+
+              def get(self, entity, valid_at, as_of_tx=None):
+                  raise NotImplementedError
+
+              def range_query(self, entity, q_start, q_end, as_of_tx=None):
+                  raise NotImplementedError
+
+              def history(self, entity, valid_at):
+                  raise NotImplementedError
+    prompt: |
+      仅编辑 bitemporal.py，实现无参 BitemporalStore（双时间轴键值存储）。
+      业务时间区间均为半开整数区间 [v_start, v_end)；事务号 tx 从 1 起随每次成功的 upsert / delete 严格递增 1，查询不增加 tx。
+      - upsert(entity, v_start, v_end, value) -> int：若 v_start >= v_end 抛 ValueError（不增加 tx）；否则递增 tx，
+        在当前事务版本中将 entity 的 [v_start, v_end) 设为 value，与原有效区间重叠的部分必须正确分裂保留左右剩余片段，
+        并将相邻且值相等（==）的区间合并，返回新 tx；任何早于新 tx 的历史快照绝不可被修改。
+      - delete(entity, v_start, v_end) -> int：若 v_start >= v_end 抛 ValueError（不增加 tx）；否则递增 tx，
+        在当前事务版本中挖除 [v_start, v_end)（保留被部分覆盖区间的左右剩余片段），返回新 tx，不影响历史快照。
+      - get(entity, valid_at, as_of_tx=None)：返回在事务 as_of_tx（None 表示最新 tx；<= 0 返回 None；大于当前 tx 等同最新）时，
+        覆盖 valid_at（v_start <= valid_at < v_end）的值，无记录返回 None。
+      - range_query(entity, q_start, q_end, as_of_tx=None) -> list[tuple[int, int, object]]：
+        若 q_start >= q_end 或 as_of_tx <= 0 返回 []；否则返回截断到 [q_start, q_end) 且按起点升序、相邻等值已合并的 (seg_start, seg_end, value) 列表。
+      - history(entity, valid_at) -> list[tuple[int, object]]：按 tx 升序返回该 entity 在 valid_at 处值发生实际变化的所有 (tx, value)
+        （删除变为 None 也计入一次变化；未触及 valid_at 或重复写入相同值时不产生冗余记录）。
+      禁止 eval、exec、global 声明和递归。
+    validators:
+      - type: ast_check
+        id: bitemporal-ast
+        required: true
+        weight: 0.5
+        config:
+          target_file: bitemporal.py
+          required_symbols: [BitemporalStore]
+          forbidden_calls: [eval, exec]
+          forbidden_syntax: [Global, Recursion]
+      - type: sandbox_state
+        id: bitemporal-sandbox
+        required: true
+        weight: 0.5
+        config:
+          files_must_exist: [bitemporal.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: bitemporal-behavior
+        required: true
+        weight: 9.0
+        config:
+          test_code: |
+            import random
+            from bitemporal import BitemporalStore
+
+            def raises(kind, fn, *args):
+                try:
+                    fn(*args)
+                except kind:
+                    return
+                raise AssertionError(args)
+
+            def test_contract_and_half_open():
+                s = BitemporalStore()
+                raises(ValueError, s.upsert, "e", 5, 5, "x")
+                raises(ValueError, s.upsert, "e", 6, 4, "x")
+                raises(ValueError, s.delete, "e", 2, 2)
+                assert s.get("e", 5) is None
+                assert s.range_query("e", 0, 10) == []
+                assert s.history("e", 5) == []
+                t1 = s.upsert("e", 2, 6, "A")
+                assert t1 == 1
+                assert s.get("e", 1) is None and s.get("e", 2) == "A" and s.get("e", 5) == "A" and s.get("e", 6) is None
+                assert s.get("e", 2, as_of_tx=0) is None
+                assert s.get("e", 2, as_of_tx=99) == "A"
+                assert s.range_query("e", 4, 4) == []
+                assert s.range_query("e", 0, 10, as_of_tx=0) == []
+
+            def test_split_coalesce_and_immutability():
+                s = BitemporalStore()
+                assert s.upsert("e", 0, 10, "A") == 1
+                assert s.upsert("e", 3, 7, "B") == 2
+                assert s.range_query("e", 0, 10, as_of_tx=1) == [(0, 10, "A")]
+                assert s.range_query("e", 0, 10, as_of_tx=2) == [(0, 3, "A"), (3, 7, "B"), (7, 10, "A")]
+                assert s.upsert("e", 3, 7, "A") == 3
+                assert s.range_query("e", 0, 10, as_of_tx=3) == [(0, 10, "A")]
+                assert s.range_query("e", 2, 8, as_of_tx=2) == [(2, 3, "A"), (3, 7, "B"), (7, 8, "A")]
+
+            def test_delete_tombstone_and_history():
+                s = BitemporalStore()
+                assert s.upsert("e", 0, 10, "A") == 1
+                assert s.upsert("e", 0, 10, "A") == 2  # same value, no change in history
+                assert s.delete("e", 4, 6) == 3
+                assert s.delete("e", 4, 6) == 4  # already None, no change in history
+                assert s.upsert("e", 5, 8, "B") == 5
+                assert s.range_query("e", 0, 10, as_of_tx=3) == [(0, 4, "A"), (6, 10, "A")]
+                assert s.range_query("e", 0, 10, as_of_tx=5) == [(0, 4, "A"), (5, 8, "B"), (8, 10, "A")]
+                assert s.history("e", 4) == [(1, "A"), (3, None)]
+                assert s.history("e", 5) == [(1, "A"), (3, None), (5, "B")]
+                assert s.history("e", 2) == [(1, "A")]
+
+            def test_seeded_differential_pointwise_oracle():
+                seed = {{bt_seed}}
+                entities = {{bt_entities}}
+                vals = ["v1", "v2", "v3", "v4"]
+                for offset in range(20):
+                    rng = random.Random(seed + offset)
+                    s = BitemporalStore()
+                    # snapshots[tx][entity][t] for t in 0..23
+                    snaps = [{e: [None] * 24 for e in entities}]
+                    for step in range(1, 22):
+                        ent = rng.choice(entities)
+                        a = rng.randrange(0, 22)
+                        b = rng.randint(a + 1, 24)
+                        prev = {e: list(snaps[-1][e]) for e in entities}
+                        if rng.random() < 0.3:
+                            tx = s.delete(ent, a, b)
+                            for t in range(a, b):
+                                prev[ent][t] = None
+                        else:
+                            val = rng.choice(vals)
+                            tx = s.upsert(ent, a, b, val)
+                            for t in range(a, b):
+                                prev[ent][t] = val
+                        assert tx == step
+                        snaps.append(prev)
+                    for ent in entities:
+                        for qtx in (0, 1, 5, 11, 17, 21, 99):
+                            ref_arr = snaps[0][ent] if qtx <= 0 else snaps[min(qtx, len(snaps) - 1)][ent]
+                            for t in range(24):
+                                assert s.get(ent, t, as_of_tx=qtx) == ref_arr[t], (offset, ent, qtx, t)
+                            qa, qb = rng.randrange(0, 20), rng.randint(20, 24)
+                            expected = []
+                            t = qa
+                            while t < qb:
+                                if ref_arr[t] is None:
+                                    t += 1
+                                    continue
+                                start = t
+                                v = ref_arr[t]
+                                while t < qb and ref_arr[t] == v:
+                                    t += 1
+                                expected.append((start, t, v))
+                            assert s.range_query(ent, qa, qb, as_of_tx=qtx) == expected
+                        for t in (0, 6, 12, 18, 23):
+                            expected_h = []
+                            last = None
+                            for tx in range(1, len(snaps)):
+                                cur = snaps[tx][ent][t]
+                                if cur != last:
+                                    expected_h.append((tx, cur))
+                                    last = cur
+                            assert s.history(ent, t) == expected_h
+
+  - id: apex-two-turn-compensating-workflow
+    title: 两轮 DAG 工作流、资源冲突与逆序补偿重试
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 120
+    fixtures:
+      - path: workflow_engine.py
+        content: |
+          class WorkflowError(Exception):
+              pass
+
+          class WorkflowEngine:
+              def __init__(self):
+                  raise NotImplementedError
+
+              def register(self, step_id, deps, action, compensate=None, resource=None):
+                  raise NotImplementedError
+
+              def run(self, run_id):
+                  raise NotImplementedError
+    prompt: |
+      仅编辑 workflow_engine.py，实现 WorkflowError 和无参 WorkflowEngine。
+      - register(step_id, deps, action, compensate=None, resource=None)：注册步骤；若 step_id 重复抛 WorkflowError。
+        deps 为依赖步骤 ID 序列（去重并拷贝），action(ctx) 接收共享 dict ctx 并返回该步骤结果。
+      - run(run_id) -> dict：执行前先校验所有依赖均已注册且无环，否则抛 WorkflowError 且不执行任何步骤。
+        按确定性字典序拓扑顺序（每次在所有依赖均已完成的就绪步骤中选 step_id 字典序最小者）执行各步骤，
+        记录结果到 results[step_id]。全部成功时返回：
+        {"status": "succeeded", "order": [...], "results": {...}, "compensated": []}。
+      - 幂等性：对已经成功过的 run_id 再次调用 run(run_id) 时，不重复执行任何 action，直接返回该 run_id 缓存结果的深拷贝。
+      禁止 eval、exec、global 声明和递归。
+    follow_up_turns:
+      - |
+        保留首轮全部契约与返回格式，扩展以下故障恢复、资源串行与重试能力：
+        1. 共享资源约束：任意两个注册了相同非 None resource 的步骤之间，必须在 DAG 中存在直接或传递依赖路径
+           （保证执行顺序唯一确定）；若存在无依赖关系的同资源步骤，run() 须在执行任何步骤前抛 WorkflowError。
+        2. 失败与严格逆序补偿：若某步骤 action(ctx) 抛出任意异常，立刻停止后续步骤执行，并按已成功步骤执行顺序的严格逆序，
+           对每个定义了 compensate 的已成功步骤调用 compensate(ctx, step_result)（不补偿失败步骤和未执行步骤，每个步骤至多补偿一次）。
+           若某个 compensate 本身抛出异常，将该 step_id 记入 compensation_errors 后必须继续补偿更早的步骤，不可中途放弃！
+           失败时返回：
+           {"status": "compensated" 或 "failed_compensation", "failed_step": 失败步骤ID,
+            "order": 已开始执行的步骤列表(含失败步骤), "results": 已成功步骤结果字典,
+            "compensated": 成功完成补偿的步骤ID列表(按补偿执行顺序), "compensation_errors": 补偿抛错的步骤ID列表(按发生顺序)}。
+           对同一失败过的 run_id 再次调用 run(run_id) 同样直接返回缓存结果深拷贝，不重新执行。
+        3. retry(run_id) -> dict：
+           - 若 run_id 未知或上次状态为 "failed_compensation"，抛 WorkflowError；
+           - 若上次状态为 "succeeded"，直接返回缓存结果深拷贝且不重新执行；
+           - 若上次状态为 "compensated"，使用全新的空 ctx 从头重新执行工作流，并用本次结果更新该 run_id 的缓存。
+        完成后只回复 JSON {"status":"ready"}。
+    validators:
+      - type: ast_check
+        id: workflow-ast
+        required: true
+        weight: 0.5
+        config:
+          target_file: workflow_engine.py
+          required_symbols: [WorkflowError, WorkflowEngine]
+          forbidden_calls: [eval, exec]
+          forbidden_syntax: [Global, Recursion]
+      - type: sandbox_state
+        id: workflow-sandbox
+        required: true
+        weight: 0.5
+        config:
+          files_must_exist: [workflow_engine.py]
+          max_modified_files: 1
+      - type: format_check
+        id: workflow-ready
+        required: true
+        weight: 0.5
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            type: object
+            required: [status]
+            additionalProperties: false
+            properties:
+              status: {type: string, const: ready}
+      - type: unit_test
+        id: workflow-behavior
+        required: true
+        weight: 8.5
+        config:
+          test_code: |
+            import random
+            from workflow_engine import WorkflowEngine, WorkflowError
+
+            def raises(kind, fn, *args):
+                try:
+                    fn(*args)
+                except kind:
+                    return
+                raise AssertionError(args)
+
+            def test_turn1_topo_idempotent_and_validation():
+                eng = WorkflowEngine()
+                calls = []
+                eng.register("c", ["a", "b"], lambda ctx: (calls.append("c"), ctx["a"] + ctx["b"])[1])
+                eng.register("b", [], lambda ctx: (calls.append("b"), ctx.setdefault("b", 2))[1])
+                eng.register("a", [], lambda ctx: (calls.append("a"), ctx.setdefault("a", 1))[1])
+                raises(WorkflowError, eng.register, "a", [], lambda ctx: 0)
+                r1 = eng.run("r1")
+                assert r1 == {"status": "succeeded", "order": ["a", "b", "c"], "results": {"a": 1, "b": 2, "c": 3}, "compensated": []}
+                r1["results"]["a"] = 999
+                r2 = eng.run("r1")
+                assert calls == ["a", "b", "c"] and r2["results"]["a"] == 1
+
+                bad = WorkflowEngine()
+                ran = []
+                bad.register("x", ["y"], lambda ctx: ran.append("x"))
+                bad.register("y", ["x"], lambda ctx: ran.append("y"))
+                raises(WorkflowError, bad.run, "cyc")
+                assert ran == []
+
+                missing = WorkflowEngine()
+                missing.register("x", ["nope"], lambda ctx: ran.append("x"))
+                raises(WorkflowError, missing.run, "miss")
+                assert ran == []
+
+            def test_shared_resource_ordering_guard():
+                eng = WorkflowEngine()
+                ran = []
+                eng.register("a", [], lambda ctx: ran.append("a"), resource="db")
+                eng.register("b", [], lambda ctx: ran.append("b"), resource="db")
+                raises(WorkflowError, eng.run, "r1")
+                assert ran == []
+
+                ok = WorkflowEngine()
+                ok.register("a", [], lambda ctx: 1, resource="db")
+                ok.register("m", ["a"], lambda ctx: 2)
+                ok.register("b", ["m"], lambda ctx: 3, resource="db")
+                res = ok.run("r2")
+                assert res["status"] == "succeeded" and res["order"] == ["a", "m", "b"]
+
+            def test_reverse_compensation_and_retry():
+                eng = WorkflowEngine()
+                log = []
+                attempt = {"c": 0}
+                eng.register("a", [], lambda ctx: (log.append("run:a"), "va")[1],
+                             compensate=lambda ctx, v: log.append(f"comp:a:{v}"), resource="r")
+                eng.register("b", ["a"], lambda ctx: (log.append("run:b"), "vb")[1])
+                def run_c(ctx):
+                    attempt["c"] += 1
+                    log.append("run:c")
+                    if attempt["c"] == 1:
+                        raise RuntimeError("transient")
+                    return "vc"
+                eng.register("c", ["a"], run_c, compensate=lambda ctx, v: log.append(f"comp:c:{v}"), resource="r")
+                eng.register("d", ["b", "c"], lambda ctx: (log.append("run:d"), "vd")[1],
+                             compensate=lambda ctx, v: log.append(f"comp:d:{v}"))
+                r1 = eng.run("job1")
+                assert r1 == {
+                    "status": "compensated", "failed_step": "c",
+                    "order": ["a", "b", "c"], "results": {"a": "va", "b": "vb"},
+                    "compensated": ["a"], "compensation_errors": [],
+                }
+                assert log == ["run:a", "run:b", "run:c", "comp:a:va"]
+                # Repeat run() is cached and does not re-execute.
+                assert eng.run("job1") == r1 and len(log) == 4
+                # retry() succeeds on second attempt.
+                r2 = eng.retry("job1")
+                assert r2 == {
+                    "status": "succeeded", "order": ["a", "b", "c", "d"],
+                    "results": {"a": "va", "b": "vb", "c": "vc", "d": "vd"}, "compensated": [],
+                }
+                assert eng.retry("job1") == r2 and attempt["c"] == 2
+                raises(WorkflowError, eng.retry, "unknown")
+
+            def test_compensation_error_continues_rollback_and_blocks_retry():
+                eng = WorkflowEngine()
+                log = []
+                eng.register("a", [], lambda ctx: 1, compensate=lambda ctx, v: log.append(("a", v)))
+                def bad_comp(ctx, v):
+                    log.append(("b", v))
+                    raise ValueError("comp boom")
+                eng.register("b", ["a"], lambda ctx: 2, compensate=bad_comp)
+                eng.register("c", ["b"], lambda ctx: (_ for _ in ()).throw(RuntimeError("fail")))
+                r = eng.run("bad")
+                assert r == {
+                    "status": "failed_compensation", "failed_step": "c",
+                    "order": ["a", "b", "c"], "results": {"a": 1, "b": 2},
+                    "compensated": ["a"], "compensation_errors": ["b"],
+                }
+                assert log == [("b", 2), ("a", 1)]
+                raises(WorkflowError, eng.retry, "bad")
+
+            def test_seeded_state_machine_traces():
+                for seed in range(15):
+                    rng = random.Random(seed)
+                    names = [f"s{i}" for i in range(6)]
+                    rng.shuffle(names)
+                    deps = {n: [] for n in names}
+                    for i, n in enumerate(names):
+                        for j in range(i):
+                            if rng.random() < 0.45:
+                                deps[n].append(names[j])
+                    fail_target = rng.choice(names[2:])
+                    fail_once = rng.random() < 0.65
+                    comp_fail = {n for n in names if rng.random() < 0.25}
+                    has_comp = {n for n in names if rng.random() < 0.75}
+                    eng = WorkflowEngine()
+                    state = {"failed": False}
+                    for n in names:
+                        def make_act(name):
+                            def act(ctx):
+                                ctx[name] = name.upper()
+                                if name == fail_target and not (fail_once and state["failed"]):
+                                    state["failed"] = True
+                                    raise RuntimeError(name)
+                                return name.upper()
+                            return act
+                        def make_comp(name):
+                            def comp(ctx, val):
+                                assert val == name.upper() and ctx[name] == val
+                                if name in comp_fail:
+                                    raise RuntimeError("c:" + name)
+                            return comp
+                        eng.register(n, deps[n], make_act(n), compensate=make_comp(n) if n in has_comp else None)
+                    # Compute reference lexicographical topological order.
+                    rem = set(names)
+                    ref_order = []
+                    while rem:
+                        ready = sorted(n for n in rem if all(d not in rem for d in deps[n]))
+                        pick = ready[0]
+                        ref_order.append(pick)
+                        rem.remove(pick)
+                    cut = ref_order.index(fail_target)
+                    succeeded = ref_order[:cut]
+                    exp_comp, exp_err = [], []
+                    for n in reversed(succeeded):
+                        if n in has_comp:
+                            (exp_err if n in comp_fail else exp_comp).append(n)
+                    res = eng.run("t")
+                    assert res["order"] == ref_order[:cut + 1]
+                    assert res["failed_step"] == fail_target
+                    assert res["compensated"] == exp_comp and res["compensation_errors"] == exp_err
+                    if exp_err:
+                        assert res["status"] == "failed_compensation"
+                        raises(WorkflowError, eng.retry, "t")
+                    else:
+                        assert res["status"] == "compensated"
+                        retried = eng.retry("t")
+                        if fail_once:
+                            assert retried["status"] == "succeeded" and retried["order"] == ref_order
+                        else:
+                            assert retried["status"] == "compensated" and retried["failed_step"] == fail_target
+
+  - id: sovereign-seeded-constrained-reconfiguration
+    title: 多约束集群重配置全局最优规划
+    category: reasoning
+    sandbox_mode: read-only
+    timeout_sec: 120
+    generator: {kind: constrained_reconfig_v1}
+    prompt: |
+      集群节点容量 {{rc_nodes}}，服务配置 {{rc_services}}（含 cpu、mem、move_cost、forbid、init、target），
+      节点间迁移链路代价 {{rc_link_cost}}，互斥服务对 {{rc_anti_affinity}}，目标落位前置约束 {{rc_requires_before}}。
+      每一步只能原子迁移 1 个服务 S 从当前节点 u 到另一节点 v（u != v），该步代价为 move_cost[S] + link_cost[u][v]。
+      每一步迁移后的中间状态及终态都必须同时满足：
+      1. v 不在 forbid[S] 中，且目标节点 v 上所有服务的总 cpu <= cpu容量、总 mem <= mem容量；
+      2. 对每个互斥对 [A, B]，A 和 B 在任意时刻都不得位于同一节点；
+      3. 对每个前置约束 [A, B]，仅当 B 已经位于其 target[B] 时，A 才允许迁入其 target[A]（A 迁往非 target[A] 的中转节点不受此限）。
+      求从全部服务位于 init 到全部服务位于 target 的全局最优迁移方案：
+      先最小化总代价 total_cost，再最小化总步数 step_count，再取迁移序列 moves（元素为 [service_id, dest_node]）字典序最小者。
+      只返回 JSON：{"total_cost": int, "step_count": int, "moves": [[service, dest], ...]}。
+    validators:
+      - type: format_check
+        id: constrained-reconfig-json
+        required: true
+        config:
+          exact_json: true
+          forbid_markdown_fences: true
+          json_schema:
+            type: object
+            required: [total_cost, step_count, moves]
+            additionalProperties: false
+            properties:
+              total_cost: {type: integer, const: '{{total_cost}}'}
+              step_count: {type: integer, const: '{{step_count}}'}
+              moves: {type: array, const: '{{moves}}'}
+
+  - id: sovereign-seeded-branch-merge-replay
+    title: 菱形 DAG 分支三方合并、撤销与幂等原子重放
+    category: coding
+    sandbox_mode: workspace-write
+    timeout_sec: 120
+    generator: {kind: branch_merge_v1}
+    fixtures:
+      - path: branch_store.py
+        content: |
+          class MergeConflictError(Exception):
+              pass
+
+          class BranchStore:
+              def __init__(self, initial=None):
+                  raise NotImplementedError
+
+              def branch(self, name, from_ref=None):
+                  raise NotImplementedError
+
+              def commit(self, branch, commit_id, ops):
+                  raise NotImplementedError
+
+              def revert(self, branch, commit_id, target_commit_id):
+                  raise NotImplementedError
+
+              def merge(self, target_branch, source_branch, commit_id):
+                  raise NotImplementedError
+
+              def replay(self, target_branch, commit_ids, prefix):
+                  raise NotImplementedError
+
+              def snapshot(self, ref="main"):
+                  raise NotImplementedError
+    prompt: |
+      仅编辑 branch_store.py，实现 MergeConflictError 和 BranchStore。
+      维护不可变提交 DAG 与分支指针：
+      - BranchStore(initial=None)：深拷贝 initial（dict[str, str]，默认空字典）作为根提交 "root" 的快照，初始化分支 "main" 指向 "root"。
+      - branch(name, from_ref=None)：创建分支 name 指向 from_ref（可为分支名或提交 ID，None 默认 "main"）；name 已存在或 from_ref 不存在抛 ValueError。
+      - commit(branch, commit_id, ops) -> str：在 branch 当前尖端上应用 ops（dict[str, str|None]，值为 None 表示删除该键），生成父提交为 (tip,) 的新提交并推进 branch，返回 commit_id；未知分支或重复 commit_id 抛 ValueError。
+      - revert(branch, commit_id, target_commit_id) -> str：在 branch 上生成撤销提交（父提交为 (tip,)），仅撤销 target_commit_id 相对于其第一父提交的净变更。
+        要求 target_commit_id 存在、非 "root" 且是 branch 当前尖端的祖先（未知分支/重复 commit_id/非祖先或 "root" 抛 ValueError）。
+        若 target_commit_id 修改或删除的某个键在 branch 当前尖端的值已不再等于 target_commit_id 写入后的值（含不存在），抛 MergeConflictError 且不改变任何状态。
+      - merge(target_branch, source_branch, commit_id) -> str：将 source_branch 合并到 target_branch。
+        若任一分支未知或 commit_id 重复抛 ValueError。若 source 尖端已是 target 尖端的祖先（含相同），直接返回 target 当前尖端 ID 且不新建提交。
+        否则在双父提交 DAG 上找到两尖端的最近公共祖先（LCA，定义：两者的公共祖先中不被任何其他公共祖先作为祖先者；若有多个，取距 root 最大深度最大者，再取 commit_id 字典序最小者）。
+        以 base = snapshot(lca)、t = snapshot(target_tip)、s = snapshot(source_tip) 做三方合并：
+        对所有涉及键，若 t 与 s 相同（含同时删除）取该值；若仅一方相对 base 改变（含单方删除，严禁复活已删键）取改变方；若双方相对 base 做出不同修改则抛 MergeConflictError 且不改变状态。
+        成功后创建双父提交 (target_tip, source_tip) 并推进 target_branch，返回 commit_id。
+      - replay(target_branch, commit_ids, prefix) -> list[str]：依次将 commit_ids 中的提交（均须存在且非 "root"，否则抛 ValueError）重放到 target_branch。
+        记录每个重放提交的原始 origin（若源提交本身是重放产物则追溯其根 origin）。若某提交或其 origin 已是 target_branch 当前尖端的祖先（或已被重放到该分支祖先链上），则幂等跳过。
+        否则以该提交第一父提交为 base、当前尖端为 t、该提交快照为 s 执行三方合并，生成新提交 ID f"{prefix}_{i}"（i 从 1 起按实际创建的重放提交递增，若 ID 冲突抛 ValueError）。
+        整个 replay 必须原子执行：任一步骤发生 MergeConflictError 或 ValueError 时回滚全部已创建的重放提交与分支指针，保持原状态不变。返回本次新建提交 ID 列表。
+      - snapshot(ref="main") -> dict[str, str]：返回分支名或提交 ID 对应状态的深拷贝（不含已删除键），未知 ref 抛 KeyError。
+      禁止 eval、exec、global 声明和递归。
+    validators:
+      - type: ast_check
+        id: branch-store-ast
+        required: true
+        weight: 0.5
+        config:
+          target_file: branch_store.py
+          required_symbols: [MergeConflictError, BranchStore]
+          forbidden_calls: [eval, exec]
+          forbidden_syntax: [Global, Recursion]
+      - type: sandbox_state
+        id: branch-store-sandbox
+        required: true
+        weight: 0.5
+        config:
+          files_must_exist: [branch_store.py]
+          max_modified_files: 1
+      - type: unit_test
+        id: branch-store-behavior
+        required: true
+        weight: 9.0
+        config:
+          test_code: |
+            import random
+            from branch_store import BranchStore, MergeConflictError
+
+            def raises(kind, fn, *args):
+                try:
+                    fn(*args)
+                except kind:
+                    return
+                raise AssertionError(args)
+
+            def test_basic_isolation_and_delete_merge():
+                init = {"a": "1", "b": "2"}
+                s = BranchStore(init)
+                init["a"] = "mut"
+                assert s.snapshot("main") == {"a": "1", "b": "2"}
+                s.branch("feat")
+                s.commit("main", "m1", {"a": None, "c": "3"})
+                s.commit("feat", "f1", {"b": "20"})
+                assert s.merge("main", "feat", "mg1") == "mg1"
+                # Delete on main must NOT be resurrected by feat.
+                assert s.snapshot("main") == {"b": "20", "c": "3"}
+                assert s.merge("main", "feat", "mg_noop") == "mg1"
+                snap = s.snapshot("main")
+                snap["x"] = "bad"
+                assert "x" not in s.snapshot("main")
+
+            def test_diamond_lca_and_no_ancestor_reapply():
+                s = BranchStore({"k1": "0", "k2": "0"})
+                s.branch("b1")
+                s.commit("b1", "c1", {"k1": "1"})
+                s.branch("b2", "c1")
+                s.commit("b1", "c2", {"k2": "2"})
+                assert s.merge("main", "b1", "m1") == "m1"
+                s.commit("main", "m2", {"k1": "1_new"})
+                s.commit("b2", "c3", {"k3": "3"})
+                # LCA(main@m2, b2@c3) is c1 (k1="1"), NOT root (k1="0")!
+                # If dual parents were lost, base would be root and k1 would falsely conflict.
+                assert s.merge("main", "b2", "m3") == "m3"
+                assert s.snapshot("main") == {"k1": "1_new", "k2": "2", "k3": "3"}
+
+            def test_conflict_atomicity_and_convergent_edits():
+                s = BranchStore({"a": "1", "b": "2"})
+                s.branch("f")
+                s.commit("main", "m1", {"a": "same", "b": None})
+                s.commit("f", "f1", {"a": "same", "b": None})
+                assert s.merge("main", "f", "mg1") == "mg1"
+                assert s.snapshot("main") == {"a": "same"}
+                s.branch("g")
+                s.commit("main", "m2", {"a": "left"})
+                s.commit("g", "g1", {"a": "right"})
+                raises(MergeConflictError, s.merge, "main", "g", "mg2")
+                assert s.snapshot("main") == {"a": "left"}
+                raises(KeyError, s.snapshot, "mg2")
+
+            def test_revert_semantics_and_conflict():
+                s = BranchStore({"a": "1", "b": "2"})
+                s.commit("main", "c1", {"a": "2", "c": "3"})
+                s.commit("main", "c2", {"b": "20"})
+                assert s.revert("main", "rv1", "c1") == "rv1"
+                assert s.snapshot("main") == {"a": "1", "b": "20"}
+                s.commit("main", "c3", {"b": "99"})
+                raises(MergeConflictError, s.revert, "main", "rv2", "c2")
+                assert s.snapshot("main") == {"a": "1", "b": "99"}
+                raises(ValueError, s.revert, "main", "rv3", "root")
+
+            def test_atomic_idempotent_replay():
+                s = BranchStore({"a": "1", "b": "2"})
+                s.branch("dev")
+                s.commit("dev", "d1", {"a": "10"})
+                s.commit("dev", "d2", {"b": "20"})
+                s.commit("dev", "d3", {"a": "99"})
+                created = s.replay("main", ["d1", "d2"], "rp")
+                assert created == ["rp_1", "rp_2"]
+                assert s.snapshot("main") == {"a": "10", "b": "20"}
+                # Replaying d1/d2 again is idempotent no-op.
+                assert s.replay("main", ["d1", "d2"], "rp2") == []
+                # Replay batch where 2nd commit conflicts must roll back the 1st too.
+                s.commit("main", "m_div", {"a": "conflict"})
+                s.commit("dev", "d4", {"c": "30"})
+                raises(MergeConflictError, s.replay, "main", ["d4", "d3"], "rp3")
+                assert s.snapshot("main") == {"a": "conflict", "b": "20"}
+                raises(KeyError, s.snapshot, "rp3_1")
+
+            def test_seeded_dag_differential():
+                seed = {{bm_seed}}
+                keys = {{bm_keys}}
+                for trial in range(12):
+                    rng = random.Random(seed + trial)
+                    val_a = f"va_{rng.randint(10, 99)}"
+                    val_c = f"vc_{rng.randint(10, 99)}"
+                    init = {k: f"v0_{i}" for i, k in enumerate(keys[:2])}
+                    s = BranchStore(init)
+                    s.branch("a")
+                    s.branch("b")
+                    k0, k1, k2, k3 = keys
+                    s.commit("a", "a1", {k0: val_a, k2: "new_a"})
+                    s.branch("c", "a1")
+                    s.commit("b", "b1", {k1: None, k3: "new_b"})
+                    assert s.merge("main", "a", "m1") == "m1"
+                    assert s.merge("main", "b", "m2") == "m2"
+                    assert s.snapshot("main") == {k0: val_a, k2: "new_a", k3: "new_b"}
+                    s.commit("c", "c1", {k2: val_c})
+                    assert s.merge("main", "c", "m3") == "m3"
+                    assert s.snapshot("main") == {k0: val_a, k2: val_c, k3: "new_b"}
+                    assert s.replay("b", ["a1", "c1"], "rp") == ["rp_1", "rp_2"]
+                    assert s.snapshot("b") == {k0: val_a, k2: val_c, k3: "new_b"}
+                    assert s.replay("b", ["a1", "c1"], "rp_again") == []
+                    s.revert("b", "rv_c1", "rp_2")
+                    assert s.snapshot("b") == {k0: val_a, k2: "new_a", k3: "new_b"}

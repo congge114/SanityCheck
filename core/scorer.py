@@ -40,6 +40,7 @@ _AGENT_DISPLAY_NAMES: dict[str, str] = {
     "codex": "Codex",
     "claude_code": "Claude Code",
     "gemini_cli": "Gemini / AGY",
+    "deepseek_harness": "DeepSeek Harness",
     "openai_api": "API 模型",
 }
 _LOW_REASONING_EFFORTS = {"low", "minimal", "none"}

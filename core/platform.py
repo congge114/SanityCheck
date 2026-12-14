@@ -14,7 +14,7 @@ _MACOS_PATHS_FILE = Path("/etc/paths")
 _MACOS_PATHS_DIR = Path("/etc/paths.d")
 _BUNDLE_CLI_DIRS = (
     Path("Contents/Resources/codex-cli/bin"), Path("Contents/Helpers"),
-    Path("Contents/Resources/bin"), Path("Contents/MacOS"),
+    Path("Contents/Resources/bin"), Path("Contents/Resources/runtime/cli/bin"), Path("Contents/MacOS"),
 )
 
 
@@ -63,12 +63,15 @@ def build_augmented_env(extra_env: dict[str, str] | None = None) -> dict[str, st
             Path("/opt/homebrew/bin"), Path("/opt/homebrew/sbin"), Path("/usr/local/bin"),
             *(home / entry for entry in (
                 ".local/bin", ".claude/local", ".npm-global/bin", ".volta/bin", ".bun/bin", "Library/pnpm",
+                ".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin",
+                ".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm",
                 ".pnpm-global/bin", ".yarn/bin", ".cargo/bin", ".asdf/shims", ".mise/shims", ".fnm/current/bin",
             )),
             Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin"),
             Path("/Applications/Codex.app/Contents/Resources/codex-cli/bin"),
             Path("/Applications/Gemini.app/Contents/Helpers"),
             Path("/Applications/Antigravity.app/Contents/Resources/bin"),
+            Path("/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin"),
         ]
         node_bins = [
             path for path in (home / ".nvm" / "versions" / "node").glob("*/bin")
@@ -90,8 +93,11 @@ def build_augmented_env(extra_env: dict[str, str] | None = None) -> dict[str, st
             ("LOCALAPPDATA", ("Programs", "Antigravity", "bin")),
             ("LOCALAPPDATA", ("Programs", "Antigravity")),
             ("LOCALAPPDATA", ("Antigravity", "bin")),
+            ("LOCALAPPDATA", ("Programs", "DeepSeek Harness", "resources", "runtime", "cli", "bin")),
             ("LOCALAPPDATA", ("pnpm",)),
             ("APPDATA", ("pnpm",)),
+            ("USERPROFILE", (".dsh", "dsh-runtimes", "dsh-primary-runtime", "dependencies", "node")),
+            ("USERPROFILE", (".dsh", "dsh-runtimes", "dsh-primary-runtime", "dependencies", "pnpm")),
             ("USERPROFILE", (".bun", "bin")),
             ("USERPROFILE", (".cargo", "bin")),
             ("USERPROFILE", ("scoop", "shims")),

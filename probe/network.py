@@ -34,6 +34,7 @@ OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
 CHATGPT_URL = "https://chatgpt.com/"
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 CLAUDE_WEB_URL = "https://claude.ai/"
+DEEPSEEK_MODELS_URL = "https://api.deepseek.com/v1/models"
 GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _IPPURE_TIMEOUT = httpx.Timeout(10.0, connect=6.0)
@@ -564,9 +565,10 @@ class NetworkProbe:
                 self._probe_gateway("HEAD", CLAUDE_WEB_URL, proxy_url),
             )
             return primary, web
-        if agent == "gemini_cli":
+        if agent in {"gemini_cli", "deepseek_harness"}:
+            url = DEEPSEEK_MODELS_URL if agent == "deepseek_harness" else GEMINI_MODELS_URL
             return await self._probe_gateway(
-                "GET", GEMINI_MODELS_URL, proxy_url, expected_statuses=frozenset({400, 401}),
+                "GET", url, proxy_url, expected_statuses=frozenset({400, 401}),
             ), None
         if agent == "openai_api":
             url = custom_base_url.rstrip("/") + "/models" if custom_base_url else OPENAI_MODELS_URL

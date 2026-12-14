@@ -24,6 +24,7 @@ const AGENTS = {
     codex: { name: "Codex", gateway: "OpenAI API", reasoning: true },
     claude_code: { name: "Claude Code", gateway: "Anthropic API" },
     gemini_cli: { name: "Gemini CLI", gateway: "Gemini API" },
+    deepseek_harness: { name: "DeepSeek Harness", short: "DeepSeek DSH", gateway: "DeepSeek API" },
     openai_api: { name: "OpenAI API", gateway: "OpenAI 兼容 API", reasoning: true },
 };
 const STATES = {
@@ -46,7 +47,7 @@ const LEGACY_VENDOR_NAMES = {
     codex_suite: "Codex 专属评测", claude_suite: "Claude 专属评测",
     gemini_suite: "Gemini 专属评测", openai_api_suite: "OpenAI API 专属评测",
 };
-const AGENT_DEFAULT_VENDORS = { codex: "openai", claude_code: "anthropic", gemini_cli: "google" };
+const AGENT_DEFAULT_VENDORS = { codex: "openai", claude_code: "anthropic", gemini_cli: "google", deepseek_harness: "deepseek" };
 // Keep the leaf and path patterns in the order used in core/profiles.py.
 const MODEL_VENDOR_PATTERNS = [
     ["deepseek", "*deepseek*", "deepseek-ai/*"],
@@ -67,23 +68,29 @@ const MODEL_TRACK_PATTERNS = [
     ["gpt_6_3_astra", "*6.3-astra*|*6-3-astra*"],
     ["gpt_6_2_astra", "*6.2-astra*|*6-2-astra*"],
     ["gpt_6_2_sol", "*6.2-sol*"],
+    ["gpt_6_1_sol", "*6.1-sol*"],
     ["gpt_6_1_terra", "*6.1-terra*"],
     ["gpt_6_1_luna", "*6.1-luna*"],
     ["gpt_5_6_luna", "*5.6-luna*"],
     ["claude_fable_5_2", "*fable*|*mythos*"],
     ["claude_opus_5_5", "*opus*"],
-    ["gemini_4_carbon", "*gemini*carbon*"],
     ["gemini_4_neon", "*gemini*neon*"],
+    ["gemini_4_carbon", "*gemini*carbon*"],
     ["gemini_4_hydrogen", "*gemini*hydrogen*"],
+    ["deepseek_v4_pro", "*deepseek*v4*pro*|*deepseek-v4-pro*"],
+    ["deepseek_v4_1_flash", "*deepseek*v4*flash*|*deepseek-flash*"],
 ].map(([id, pattern]) => [id, modelVendorPattern(pattern)]);
-// Keep these patterns in model-standard family order, including apex and Terra exceptions.
+// Keep these patterns in model-standard family order, including AA-calibrated apex/balanced/fast tracks.
 const MODEL_CAPABILITY_PATTERNS = [
-    ["apex", "*astra*|*fable*|*mythos*|*gemini*carbon*"],
+    ["apex", "*astra*|*fable*|*mythos*|*gemini*carbon*|*gemini*neon*"],
     ["flagship", "*opus*"],
     ["balanced", "*sonnet*"],
     ["fast", "*haiku*"],
-    ["flagship", "*gemini*pro*|*gemini*neon*"],
-    ["fast", "*gemini*flash*|*gemini*hydrogen*"],
+    ["flagship", "*gemini*pro*"],
+    ["balanced", "*gemini*hydrogen*"],
+    ["fast", "*gemini*flash*"],
+    ["balanced", "*deepseek*v4*pro*|*deepseek-v4-pro*"],
+    ["fast", "*deepseek*v4*flash*|*deepseek-flash*"],
     ["flagship", "*deepseek*r1*|*deepseek*reasoner*|*deepseek*thinking*|*deepseek*speciale*"],
     ["balanced", "*deepseek*"],
     ["fast", "*qwen*turbo*|*qwen*flash*|*qwen*-7b*|*qwen*-8b*|*qwen*-14b*|*qwen*mini*"],
@@ -159,7 +166,7 @@ const COMPARISON_METRICS = [
     ["ip_component", "IP 纯净度"], ["latency_component", "耗时基线"],
 ];
 const SECTIONS = { system: "系统", network: "网络", benchmark: "评测", codex: "执行器", sniffer: "嗅探" };
-const RUNNER_LOG_LABELS = { codex: "Codex", claude_code: "Claude", gemini_cli: "Gemini", openai_api: "API" };
+const RUNNER_LOG_LABELS = { codex: "Codex", claude_code: "Claude", gemini_cli: "Gemini", deepseek_harness: "DSH", openai_api: "API" };
 const THEME_STORAGE_KEY = "sanitycheck-theme";
 const VALID_THEMES = new Set(["light", "dark", "system"]);
 const normalizeTheme = value => VALID_THEMES.has(value) ? value : "light";
@@ -172,7 +179,7 @@ const writeStoredTheme = mode => {
 const DEFAULT_SETTINGS = {
     proxy_override: null, codex_binary: null, codex_model: null, notifications_enabled: true, theme: "light", case_timeout_multiplier: 1,
     sniffer_upstream_url: "https://api.openai.com/v1", sniffer_port: 18921,
-    default_agent: "codex", claude_binary: null, gemini_binary: null, agy_binary: null,
+    default_agent: "codex", claude_binary: null, gemini_binary: null, dsh_binary: null, agy_binary: null,
     openai_api_base_url: "https://api.openai.com/v1", openai_api_key_env: "OPENAI_API_KEY", openai_api_key_set: false,
     judge_enabled: false, judge_provider: "openai_api", judge_base_url: JUDGE_URLS.openai_api,
     judge_model: null, judge_api_key_env: "SANITYCHECK_JUDGE_API_KEY", judge_api_key_set: false,
@@ -224,7 +231,7 @@ const SETTINGS_FIELD_TABS = {
     companion_mode: "companion", pet_character: "companion", pet_follow_agent: "companion", pet_size: "companion",
     companion_on_top: "companion", companion_hide_taskbar: "companion", companion_surface: "companion",
     pet_edge_cling_enabled: "companion", pet_edge_cling_delay_sec: "companion",
-    codex_binary: "agents", codex_model: "agents", claude_binary: "agents", gemini_binary: "agents",
+    codex_binary: "agents", codex_model: "agents", claude_binary: "agents", gemini_binary: "agents", dsh_binary: "agents",
     openai_api_base_url: "agents", openai_api_key_env: "agents", openai_api_key: "agents",
     proxy_override: "network", sniffer_upstream_url: "network", sniffer_port: "network",
     judge_enabled: "judge", judge_provider: "judge", judge_base_url: "judge", judge_model: "judge",
@@ -674,7 +681,7 @@ window.sanityDashboard = function () {
         get choosingManualModel() { return this.selectedModel === MANUAL_MODEL; },
         get agentOptions() {
             return Object.entries(AGENTS).map(([id, agent]) => ({
-                id, name: agent.name, available: this.agents.find(item => item.agent_id === id)?.available,
+                id, name: agent.name, short: agent.short, available: this.agents.find(item => item.agent_id === id)?.available,
             }));
         },
         get selectedAgentStatus() {
@@ -923,7 +930,7 @@ window.sanityDashboard = function () {
             return suite.tier === "vendor" || !suite.is_builtin ? suite.name : this.tierName(suite.tier);
         },
         suiteTargetLabel(suite) {
-            const names = {codex: "Codex", claude_code: "Claude", gemini_cli: "Gemini", openai_api: "API"};
+            const names = {codex: "Codex", claude_code: "Claude", gemini_cli: "Gemini", deepseek_harness: "DSH", openai_api: "API"};
             return (suite.target_agents ?? []).map(id => `${names[id] ?? id} 专属`).join(" / ");
         },
         suiteDrawerLabel(suite) {
@@ -1349,7 +1356,7 @@ window.sanityDashboard = function () {
             this.settingsError = "";
             try {
                 const draft = { ...this.settingsDraft };
-                for (const name of ["proxy_override", "codex_binary", "codex_model", "claude_binary", "gemini_binary", "agy_binary"]) {
+                for (const name of ["proxy_override", "codex_binary", "codex_model", "claude_binary", "gemini_binary", "dsh_binary", "agy_binary"]) {
                     draft[name] = String(draft[name] ?? "").trim() || null;
                 }
                 draft.sniffer_upstream_url = String(draft.sniffer_upstream_url ?? "").trim();

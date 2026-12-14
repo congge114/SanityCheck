@@ -138,10 +138,10 @@
                         <template x-for="option in agentOptions" :key="option.id">
                             <button class="btn btn-xs agent-option" type="button" :class="agent === option.id && 'current'"
                                     :aria-pressed="agent === option.id" :disabled="!!activeId || starting || probing"
-                                    @click="switchAgent(option.id)">
+                                    :title="option.name" @click="switchAgent(option.id)">
                                 <i class="status-dot" :class="option.available == null ? 'dim' : option.available ? 'good' : 'bad'"
                                    :title="option.available == null ? '待检测' : option.available ? '可用' : '不可用'"></i>
-                                <span x-text="option.name"></span>
+                                <span x-text="option.short ?? option.name"></span>
                             </button>
                         </template>
                     </div>
@@ -1287,6 +1287,7 @@
                             </datalist>
                             <label>Claude CLI 路径<input class="control" x-model="settingsDraft.claude_binary" placeholder="留空自动探测；可执行文件、目录或 macOS .app" spellcheck="false"></label>
                             <label>Gemini / Antigravity CLI 路径<input class="control" x-model="settingsDraft.gemini_binary" placeholder="留空自动探测；支持目录、Antigravity.app 或 ~/.local/bin/agy" spellcheck="false"></label>
+                            <label>DeepSeek Harness (dsh) CLI 路径<input class="control" x-model="settingsDraft.dsh_binary" placeholder="留空自动探测；支持 dsh 或 DeepSeek Harness.app" spellcheck="false"></label>
                             <div class="settings-grid-2">
                                 <label>OpenAI 兼容 API Base URL<input class="control" type="url" required x-model="settingsDraft.openai_api_base_url" spellcheck="false"></label>
                                 <label>API Key 环境变量名<input class="control mono" required pattern="[A-Za-z_][A-Za-z0-9_]*" x-model="settingsDraft.openai_api_key_env" spellcheck="false"></label>

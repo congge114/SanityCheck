@@ -199,21 +199,21 @@ _FLAGSHIP_ANCHORS = {
 }
 _APEX_ANCHORS = {
     "openai": (
-        "ultra-dynamic-ledger", "ultra-async-singleflight",
-        "apex-seeded-dependency-budget", "apex-two-turn-lock-escalation",
-        "apex-mvcc-snapshot-store", "frontier-anti-sycophancy",
+        "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
+        "apex-seeded-bitemporal-index", "apex-two-turn-compensating-workflow",
+        "flagship-seeded-retroactive-window", "frontier-anti-sycophancy",
         "ultra-incremental-dag", "ultra-three-turn-query",
     ),
     "anthropic": (
-        "frontier-seeded-scheduler", "ultra-async-singleflight",
-        "apex-seeded-dependency-budget", "apex-two-turn-lock-escalation",
-        "apex-mvcc-snapshot-store", "claude-anti-sycophancy-contract",
+        "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
+        "apex-seeded-bitemporal-index", "apex-two-turn-compensating-workflow",
+        "flagship-seeded-retroactive-window", "claude-anti-sycophancy-contract",
         "ultra-incremental-dag", "ultra-three-turn-query",
     ),
     "google": (
-        "gemini-seeded-scheduler-trace", "ultra-async-singleflight",
-        "apex-seeded-dependency-budget", "apex-two-turn-lock-escalation",
-        "apex-mvcc-snapshot-store", "gemini-conflict-doc-synthesis",
+        "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
+        "apex-seeded-bitemporal-index", "apex-two-turn-compensating-workflow",
+        "flagship-seeded-retroactive-window", "gemini-conflict-doc-synthesis",
         "ultra-incremental-dag", "ultra-three-turn-query",
     ),
     "deepseek": (
@@ -262,67 +262,102 @@ _APEX_ANCHORS = {
         "ultra-incremental-dag", "ultra-three-turn-query",
     ),
     "generic": (
-        "ultra-dynamic-ledger", "ultra-async-singleflight",
-        "apex-seeded-dependency-budget", "apex-two-turn-lock-escalation",
-        "apex-mvcc-snapshot-store", "frontier-conflicting-spec-audit",
+        "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
+        "apex-seeded-bitemporal-index", "apex-two-turn-compensating-workflow",
+        "flagship-seeded-retroactive-window", "frontier-conflicting-spec-audit",
         "ultra-incremental-dag", "ultra-three-turn-query",
     ),
 }
 _MODEL_TRACK_SEQUENCES = {
+    # S · Sovereign (AA 63-66+): GPT-6.3 Astra, Claude Fable 5.2
     "gpt_6_3_astra": (
+        "sovereign-seeded-constrained-reconfiguration", "sovereign-seeded-branch-merge-replay",
+        "apex-seeded-optimal-migration-recovery", "apex-three-turn-transactional-lock-manager",
+        "apex-causal-patch-ledger", "apex-two-turn-compensating-workflow",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "claude_fable_5_2": (
+        "sovereign-seeded-constrained-reconfiguration", "sovereign-seeded-branch-merge-replay",
+        "apex-seeded-optimal-migration-recovery", "apex-three-turn-transactional-lock-manager",
+        "apex-causal-patch-ledger", "apex-two-turn-compensating-workflow",
+        "ultra-deep-context-audit", "ultra-three-turn-query",
+    ),
+    # A+ · Frontier-Apex (AA 61-62): GPT-6.2 Astra, Gemini 4 Neon
+    "gpt_6_2_astra": (
         "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
-        "apex-mvcc-snapshot-store", "apex-three-turn-transactional-lock-manager",
+        "apex-seeded-bitemporal-index", "apex-two-turn-compensating-workflow",
+        "flagship-seeded-retroactive-window", "apex-three-turn-transactional-lock-manager",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    "gemini_4_neon": (
+        "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
+        "apex-seeded-bitemporal-index", "apex-two-turn-compensating-workflow",
+        "flagship-seeded-retroactive-window", "apex-three-turn-transactional-lock-manager",
+        "ultra-incremental-dag", "ultra-three-turn-query",
+    ),
+    # A- · Frontier-Apex (AA 59-60): Gemini 4 Carbon
+    "gemini_4_carbon": (
+        "flagship-seeded-retroactive-window", "apex-seeded-bitemporal-index",
+        "apex-causal-patch-ledger", "apex-two-turn-compensating-workflow",
+        "apex-seeded-optimal-migration-recovery", "gemini-conflict-doc-synthesis",
+        "ultra-deep-context-audit", "ultra-three-turn-query",
+    ),
+    # B+ / B / B- · High-Flagship (AA 55-59): Claude Opus 5.5, GPT-6.2 Sol, GPT-6.1 Sol
+    "claude_opus_5_5": (
+        "flagship-seeded-retroactive-window", "apex-seeded-bitemporal-index",
+        "claude-cross-module-rollback", "apex-two-turn-compensating-workflow",
+        "apex-causal-patch-ledger", "claude-anti-sycophancy-contract",
+        "ultra-async-singleflight", "ultra-three-turn-query",
+    ),
+    "gpt_6_2_sol": (
+        "flagship-seeded-retroactive-window", "apex-seeded-bitemporal-index",
+        "frontier-surgical-refactor", "apex-two-turn-lock-escalation",
+        "frontier-conflicting-spec-audit", "apex-causal-patch-ledger",
+        "ultra-async-singleflight", "ultra-three-turn-query",
+    ),
+    "gpt_6_1_sol": (
+        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
+        "flagship-seeded-retroactive-window", "apex-two-turn-lock-escalation",
+        "frontier-conflicting-spec-audit", "apex-seeded-bitemporal-index",
+        "ultra-async-singleflight", "ultra-incremental-dag",
+    ),
+    # C+ / C · Mid-Strong (AA 48-54): Gemini 4 Hydrogen, GPT-6.1 Terra, DeepSeek V4 Pro
+    "gemini_4_hydrogen": (
+        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
+        "gemini-iterative-dag-engine", "apex-two-turn-lock-escalation",
+        "frontier-conflicting-spec-audit", "ultra-async-singleflight",
+        "ultra-incremental-dag", "ultra-deep-context-audit",
+    ),
+    "gpt_6_1_terra": (
+        "apex-seeded-dependency-budget", "codex-sliding-rate-limiter",
+        "apex-mvcc-snapshot-store", "codex-two-turn-protocol-patch",
+        "frontier-surgical-refactor", "ultra-async-singleflight",
+        "ultra-incremental-dag", "ultra-dynamic-ledger",
+    ),
+    "deepseek_v4_pro": (
+        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
+        "frontier-surgical-refactor", "apex-two-turn-lock-escalation",
         "frontier-conflicting-spec-audit", "ultra-async-singleflight",
         "ultra-incremental-dag", "ultra-three-turn-query",
     ),
-    "gpt_6_2_astra": (
-        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
-        "ultra-dynamic-ledger", "apex-two-turn-lock-escalation",
-        "frontier-surgical-refactor", "ultra-async-singleflight",
-        "ultra-incremental-dag", "ultra-three-turn-query",
-    ),
-    "gpt_6_2_sol": (
-        "codex-seeded-ledger-audit", "frontier-surgical-refactor",
-        "frontier-anti-sycophancy", "frontier-conflicting-spec-audit",
-        "codex-two-turn-protocol-patch", "apex-mvcc-snapshot-store",
-        "ultra-async-singleflight", "ultra-three-turn-query",
-    ),
-    "gpt_6_1_terra": (
-        "fast-plus-seeded-tiered-invoice", "codex-sliding-rate-limiter",
-        "fast-plus-rule-router", "codex-two-turn-protocol-patch",
-        "api-tool-single-file-fix", "frontier-surgical-refactor",
-        "ultra-async-singleflight", "ultra-incremental-dag",
-    ),
+    # D · Economy-Fast (AA 36-47): GPT-6.1 Luna
     "gpt_6_1_luna": (
         "fast-plus-seeded-tiered-invoice", "fast-plus-rule-router",
         "fast-clean-csv-normalizer", "fast-plus-two-turn-window-agg",
         "merge-intervals", "codex-sliding-rate-limiter",
         "warehouse-balance", "reservation-cache",
     ),
+    # E · Lightweight (AA 25-35): GPT-5.6 Luna, DeepSeek V4.1 Flash
     "gpt_5_6_luna": (
         "fast-seeded-invoice-json", "fast-clean-csv-normalizer",
         "merge-intervals", "fast-two-turn-config-defaults",
         "api-tool-single-file-fix", "codex-sliding-rate-limiter",
         "warehouse-balance", "reservation-cache",
     ),
-    "claude_fable_5_2": (
-        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
-        "claude-cross-module-rollback", "apex-two-turn-lock-escalation",
-        "claude-anti-sycophancy-contract", "ultra-deep-context-audit",
-        "ultra-incremental-dag", "ultra-three-turn-query",
-    ),
-    "claude_opus_5_5": _FLAGSHIP_ANCHORS["anthropic"],
-    "gemini_4_carbon": (
-        "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store",
-        "gemini-iterative-dag-engine", "apex-two-turn-lock-escalation",
-        "gemini-conflict-doc-synthesis", "ultra-deep-context-audit",
-        "ultra-incremental-dag", "ultra-three-turn-query",
-    ),
-    "gemini_4_neon": _FLAGSHIP_ANCHORS["google"],
-    "gemini_4_hydrogen": (
-        "fast-plus-seeded-tiered-invoice", "fast-plus-rule-router",
-        "api-tool-single-file-fix", "fast-plus-two-turn-window-agg",
-        "fast-clean-csv-normalizer", "merge-intervals",
+    "deepseek_v4_1_flash": (
+        "fast-seeded-invoice-json", "fast-clean-csv-normalizer",
+        "merge-intervals", "fast-two-turn-config-defaults",
+        "fast-plus-rule-router", "codex-sliding-rate-limiter",
         "warehouse-balance", "reservation-cache",
     ),
 }
@@ -330,7 +365,7 @@ _ANCHOR_IDS = {
     case_id for anchor_ids in (*_VENDOR_ANCHORS.values(), *_FLAGSHIP_ANCHORS.values(), *_APEX_ANCHORS.values(),
                               *_MODEL_TRACK_SEQUENCES.values(), _FAST_BAND_SEQUENCE)
     for case_id in anchor_ids
-    if not case_id.startswith(("fast-", "apex-"))
+    if not case_id.startswith(("fast-", "flagship-", "apex-", "sovereign-"))
 }
 _EXTENSIONS = {".yaml", ".yml", ".json"}
 _MAX_BYTES = 2 * 1024 * 1024

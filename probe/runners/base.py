@@ -56,7 +56,7 @@ def redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
 
 def cli_secrets(*additional_names: str) -> tuple[str, ...]:
     names = ("OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
-             "GEMINI_API_KEY", "GOOGLE_API_KEY", *additional_names)
+             "GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", *additional_names)
     return tuple(sorted({value for name in names if (value := os.environ.get(name))}, key=len, reverse=True))
 
 
@@ -178,17 +178,15 @@ class JSONLCLIRunner(BaseAgentRunner):
         if reasoning_effort and not REASONING_EFFORT_PATTERN.fullmatch(reasoning_effort):
             raise ValueError("Invalid reasoning effort")
         args = self.arguments(cli.supported_flags, sandbox_mode)
-        if codex_model is not None:
-            if "--model" not in cli.supported_flags:
-                raise ValueError("CLI lacks --model")
-            args.extend(["--model", codex_model])
-        if thread_id is not None:
-            assert resume_flag is not None
-            args.extend([resume_flag, thread_id])
-        args.extend(self.effort_args(cli.supported_flags, reasoning_effort, codex_model))
-        wire_prompt = self.prompt_payload(args, cli.supported_flags, prompt)
-        custom_stream = wire_prompt != prompt
         async with SandboxContext() as controls:
+            if codex_model is not None:
+                self.apply_model(args, cli.supported_flags, codex_model, controls.sandbox_dir)
+            if thread_id is not None:
+                assert resume_flag is not None
+                args.extend([resume_flag, thread_id])
+            args.extend(self.effort_args(cli.supported_flags, reasoning_effort, codex_model))
+            wire_prompt = self.prompt_payload(args, cli.supported_flags, prompt)
+            custom_stream = wire_prompt != prompt
             self.configure(args, cli.supported_flags, controls.sandbox_dir)
             output = await run_cli_turn(
                 cli.binary, args, wire_prompt, sandbox_dir.resolve(strict=True), result,
@@ -199,6 +197,11 @@ class JSONLCLIRunner(BaseAgentRunner):
             )
         await self.complete_output(cli.supported_flags, output, on_event)
         return output
+
+    def apply_model(self, args: list[str], flags: frozenset[str], model: str, directory: Path) -> None:
+        if "--model" not in flags:
+            raise ValueError("CLI lacks --model")
+        args.extend(["--model", model])
 
     def prompt_payload(self, args: list[str], flags: frozenset[str], prompt: str) -> str:
         return prompt
@@ -229,13 +232,20 @@ def _gemini(settings: AppSettings) -> BaseAgentRunner:
                            proxy_override=settings.proxy_override)
 
 
+def _deepseek_harness(settings: AppSettings) -> BaseAgentRunner:
+    from probe.runners.deepseek_harness import DeepSeekHarnessRunner
+    return DeepSeekHarnessRunner(settings.dsh_binary, secret_env=settings.openai_api_key_env,
+                                 proxy_override=settings.proxy_override)
+
+
 def _compatible(settings: AppSettings) -> BaseAgentRunner:
     from probe.runners.openai_api import OpenAIAPIRunner
     return OpenAIAPIRunner(settings)
 
 
 RUNNER_REGISTRY: dict[AgentId, Callable[[AppSettings], BaseAgentRunner]] = {
-    "codex": _codex, "claude_code": _claude, "gemini_cli": _gemini, "openai_api": _compatible,
+    "codex": _codex, "claude_code": _claude, "gemini_cli": _gemini,
+    "deepseek_harness": _deepseek_harness, "openai_api": _compatible,
 }
 
 

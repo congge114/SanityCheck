@@ -1054,7 +1054,15 @@ svg { vertical-align: middle; }
     border-color: transparent;
     color: var(--text-secondary);
     box-shadow: none;
-    padding: 0 8px;
+    padding: 0 7px;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
+}
+.agent-option span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 .agent-option:hover:not(:disabled):not(.current) {
     background: var(--surface-hover);

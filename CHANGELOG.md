@@ -9,9 +9,9 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.6.2`）
+  - 主分支：`main`（最新 Tag：`v3.7.0`）
 - **验证基线**：
-  - `pytest -q`：**887 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**903 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -61,6 +61,17 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.7.0` — 2026-12-14（DeepSeek Harness 原生接入、AA 智能度全梯度题库重标定与 Gemini/agy 发现修复）
+- **DeepSeek Harness（`dsh`）一级执行器接入**（`probe/runners/deepseek_harness.py`、`core/platform.py`、`probe/agent_models.py`、`probe/network.py`、`static/`）：
+  - 新增 `DeepSeekHarnessRunner`（`agent_id = "deepseek_harness"`），自动探测 `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`（及 Windows 安装路径与 `~/.dsh` 运行时），支持真实 `dsh 0.3.0-rc.2` 无头参数（`--profile headless`、`--json`、`--permission-mode`、`--approval-policy never`、`--session-id`）与通过官方临时 `--patch` 自动恢复桌面端登录态/本地凭证及覆盖模型，支持 `step_end` 驼峰 token 累加与 `DEEPSEEK_API_KEY` 脱敏。
+  - 接入 `api.deepseek.com/v1/models` 网关探测、安全本地模型发现（绝不读取 `.credentials.yaml`）、主面板与桌宠切换入口及设置页 `dsh_binary` 覆盖。
+- **AA Intelligence Index v5.x 全模型梯度重标定与 5 道高区分度新题**（`probe/case_generator.py`、`suites/builtin/tier_cases.yaml`、`core/profiles.py`、`probe/suite_loader.py`、`static/app.js`）：
+  - 新增 5 道种子化高区分度题目（N1 `flagship-seeded-retroactive-window`、N2 `apex-seeded-bitemporal-index`、N3 `apex-two-turn-compensating-workflow`、N4 `sovereign-seeded-constrained-reconfiguration`、N5 `sovereign-seeded-branch-merge-replay`），参考解 100% 通过且 10 类典型语义变异 100% 击杀。
+  - 保留对外 4 档 `CapabilityBand`，内部建立 6 级 AA 难度阶梯并重排全部 14 条模型赛道（新增 `gpt_6_1_sol`、`deepseek_v4_pro`→`balanced`、`deepseek_v4_1_flash`→`fast`，上调 `gemini_4_neon`→`apex` 与 `gemini_4_hydrogen`→`balanced`，升级 `gpt_6_2_astra` / `claude_fable_5_2` / `gpt_6_3_astra` 前缀题序彻底打破低档模型穿顶）。
+- **Gemini / Antigravity 模型列表与 UI 细节修复**（`probe/agent_models.py`、`static/companion.css`、`static/styles.css`）：
+  - 将 `agy models` 动态拉取超时从 `8s` 放宽至 `25s`，修复本机拉取耗时 8.8–12s 被误杀回退成 3 个静态模型的问题。
+  - 优化桌宠 5 按钮弹性单行布局及主侧栏 `DeepSeek DSH` 防裁切显示。
 
 ### `v3.6.2` — 2026-12-14（GPT-6.3 Astra 专属顶级题库反天花板全面升级与变异击杀验证）
 - **三波次全局最优迁移推演与拒绝采样门禁**（`probe/case_generator.py`、`suites/builtin/tier_cases.yaml`）：

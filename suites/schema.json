@@ -834,7 +834,7 @@
     "target_agents": {
       "default": [],
       "items": {
-        "enum": ["codex", "claude_code", "gemini_cli", "openai_api"],
+        "enum": ["codex", "claude_code", "gemini_cli", "deepseek_harness", "openai_api"],
         "type": "string"
       },
       "maxItems": 4,

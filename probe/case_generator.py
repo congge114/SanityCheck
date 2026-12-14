@@ -357,6 +357,277 @@ def _optimal_migration_recovery(rng: random.Random, params: dict[str, Any]) -> d
             }
 
 
+def _eval_retroactive_stream(
+    events: list[list[Any]], width: int, lateness: int, keys: list[str], checkpoint: int, *, cascade: bool = True,
+) -> dict[str, Any]:
+    watermark = -1
+    stored: dict[str, tuple[int, str, int, str | None]] = {}
+    seen: set[str] = set()
+    dropped_late: list[str] = []
+    retracted: set[str] = set()
+    boundary_accepted = 0
+    duplicates = 0
+    checkpoint_sums: dict[str, int] | None = None
+
+    def current_sums() -> dict[str, int]:
+        out = {key: 0 for key in keys}
+        if watermark < 0:
+            return out
+        low = watermark - width + 1
+        for eid, (ts, key, amount, _) in stored.items():
+            if eid not in retracted and low <= ts <= watermark:
+                out[key] += amount
+        return out
+
+    for idx, event in enumerate(events, 1):
+        if event[0] == "emit":
+            _, eid, ts, key, amount, dep = event
+            if eid in seen:
+                duplicates += 1
+            else:
+                seen.add(eid)
+                if watermark >= 0 and ts < watermark - lateness:
+                    dropped_late.append(eid)
+                else:
+                    if watermark >= 0 and ts == watermark - lateness:
+                        boundary_accepted += 1
+                    watermark = max(watermark, ts)
+                    stored[eid] = (ts, key, amount, dep)
+                    if dep is not None and (dep in retracted or dep not in stored):
+                        retracted.add(eid)
+        else:
+            _, target_id = event
+            if target_id in stored and target_id not in retracted:
+                queue = [target_id]
+                retracted.add(target_id)
+                if cascade:
+                    while queue:
+                        cur = queue.pop()
+                        for eid, (_, _, _, dep) in stored.items():
+                            if dep == cur and eid not in retracted:
+                                retracted.add(eid)
+                                queue.append(eid)
+        if idx == checkpoint:
+            checkpoint_sums = current_sums()
+
+    return {
+        "final_watermark": watermark,
+        "checkpoint_sums": checkpoint_sums or current_sums(),
+        "final_window_sums": current_sums(),
+        "dropped_late": dropped_late,
+        "retracted_ids": sorted(retracted),
+        "_meta": (boundary_accepted, duplicates),
+    }
+
+
+def _retroactive_window(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    if params:
+        raise ValueError("Unknown generator parameter")
+    keys = ["K0", "K1", "K2"]
+    while True:
+        width = rng.choice((4, 5))
+        lateness = rng.choice((2, 3))
+        names = [f"E{i:02}" for i in range(1, 13)]
+        rng.shuffle(names)
+        k_chain = rng.choice(keys)
+        k_other = [k for k in keys if k != k_chain]
+        t0 = rng.randint(10, 14)
+        e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11 = names
+        wm1 = t0 + 2
+        wm2 = wm1 + 2
+        wm3 = wm2 + 1
+        events: list[list[Any]] = [
+            ["emit", e0, t0, k_chain, rng.randint(5, 12), None],
+            ["emit", e1, t0 + 1, k_other[0], rng.randint(4, 11), None],
+            ["emit", e2, wm1, k_chain, rng.randint(6, 14), e0],
+            # Exact boundary accepted: ts == wm1 - lateness
+            ["emit", e3, wm1 - lateness, k_other[1], rng.randint(3, 9), None],
+            # Dropped late: ts == wm1 - lateness - 1
+            ["emit", e4, wm1 - lateness - 1, k_chain, rng.randint(7, 15), None],
+            # Depends on dropped e4 -> immediately retracted
+            ["emit", e5, wm1, k_other[0], rng.randint(5, 10), e4],
+            # Duplicate of e2 with higher amount (must be ignored)
+            ["emit", e2, wm1 + 1, k_chain, 99, None],
+            ["emit", e6, wm2, k_other[1], rng.randint(5, 13), e2],
+            ["emit", e7, wm2 - 1, k_chain, rng.randint(6, 12), None],
+            # Checkpoint right here (idx=9) before cascade retraction & late boundary
+            ["emit", e8, wm2, k_other[0], rng.randint(4, 11), e6],
+            ["retract", e0],
+            ["retract", e0],  # duplicate retract (idempotent)
+            ["emit", e9, wm3, k_chain, rng.randint(5, 12), None],
+            ["emit", e10, wm3 - lateness, k_other[1], rng.randint(4, 10), e1],
+            ["emit", e11, wm3 - lateness - 1, k_other[0], rng.randint(8, 16), None],
+        ]
+        checkpoint = 9
+        full = _eval_retroactive_stream(events, width, lateness, keys, checkpoint, cascade=True)
+        no_cascade = _eval_retroactive_stream(events, width, lateness, keys, checkpoint, cascade=False)
+        boundary_accepted, duplicates = full["_meta"]
+        if (
+            boundary_accepted >= 2
+            and duplicates == 1
+            and len(full["dropped_late"]) >= 2
+            and len(full["retracted_ids"]) >= 4
+            and full["final_window_sums"] != no_cascade["final_window_sums"]
+            and full["checkpoint_sums"] != full["final_window_sums"]
+        ):
+            return {
+                "rw_width": width,
+                "rw_lateness": lateness,
+                "rw_keys": keys,
+                "rw_checkpoint": checkpoint,
+                "rw_events": events,
+                "final_watermark": full["final_watermark"],
+                "checkpoint_sums": full["checkpoint_sums"],
+                "final_window_sums": full["final_window_sums"],
+                "dropped_late": full["dropped_late"],
+                "retracted_ids": full["retracted_ids"],
+            }
+
+
+def _bitemporal_index(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    if params:
+        raise ValueError("Unknown generator parameter")
+    suffix = rng.randint(10, 99)
+    entities = [f"acct_{suffix}_{tag}" for tag in rng.sample(["a", "b", "c", "d"], 3)]
+    return {"bt_seed": rng.randint(1000, 999999), "bt_entities": entities}
+
+
+def _solve_reconfig(
+    services: dict[str, dict[str, Any]],
+    nodes: dict[str, dict[str, int]],
+    link_cost: dict[str, dict[str, int]],
+    anti_affinity: list[list[str]],
+    requires_before: list[list[str]],
+    *,
+    enforce_anti: bool = True,
+    enforce_req: bool = True,
+    direct_only: bool = False,
+) -> tuple[int, int, list[list[str]]] | None:
+    import heapq
+
+    svc_names = sorted(services)
+    idx_of = {name: i for i, name in enumerate(svc_names)}
+    node_names = sorted(nodes)
+    init = tuple(services[name]["init"] for name in svc_names)
+    target = tuple(services[name]["target"] for name in svc_names)
+    aa_pairs = [(idx_of[a], idx_of[b]) for a, b in anti_affinity]
+    req_map: dict[int, list[int]] = {i: [] for i in range(len(svc_names))}
+    for a, b in requires_before:
+        req_map[idx_of[a]].append(idx_of[b])
+
+    def state_valid(state: tuple[str, ...]) -> bool:
+        cpu = {n: 0 for n in node_names}
+        mem = {n: 0 for n in node_names}
+        for i, n in enumerate(state):
+            spec = services[svc_names[i]]
+            if n in spec["forbid"]:
+                return False
+            cpu[n] += spec["cpu"]
+            mem[n] += spec["mem"]
+            if cpu[n] > nodes[n]["cpu"] or mem[n] > nodes[n]["mem"]:
+                return False
+        if enforce_anti:
+            for a, b in aa_pairs:
+                if state[a] == state[b]:
+                    return False
+        return True
+
+    if not state_valid(init) or not state_valid(target):
+        return None
+
+    best: dict[tuple[str, ...], tuple[int, int, tuple[tuple[str, str], ...]]] = {init: (0, 0, ())}
+    heap: list[tuple[int, int, tuple[tuple[str, str], ...], tuple[str, ...]]] = [(0, 0, (), init)]
+    while heap:
+        cost, steps, path, state = heapq.heappop(heap)
+        if best.get(state) != (cost, steps, path):
+            continue
+        if state == target:
+            return cost, steps, [[s, d] for s, d in path]
+        for i, svc in enumerate(svc_names):
+            src = state[i]
+            spec = services[svc]
+            dests = (spec["target"],) if direct_only else node_names
+            for dst in dests:
+                if dst == src or dst in spec["forbid"]:
+                    continue
+                if enforce_req and dst == spec["target"]:
+                    if any(state[dep] != target[dep] for dep in req_map[i]):
+                        continue
+                nxt = state[:i] + (dst,) + state[i + 1:]
+                if not state_valid(nxt):
+                    continue
+                ncost = cost + spec["move_cost"] + link_cost[src][dst]
+                npath = (*path, (svc, dst))
+                cand = (ncost, steps + 1, npath)
+                prev = best.get(nxt)
+                if prev is None or cand < prev:
+                    best[nxt] = cand
+                    heapq.heappush(heap, (ncost, steps + 1, npath, nxt))
+    return None
+
+
+def _constrained_reconfig(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    if params:
+        raise ValueError("Unknown generator parameter")
+    node_names = ["N0", "N1", "N2"]
+    while True:
+        svc_names = [f"S{i}" for i in range(4)]
+        rng.shuffle(svc_names)
+        s0, s1, s2, s3 = svc_names
+        order_n = list(node_names)
+        rng.shuffle(order_n)
+        na, nb, nc = order_n
+        nodes = {n: {"cpu": 6, "mem": 6} for n in node_names}
+        services = {
+            s0: {"cpu": 4, "mem": 4, "move_cost": rng.randint(2, 5), "forbid": [], "init": na, "target": nb},
+            s1: {"cpu": 4, "mem": 3, "move_cost": rng.randint(2, 5), "forbid": [], "init": nb, "target": na},
+            s2: {"cpu": 2, "mem": 2, "move_cost": rng.randint(1, 4), "forbid": [], "init": nc, "target": nb},
+            s3: {"cpu": 2, "mem": 2, "move_cost": rng.randint(1, 4), "forbid": [], "init": nb, "target": nc},
+        }
+        link_cost = {a: {b: 0 for b in node_names} for a in node_names}
+        for i, a in enumerate(node_names):
+            for b in node_names[i + 1:]:
+                w = rng.randint(1, 4)
+                link_cost[a][b] = link_cost[b][a] = w
+        anti_affinity = [sorted([s0, s1]), sorted([s1, s2])]
+        requires_before = [[s2, s0], [s3, s1]]
+        opt = _solve_reconfig(services, nodes, link_cost, anti_affinity, requires_before)
+        if opt is None:
+            continue
+        cost, steps, moves = opt
+        moved_counts: dict[str, int] = {}
+        for svc, _ in moves:
+            moved_counts[svc] = moved_counts.get(svc, 0) + 1
+        direct = _solve_reconfig(services, nodes, link_cost, anti_affinity, requires_before, direct_only=True)
+        no_aa = _solve_reconfig(services, nodes, link_cost, anti_affinity, requires_before, enforce_anti=False)
+        no_req = _solve_reconfig(services, nodes, link_cost, anti_affinity, requires_before, enforce_req=False)
+        if (
+            steps >= 5
+            and max(moved_counts.values()) >= 2
+            and direct is None
+            and (no_aa is not None and (no_aa[0], no_aa[1]) < (cost, steps))
+            and (no_req is not None and (no_req[0], no_req[1]) < (cost, steps))
+        ):
+            return {
+                "rc_nodes": nodes,
+                "rc_services": dict(sorted(services.items())),
+                "rc_link_cost": link_cost,
+                "rc_anti_affinity": sorted(anti_affinity),
+                "rc_requires_before": sorted(requires_before),
+                "total_cost": cost,
+                "step_count": steps,
+                "moves": moves,
+            }
+
+
+def _branch_merge_seed(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+    if params:
+        raise ValueError("Unknown generator parameter")
+    prefix = rng.choice(("cfg", "env", "flag", "kv"))
+    keys = [f"{prefix}_{i}" for i in rng.sample(range(1, 9), 4)]
+    return {"bm_seed": rng.randint(1000, 999999), "bm_keys": keys}
+
+
 GENERATOR_REGISTRY: dict[str, Callable[[random.Random, dict[str, Any]], dict[str, Any]]] = {
     "ledger_matrix_v1": _ledger,
     "dag_params_v1": _dag,
@@ -365,6 +636,10 @@ GENERATOR_REGISTRY: dict[str, Callable[[random.Random, dict[str, Any]], dict[str
     "tiered_invoice_v1": _tiered_invoice,
     "dependency_budget_v1": _dependency_budget,
     "migration_plan_v2": _optimal_migration_recovery,
+    "retroactive_window_v1": _retroactive_window,
+    "bitemporal_index_v1": _bitemporal_index,
+    "constrained_reconfig_v1": _constrained_reconfig,
+    "branch_merge_v1": _branch_merge_seed,
 }
 
 

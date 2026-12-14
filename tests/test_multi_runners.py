@@ -27,7 +27,7 @@ from probe import agent_models
 from probe.agent_models import _local_models, _parse_agy_models, clear_agent_models_cache, discover_agent_models
 from probe.codex_runner import CodexCLIInfo, SandboxContext
 from probe.network import (
-    ANTHROPIC_URL, CHATGPT_URL, CLAUDE_WEB_URL, GEMINI_MODELS_URL, OPENAI_MODELS_URL, NetworkProbe,
+    ANTHROPIC_URL, CHATGPT_URL, CLAUDE_WEB_URL, DEEPSEEK_MODELS_URL, GEMINI_MODELS_URL, OPENAI_MODELS_URL, NetworkProbe,
 )
 from probe.runners import create_runner
 from probe.runners.gemini_cli import GeminiCLIRunner
@@ -238,6 +238,8 @@ async def test_compatible_runner_tools_context_and_key_redaction(tmp_path: Path,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("agent", "url", "status", "body", "expected"), [
+    ("deepseek_harness", DEEPSEEK_MODELS_URL, 400, {}, GatewayStatus.CLEAN),
+    ("deepseek_harness", DEEPSEEK_MODELS_URL, 401, {}, GatewayStatus.CLEAN),
     ("claude_code", ANTHROPIC_URL, 400, {}, GatewayStatus.CLEAN),
     ("claude_code", ANTHROPIC_URL, 401, {}, GatewayStatus.CLEAN),
     ("gemini_cli", GEMINI_MODELS_URL, 403, {"error": {"message": "User location is not supported"}}, GatewayStatus.GEO_RESTRICTED),
@@ -838,3 +840,155 @@ def test_antigravity_sandbox_approval_and_denied_actions() -> None:
     runner.consume_event({'type': 'result', 'result': {'status': 'SUCCESS', 'denied_actions': [
         {'display_name': 'run_command'}, {'action': 'mcp'}]}}, result)
     assert result.failed and 'run_command' in result.stderr and 'mcp' in result.stderr
+
+
+_DSH = r'''
+import json, os, sys
+args = sys.argv[2:]
+if args == ["--version"]:
+    print("dsh 1.0")
+elif args == ["--help"]:
+    print("--profile --model")
+elif args == ["--profile", "headless", "--help"]:
+    print("--json --jsonl --resume --session-id --mode")
+else:
+    prompt = sys.stdin.read().strip()
+    assert args[:4] == ["--profile", "headless", "--jsonl", "--mode"]
+    if prompt == "first":
+        assert args[4:] == ["workspace-write", "--model", "deepseek-v4-pro"]
+    else:
+        assert args[4:] == ["read-only", "--session-id", "session-1"]
+    print(json.dumps(dict(type="session", sessionId="session-1")))
+    print(json.dumps(dict(type="thinking", delta="abc")))
+    print(json.dumps(dict(type="text", content=prompt)))
+    print(json.dumps(dict(type="usage", usage=dict(prompt_tokens=10, completion_tokens=4))))
+    print(json.dumps(dict(type="final", usage=dict(reasoning_output_tokens=3, cache_read_input_tokens=2))))
+    print(os.environ["DEEPSEEK_API_KEY"], file=sys.stderr)
+'''
+
+
+@pytest.mark.asyncio
+async def test_dsh_headless_turns(make_vendor_cli, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake-dsh-secret")
+    runner = create_runner("deepseek_harness", AppSettings(dsh_binary=str(make_vendor_cli("dsh", _DSH))))
+    info = await runner.detect_cli()
+    assert info.available and runner.supports_multi_turn
+    async with SandboxContext() as box:
+        first = await runner.execute_turn("first", box.sandbox_dir, "workspace-write", codex_model="deepseek-v4-pro")
+        assert first.exit_code == 0 and first.thread_id == "session-1" and first.agent_message == "first"
+        assert (first.reasoning_events_count, first.reasoning_chars) == (1, 3)
+        assert (first.input_tokens, first.output_tokens, first.reasoning_tokens, first.cached_input_tokens) == (10, 4, 3, 2)
+        assert "[redacted]" in first.stderr and "fake-dsh-secret" not in first.stderr
+        second = await runner.execute_turn("second", box.sandbox_dir, "read-only", thread_id=first.thread_id)
+        assert second.exit_code == 0 and second.agent_message == "second"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("help_flags", ["--json --resume", "--model"])
+async def test_dsh_top_level_detection(make_vendor_cli, help_flags):
+    from probe.runners.deepseek_harness import DeepSeekHarnessRunner
+
+    runner = DeepSeekHarnessRunner(str(make_vendor_cli("dsh", _DSH.replace("--profile --model", help_flags))))
+    info = await runner.detect_cli()
+    if "--json" in help_flags:
+        assert info.available and runner.arguments(info.supported_flags, "read-only") == ["--json"]
+        assert runner.resume_flag(info.supported_flags) == "--resume"
+    else:
+        assert not info.available and "--jsonl or --json" in info.error
+
+
+def test_dsh_errors():
+    from probe.codex_runner import CodexTurnOutput
+    from probe.runners.deepseek_harness import DeepSeekHarnessRunner
+
+    runner = DeepSeekHarnessRunner()
+    for failure in ({"reason": {"kind": "aborted"}}, {"is_error": True}, {"status": "failed"}):
+        output = CodexTurnOutput()
+        runner.consume_event({"type": "result", "result": "partial", "session_id": "s", **failure}, output)
+        assert output.failed and output.agent_message == "partial" and output.thread_id == "s"
+    output = CodexTurnOutput()
+    runner.consume_event({"type": "error", "message": "bad input"}, output)
+    assert output.failed and output.stderr == "bad input"
+    normalized = runner.normalize_event({"event": "text", "text": "streamed"})
+    assert normalized is not None and normalized["type"] == "text"
+    streamed = CodexTurnOutput()
+    runner.consume_event(normalized, streamed)
+    runner.consume_event({"type": "final", "text": ""}, streamed)
+    assert streamed.agent_message == "streamed"
+
+
+_DSH_V03 = r'''
+import json, pathlib, sys
+args = sys.argv[2:]
+if args == ["--version"]:
+    print("0.3.0-rc.2")
+elif args == ["--help"]:
+    print("Options:\n  -V, --version\n  --profile <name>\n  --patch <path>")
+elif args == ["--profile", "headless", "--help"]:
+    print("Options:\n  --json\n  --session-id <id>\n  --permission-mode <preset>\n  --approval-policy <policy>")
+else:
+    prompt = sys.stdin.read().strip()
+    assert args[:2] == ["--profile", "headless"]
+    idx = 2
+    patches = []
+    while idx + 1 < len(args) and args[idx] == "--patch":
+        patches.append(pathlib.Path(args[idx + 1]).read_text(encoding="utf-8"))
+        idx += 2
+    assert any("id: credentials" in text and "id: deepseek-account" in text for text in patches)
+    if prompt == "patched":
+        assert any("provider:" in text and "deepseek-v4-pro" in text for text in patches)
+    assert args[idx:idx + 5] == ["--json", "--permission-mode", "workspace-write", "--approval-policy", "never"]
+    print(json.dumps({"type": "session", "sessionId": "session-v03"}))
+    print(json.dumps({"type": "thinking", "text": "plan"}))
+    print(json.dumps({"type": "status", "phase": "step_end", "usage": {"inputTokens": 11, "outputTokens": 5, "reasoningTokens": 4, "cacheReadTokens": 2}}))
+    print(json.dumps({"type": "status", "phase": "step_end", "usage": {"inputTokens": 7, "outputTokens": 3, "reasoningTokens": 2, "cacheReadTokens": 1}}))
+    print(json.dumps({"type": "final", "sessionId": "session-v03", "reason": None, "text": "done:" + prompt}))
+'''
+
+
+@pytest.mark.asyncio
+async def test_dsh_v03_patch_permission_and_step_usage(make_vendor_cli, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    runner = create_runner("deepseek_harness", AppSettings(dsh_binary=str(make_vendor_cli("dsh", _DSH_V03))))
+    info = await runner.detect_cli()
+    assert info.available and info.version == "0.3.0-rc.2" and runner.supports_multi_turn
+    async with SandboxContext() as box:
+        out = await runner.execute_turn("patched", box.sandbox_dir, "workspace-write", codex_model="deepseek-v4-pro")
+        assert out.exit_code == 0 and out.thread_id == "session-v03" and out.agent_message == "done:patched"
+        assert (out.input_tokens, out.output_tokens, out.reasoning_tokens, out.cached_input_tokens) == (18, 8, 6, 3)
+        assert (out.reasoning_events_count, out.reasoning_chars) == (1, 4)
+
+
+@pytest.mark.asyncio
+async def test_dsh_model_discovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / ".dsh"
+    desktop = root / "profiles" / "desktop"
+    desktop.mkdir(parents=True)
+    (root / ".credentials.yaml").write_text("model: private", encoding="utf-8")
+    original = agent_models._read_local_file
+
+    def checked_read(path, **kwargs):
+        assert path == desktop / "cordis.patch.yml"
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(agent_models, "_read_local_file", checked_read)
+    if not is_windows():
+        (root / "cordis.patch.yml").symlink_to(root / ".credentials.yaml")
+    fallback = await discover_agent_models("deepseek_harness", AppSettings())
+    assert not fallback.source_available and fallback.current_model is None
+    (desktop / "cordis.patch.yml").write_text("model: deepseek-v4.1", encoding="utf-8")
+    models = await discover_agent_models("deepseek_harness", AppSettings())
+    assert models.source_available and models.current_model == "deepseek-v4.1"
+    assert {"deepseek-v4-pro", "deepseek-v4.1", "deepseek-r1"} <= {model.slug for model in models.models}
+
+
+def test_dsh_vendor_and_family():
+    from core.profiles import detect_model_vendor
+
+    default = detect_model_vendor(None, "deepseek_harness")
+    assert (default.vendor_id, default.matched_by) == ("deepseek", "agent_default")
+    pro = detect_model_vendor("deepseek-v4-pro", "deepseek_harness")
+    assert (pro.model_family, pro.capability_band, pro.model_track) == ("deepseek_reasoning", "balanced", "deepseek_v4_pro")
+    flash = detect_model_vendor("deepseek-flash", "deepseek_harness")
+    assert (flash.capability_band, flash.model_track) == ("fast", "deepseek_v4_1_flash")

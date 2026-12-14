@@ -598,9 +598,12 @@ async def test_vendor_test_code_with_python(loader, case_id):
     ("claude-sonnet-4-6", "anthropic", "claude_sonnet", "balanced"),
     ("claude-haiku-4-5", "anthropic", "claude_haiku", "fast"),
     ("gemini-4-carbon-xhigh", "google", "gemini_pro", "apex"),
-    ("gemini-4-neon-high", "google", "gemini_balanced", "flagship"),
-    ("gemini-4-hydrogen", "google", "gemini_flash", "fast"),
+    ("gemini-4-neon-high", "google", "gemini_balanced", "apex"),
+    ("gemini-4-hydrogen", "google", "gemini_flash", "balanced"),
     ("gemini-2.5-flash", "google", "gemini_flash", "fast"),
+    ("deepseek-v4-pro", "deepseek", "deepseek_reasoning", "balanced"),
+    ("deepseek-flash", "deepseek", "deepseek_coding", "fast"),
+    ("gpt-6.1-sol", "openai", "openai_flagship", "flagship"),
     ("Pro/deepseek-ai/DeepSeek-R1", "deepseek", "deepseek_reasoning", "flagship"),
     ("deepseek-chat", "deepseek", "deepseek_coding", "balanced"),
 ])
@@ -663,25 +666,33 @@ def test_all_11_dedicated_model_tracks_are_cumulative_offline_and_isolated(loade
         assert all(spec.type not in {"vision_captcha", "llm_judge"} for case in suite.cases for spec in case.validators)
         previous_ids = ids
     assert len(suites[1].cases[3].follow_up_turns) >= 1
-    if track.track_id == "gpt_6_3_astra":
+    if track.track_id in ("gpt_6_3_astra", "claude_fable_5_2"):
         assert len(suites[1].cases[3].follow_up_turns) == 2
     if track.capability_band in ("flagship", "apex"):
         assert all(case.id.startswith("ultra-") for case in suites[-1].cases[-2:])
 
 
-def test_openai_6_tier_model_tracks_have_distinct_standard_exams(loader):
+def test_openai_7_tier_model_tracks_have_distinct_standard_exams(loader):
     standard_sets = {
         track_id: [c.id for c in loader.get_model_track_suite(track_id, "standard").cases]
-        for track_id in ("gpt_5_6_luna", "gpt_6_1_luna", "gpt_6_1_terra", "gpt_6_2_sol", "gpt_6_2_astra", "gpt_6_3_astra")
+        for track_id in (
+            "gpt_5_6_luna", "gpt_6_1_luna", "gpt_6_1_terra", "gpt_6_1_sol",
+            "gpt_6_2_sol", "gpt_6_2_astra", "gpt_6_3_astra",
+        )
     }
-    assert len({tuple(ids) for ids in standard_sets.values()}) == 6
+    assert len({tuple(ids) for ids in standard_sets.values()}) == 7
     assert standard_sets["gpt_5_6_luna"][0] == "fast-seeded-invoice-json"
     assert standard_sets["gpt_6_1_luna"][0] == "fast-plus-seeded-tiered-invoice"
-    assert standard_sets["gpt_6_2_sol"][0] == "codex-seeded-ledger-audit"
-    assert standard_sets["gpt_6_2_astra"][0] == "apex-seeded-dependency-budget"
-    assert standard_sets["gpt_6_3_astra"] == [
+    assert standard_sets["gpt_6_1_terra"][0] == "apex-seeded-dependency-budget"
+    assert standard_sets["gpt_6_1_sol"][0] == "apex-seeded-dependency-budget"
+    assert standard_sets["gpt_6_2_sol"][0] == "flagship-seeded-retroactive-window"
+    assert standard_sets["gpt_6_2_astra"] == [
         "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
-        "apex-mvcc-snapshot-store", "apex-three-turn-transactional-lock-manager",
+        "apex-seeded-bitemporal-index", "apex-two-turn-compensating-workflow",
+    ]
+    assert standard_sets["gpt_6_3_astra"] == [
+        "sovereign-seeded-constrained-reconfiguration", "sovereign-seeded-branch-merge-replay",
+        "apex-seeded-optimal-migration-recovery", "apex-three-turn-transactional-lock-manager",
     ]
 
 
@@ -693,6 +704,8 @@ async def test_tier_cases_pass_with_reference_solutions(loader):
         "fast-plus-seeded-tiered-invoice", "fast-plus-rule-router", "fast-plus-two-turn-window-agg",
         "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store", "apex-two-turn-lock-escalation",
         "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger", "apex-three-turn-transactional-lock-manager",
+        "flagship-seeded-retroactive-window", "apex-seeded-bitemporal-index", "apex-two-turn-compensating-workflow",
+        "sovereign-seeded-constrained-reconfiguration", "sovereign-seeded-branch-merge-replay",
     }
     with pytest.raises(KeyError, match="tier_cases"):
         loader.get_suite("tier_cases")
@@ -1312,3 +1325,475 @@ async def test_migration_hardness(loader):
                 # Count exact solutions out of 15. Individual matching fields earn partial credit.
                 score, passed, _ = await evaluate_case_validators(case.validators, ctx)
                 assert not passed and score < 100, (seed, bug)
+
+
+@pytest.mark.asyncio
+async def test_new_aa_calibrated_cases_n1_to_n5_and_mutants(loader):
+    tier_cases = loader._load_tier_cases_map()
+
+    # N1: flagship-seeded-retroactive-window
+    prev_n1 = None
+    for seed in (0, 7, 42):
+        case, data = CaseTemplateEngine.materialize_case(tier_cases["flagship-seeded-retroactive-window"], seed)
+        assert "{{" not in case.prompt
+        payload = json.dumps({
+            "final_watermark": data["final_watermark"],
+            "checkpoint_sums": data["checkpoint_sums"],
+            "final_window_sums": data["final_window_sums"],
+            "dropped_late": data["dropped_late"],
+            "retracted_ids": data["retracted_ids"],
+        })
+        async with SandboxContext(case.fixtures) as sandbox:
+            ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, payload, "")
+            score, passed, res = await evaluate_case_validators(case.validators, ctx)
+            assert passed is True and score == 100.0, (seed, res)
+            if prev_n1 is not None and payload != prev_n1:
+                ctx.agent_message = prev_n1
+                assert (await evaluate_case_validators(case.validators, ctx))[1] is False
+            prev_n1 = payload
+
+    # N2: apex-seeded-bitemporal-index (reference + 3 mutants)
+    bitemporal_ref = '''
+class BitemporalStore:
+    def __init__(self):
+        self._tx = 0
+        self._versions = {}
+
+    def _coalesce(self, segs):
+        out = []
+        for a, b, v in sorted(segs):
+            if a >= b:
+                continue
+            if out and out[-1][1] == a and out[-1][2] == v:
+                out[-1] = (out[-1][0], b, v)
+            else:
+                out.append((a, b, v))
+        return out
+
+    def _latest(self, entity):
+        hist = self._versions.get(entity)
+        return list(hist[-1][1]) if hist else []
+
+    def _at(self, entity, as_of_tx):
+        if as_of_tx is not None and as_of_tx <= 0:
+            return []
+        hist = self._versions.get(entity, [])
+        if not hist:
+            return []
+        limit = self._tx if as_of_tx is None else as_of_tx
+        found = []
+        for tx, segs in hist:
+            if tx <= limit:
+                found = segs
+            else:
+                break
+        return found
+
+    def upsert(self, entity, v_start, v_end, value):
+        if v_start >= v_end:
+            raise ValueError("invalid range")
+        self._tx += 1
+        updated = []
+        for a, b, v in self._latest(entity):
+            if b <= v_start or a >= v_end:
+                updated.append((a, b, v))
+            else:
+                if a < v_start:
+                    updated.append((a, v_start, v))
+                if b > v_end:
+                    updated.append((v_end, b, v))
+        updated.append((v_start, v_end, value))
+        self._versions.setdefault(entity, []).append((self._tx, self._coalesce(updated)))
+        return self._tx
+
+    def delete(self, entity, v_start, v_end):
+        if v_start >= v_end:
+            raise ValueError("invalid range")
+        self._tx += 1
+        updated = []
+        for a, b, v in self._latest(entity):
+            if b <= v_start or a >= v_end:
+                updated.append((a, b, v))
+            else:
+                if a < v_start:
+                    updated.append((a, v_start, v))
+                if b > v_end:
+                    updated.append((v_end, b, v))
+        self._versions.setdefault(entity, []).append((self._tx, self._coalesce(updated)))
+        return self._tx
+
+    def get(self, entity, valid_at, as_of_tx=None):
+        for a, b, v in self._at(entity, as_of_tx):
+            if a <= valid_at < b:
+                return v
+        return None
+
+    def range_query(self, entity, q_start, q_end, as_of_tx=None):
+        if q_start >= q_end or (as_of_tx is not None and as_of_tx <= 0):
+            return []
+        clipped = []
+        for a, b, v in self._at(entity, as_of_tx):
+            lo, hi = max(a, q_start), min(b, q_end)
+            if lo < hi:
+                clipped.append((lo, hi, v))
+        return self._coalesce(clipped)
+
+    def history(self, entity, valid_at):
+        out = []
+        last = None
+        for tx, segs in self._versions.get(entity, []):
+            cur = None
+            for a, b, v in segs:
+                if a <= valid_at < b:
+                    cur = v
+                    break
+            if cur != last:
+                out.append((tx, cur))
+                last = cur
+        return out
+'''
+    case_n2, _ = CaseTemplateEngine.materialize_case(tier_cases["apex-seeded-bitemporal-index"], 42)
+    async with SandboxContext(case_n2.fixtures) as sandbox:
+        (sandbox.sandbox_dir / "bitemporal.py").write_text(bitemporal_ref, encoding="utf-8")
+        ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, "done", "")
+        score, passed, res = await evaluate_case_validators(case_n2.validators, ctx)
+        assert passed is True and score == 100.0, res
+        for mutant in (
+            bitemporal_ref.replace("a <= valid_at < b", "a <= valid_at <= b"),
+            bitemporal_ref.replace("if cur != last:", "if True:"),
+            bitemporal_ref.replace("if out and out[-1][1] == a and out[-1][2] == v:", "if False:"),
+            bitemporal_ref.replace("if b > v_end:", "if False:"),
+        ):
+            (sandbox.sandbox_dir / "bitemporal.py").write_text(mutant, encoding="utf-8")
+            _, ok, _ = await evaluate_case_validators(case_n2.validators, ctx)
+            assert ok is False
+
+    # N3: apex-two-turn-compensating-workflow (reference + 3 mutants)
+    workflow_ref = '''
+from copy import deepcopy
+
+class WorkflowError(Exception):
+    pass
+
+class WorkflowEngine:
+    def __init__(self):
+        self._steps = {}
+        self._runs = {}
+
+    def register(self, step_id, deps, action, compensate=None, resource=None):
+        if step_id in self._steps:
+            raise WorkflowError(f"duplicate {step_id}")
+        self._steps[step_id] = {
+            "deps": list(dict.fromkeys(deps)),
+            "action": action,
+            "compensate": compensate,
+            "resource": resource,
+        }
+
+    def _validate_and_order(self):
+        for sid, spec in self._steps.items():
+            for dep in spec["deps"]:
+                if dep not in self._steps:
+                    raise WorkflowError(f"missing dep {dep}")
+        remaining = set(self._steps)
+        order = []
+        while remaining:
+            ready = sorted(s for s in remaining if all(d not in remaining for d in self._steps[s]["deps"]))
+            if not ready:
+                raise WorkflowError("cycle detected")
+            pick = ready[0]
+            order.append(pick)
+            remaining.remove(pick)
+        ancestors = {}
+        for sid in order:
+            anc = set()
+            for dep in self._steps[sid]["deps"]:
+                anc.add(dep)
+                anc.update(ancestors[dep])
+            ancestors[sid] = anc
+        by_res = {}
+        for sid, spec in self._steps.items():
+            if spec["resource"] is not None:
+                by_res.setdefault(spec["resource"], []).append(sid)
+        for group in by_res.values():
+            for i, a in enumerate(group):
+                for b in group[i + 1:]:
+                    if a not in ancestors[b] and b not in ancestors[a]:
+                        raise WorkflowError("unordered shared resource")
+        return order
+
+    def _execute(self, run_id, order):
+        ctx = {}
+        results = {}
+        executed = []
+        succeeded = []
+        for sid in order:
+            executed.append(sid)
+            try:
+                val = self._steps[sid]["action"](ctx)
+            except Exception:
+                compensated = []
+                comp_errors = []
+                for done in reversed(succeeded):
+                    comp = self._steps[done]["compensate"]
+                    if comp is None:
+                        continue
+                    try:
+                        comp(ctx, results[done])
+                    except Exception:
+                        comp_errors.append(done)
+                    else:
+                        compensated.append(done)
+                outcome = {
+                    "status": "failed_compensation" if comp_errors else "compensated",
+                    "failed_step": sid,
+                    "order": executed,
+                    "results": results,
+                    "compensated": compensated,
+                    "compensation_errors": comp_errors,
+                }
+                self._runs[run_id] = deepcopy(outcome)
+                return deepcopy(outcome)
+            results[sid] = val
+            succeeded.append(sid)
+        outcome = {"status": "succeeded", "order": executed, "results": results, "compensated": []}
+        self._runs[run_id] = deepcopy(outcome)
+        return deepcopy(outcome)
+
+    def run(self, run_id):
+        if run_id in self._runs:
+            return deepcopy(self._runs[run_id])
+        order = self._validate_and_order()
+        return self._execute(run_id, order)
+
+    def retry(self, run_id):
+        if run_id not in self._runs:
+            raise WorkflowError("unknown run_id")
+        prev = self._runs[run_id]
+        if prev["status"] == "succeeded":
+            return deepcopy(prev)
+        if prev["status"] != "compensated":
+            raise WorkflowError("cannot retry failed compensation")
+        order = self._validate_and_order()
+        return self._execute(run_id, order)
+'''
+    case_n3 = tier_cases["apex-two-turn-compensating-workflow"]
+    async with SandboxContext(case_n3.fixtures) as sandbox:
+        (sandbox.sandbox_dir / "workflow_engine.py").write_text(workflow_ref, encoding="utf-8")
+        ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, '{"status":"ready"}', "")
+        score, passed, res = await evaluate_case_validators(case_n3.validators, ctx)
+        assert passed is True and score == 100.0, res
+        for mutant in (
+            workflow_ref.replace("for done in reversed(succeeded):", "for done in succeeded:"),
+            workflow_ref.replace("comp_errors.append(done)", "comp_errors.append(done); break"),
+            workflow_ref.replace('raise WorkflowError("unordered shared resource")', "pass"),
+        ):
+            (sandbox.sandbox_dir / "workflow_engine.py").write_text(mutant, encoding="utf-8")
+            _, ok, _ = await evaluate_case_validators(case_n3.validators, ctx)
+            assert ok is False
+
+    # N4: sovereign-seeded-constrained-reconfiguration
+    prev_n4 = None
+    for seed in (0, 5, 19):
+        case, data = CaseTemplateEngine.materialize_case(tier_cases["sovereign-seeded-constrained-reconfiguration"], seed)
+        assert "{{" not in case.prompt and data["step_count"] >= 5
+        payload = json.dumps({"total_cost": data["total_cost"], "step_count": data["step_count"], "moves": data["moves"]})
+        async with SandboxContext(case.fixtures) as sandbox:
+            ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, payload, "")
+            score, passed, res = await evaluate_case_validators(case.validators, ctx)
+            assert passed is True and score == 100.0, (seed, res)
+            if prev_n4 is not None and payload != prev_n4:
+                ctx.agent_message = prev_n4
+                assert (await evaluate_case_validators(case.validators, ctx))[1] is False
+            prev_n4 = payload
+
+    # N5: sovereign-seeded-branch-merge-replay (reference + 3 mutants)
+    branch_ref = '''
+class MergeConflictError(Exception):
+    pass
+
+_MISSING = object()
+
+class BranchStore:
+    def __init__(self, initial=None):
+        base = dict(initial) if initial is not None else {}
+        self._commits = {"root": {"parents": (), "state": base, "origin": "root"}}
+        self._branches = {"main": "root"}
+
+    def _resolve(self, ref):
+        if ref in self._branches:
+            return self._branches[ref]
+        if ref in self._commits:
+            return ref
+        raise KeyError(ref)
+
+    def _ancestors_with_depth(self, cid):
+        depths = {"root": 0}
+        # Compute max depth from root iteratively using topological ancestors of cid.
+        seen = {cid}
+        stack = [cid]
+        while stack:
+            cur = stack.pop()
+            for p in self._commits[cur]["parents"]:
+                if p not in seen:
+                    seen.add(p)
+                    stack.append(p)
+        rem = set(seen)
+        while rem:
+            for node in list(rem):
+                ps = self._commits[node]["parents"]
+                if all(p in depths for p in ps):
+                    depths[node] = 0 if not ps else max(depths[p] for p in ps) + 1
+                    rem.remove(node)
+        return seen, depths
+
+    def _three_way(self, base, target, source):
+        merged = {}
+        for k in set(base) | set(target) | set(source):
+            bv = base.get(k, _MISSING)
+            tv = target.get(k, _MISSING)
+            sv = source.get(k, _MISSING)
+            if tv == sv:
+                chosen = tv
+            elif tv == bv:
+                chosen = sv
+            elif sv == bv:
+                chosen = tv
+            else:
+                raise MergeConflictError(f"conflict on {k}")
+            if chosen is not _MISSING:
+                merged[k] = chosen
+        return merged
+
+    def branch(self, name, from_ref=None):
+        if name in self._branches:
+            raise ValueError("duplicate branch")
+        ref = "main" if from_ref is None else from_ref
+        try:
+            cid = self._resolve(ref)
+        except KeyError as exc:
+            raise ValueError("unknown ref") from exc
+        self._branches[name] = cid
+
+    def commit(self, branch, commit_id, ops):
+        if branch not in self._branches or commit_id in self._commits:
+            raise ValueError("invalid branch or commit_id")
+        tip = self._branches[branch]
+        state = dict(self._commits[tip]["state"])
+        for k, v in ops.items():
+            if v is None:
+                state.pop(k, None)
+            else:
+                state[k] = v
+        self._commits[commit_id] = {"parents": (tip,), "state": state, "origin": commit_id}
+        self._branches[branch] = commit_id
+        return commit_id
+
+    def revert(self, branch, commit_id, target_commit_id):
+        if branch not in self._branches or commit_id in self._commits:
+            raise ValueError("invalid branch or commit_id")
+        if target_commit_id == "root" or target_commit_id not in self._commits:
+            raise ValueError("invalid target")
+        tip = self._branches[branch]
+        anc, _ = self._ancestors_with_depth(tip)
+        if target_commit_id not in anc:
+            raise ValueError("not ancestor")
+        t_node = self._commits[target_commit_id]
+        p_state = self._commits[t_node["parents"][0]]["state"]
+        t_state = t_node["state"]
+        cur = dict(self._commits[tip]["state"])
+        for k in set(p_state) | set(t_state):
+            pv = p_state.get(k, _MISSING)
+            tv = t_state.get(k, _MISSING)
+            if pv == tv:
+                continue
+            if cur.get(k, _MISSING) != tv:
+                raise MergeConflictError(f"revert conflict on {k}")
+            if pv is _MISSING:
+                cur.pop(k, None)
+            else:
+                cur[k] = pv
+        self._commits[commit_id] = {"parents": (tip,), "state": cur, "origin": commit_id}
+        self._branches[branch] = commit_id
+        return commit_id
+
+    def merge(self, target_branch, source_branch, commit_id):
+        if target_branch not in self._branches or source_branch not in self._branches or commit_id in self._commits:
+            raise ValueError("invalid merge")
+        t_tip = self._branches[target_branch]
+        s_tip = self._branches[source_branch]
+        t_anc, depths = self._ancestors_with_depth(t_tip)
+        if s_tip in t_anc:
+            return t_tip
+        s_anc, _ = self._ancestors_with_depth(s_tip)
+        common = t_anc & s_anc
+        common_parents = set()
+        for c in common:
+            for p in self._commits[c]["parents"]:
+                if p in common:
+                    common_parents.add(p)
+        lcas = common - common_parents
+        lca = min(lcas, key=lambda c: (-depths[c], c))
+        merged = self._three_way(
+            self._commits[lca]["state"], self._commits[t_tip]["state"], self._commits[s_tip]["state"],
+        )
+        self._commits[commit_id] = {"parents": (t_tip, s_tip), "state": merged, "origin": commit_id}
+        self._branches[target_branch] = commit_id
+        return commit_id
+
+    def replay(self, target_branch, commit_ids, prefix):
+        if target_branch not in self._branches:
+            raise ValueError("unknown branch")
+        for cid in commit_ids:
+            if cid == "root" or cid not in self._commits:
+                raise ValueError(f"invalid commit {cid}")
+        orig_tip = self._branches[target_branch]
+        created = []
+        try:
+            anc, _ = self._ancestors_with_depth(orig_tip)
+            seen_origins = {self._commits[c]["origin"] for c in anc} | anc
+            idx = 0
+            for cid in commit_ids:
+                origin = self._commits[cid]["origin"]
+                if cid in seen_origins or origin in seen_origins:
+                    continue
+                idx += 1
+                new_id = f"{prefix}_{idx}"
+                if new_id in self._commits:
+                    raise ValueError("duplicate replay id")
+                cur_tip = self._branches[target_branch]
+                src = self._commits[cid]
+                merged = self._three_way(
+                    self._commits[src["parents"][0]]["state"],
+                    self._commits[cur_tip]["state"],
+                    src["state"],
+                )
+                self._commits[new_id] = {"parents": (cur_tip,), "state": merged, "origin": origin}
+                self._branches[target_branch] = new_id
+                created.append(new_id)
+                seen_origins.add(cid)
+                seen_origins.add(origin)
+            return created
+        except Exception:
+            for cid in created:
+                self._commits.pop(cid, None)
+            self._branches[target_branch] = orig_tip
+            raise
+
+    def snapshot(self, ref="main"):
+        return dict(self._commits[self._resolve(ref)]["state"])
+'''
+    case_n5, _ = CaseTemplateEngine.materialize_case(tier_cases["sovereign-seeded-branch-merge-replay"], 42)
+    async with SandboxContext(case_n5.fixtures) as sandbox:
+        (sandbox.sandbox_dir / "branch_store.py").write_text(branch_ref, encoding="utf-8")
+        ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, "done", "")
+        score, passed, res = await evaluate_case_validators(case_n5.validators, ctx)
+        assert passed is True and score == 100.0, res
+        for mutant in (
+            branch_ref.replace('"parents": (t_tip, s_tip)', '"parents": (t_tip,)'),
+            branch_ref.replace("if chosen is not _MISSING:", "if chosen is _MISSING and tv is not _MISSING:\n                chosen = tv\n            if chosen is not _MISSING:"),
+            branch_ref.replace("self._branches[target_branch] = orig_tip", "pass"),
+        ):
+            (sandbox.sandbox_dir / "branch_store.py").write_text(mutant, encoding="utf-8")
+            _, ok, _ = await evaluate_case_validators(case_n5.validators, ctx)
+            assert ok is False

@@ -53,7 +53,7 @@ class GatewayStatus(StrEnum):
     HTTP_ERROR = "http_error"
 
 
-AgentId = Literal["codex", "claude_code", "gemini_cli", "openai_api"]
+AgentId = Literal["codex", "claude_code", "gemini_cli", "deepseek_harness", "openai_api"]
 CapabilityBand = Literal["fast", "balanced", "flagship", "apex"]
 
 

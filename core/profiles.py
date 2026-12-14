@@ -23,7 +23,7 @@ MODEL_VENDORS: tuple[ModelVendorInfo, ...] = tuple(
         ("google", "Google · Gemini", "Gemini", "Gemini 与 Gemma 系列。",
          ["gemini-4-carbon-xhigh", "gemini-4-neon-high", "gemini-4-hydrogen", "gemini-2.5-flash"]),
         ("deepseek", "DeepSeek", "DeepSeek", "R1 推理系列与 V3 编程模型。",
-         ["deepseek-r1", "deepseek-reasoner", "deepseek-v3.2", "deepseek-chat"]),
+         ["deepseek-v4-pro", "deepseek-flash", "deepseek-r1", "deepseek-reasoner", "deepseek-v3.2", "deepseek-chat"]),
         ("qwen", "Qwen · 通义千问", "Qwen", "通义千问的编程、推理与通用系列。",
          ["qwen3-coder-plus", "qwen3-max", "qwq-32b", "qwen2.5-coder-32b"]),
         ("glm", "GLM · 智谱", "GLM", "智谱 GLM 与 ChatGLM 系列。",
@@ -50,15 +50,35 @@ MODEL_TRACK_SPECS: tuple[tuple[str, str, str, CapabilityBand, str], ...] = (
     ("gpt_6_3_astra", "GPT-6.3 Astra", "openai", "apex", "*gpt-6.3-astra*|*6.3-astra*|*6-3-astra*"),
     ("gpt_6_2_astra", "GPT-6.2 Astra", "openai", "apex", "*gpt-6.2-astra*|*6.2-astra*|*6-2-astra*"),
     ("gpt_6_2_sol", "GPT-6.2 Sol", "openai", "flagship", "*gpt-6.2-sol*|*6.2-sol*"),
+    ("gpt_6_1_sol", "GPT-6.1 Sol", "openai", "flagship", "*gpt-6.1-sol*|*6.1-sol*"),
     ("gpt_6_1_terra", "GPT-6.1 Terra", "openai", "balanced", "*gpt-6.1-terra*|*6.1-terra*"),
     ("gpt_6_1_luna", "GPT-6.1 Luna", "openai", "fast", "*gpt-6.1-luna*|*6.1-luna*"),
     ("gpt_5_6_luna", "GPT-5.6 Luna", "openai", "fast", "*gpt-5.6-luna*|*5.6-luna*"),
     ("claude_fable_5_2", "Claude Fable 5.2", "anthropic", "apex", "*fable*|*mythos*"),
     ("claude_opus_5_5", "Claude Opus", "anthropic", "flagship", "*claude-opus*|*opus*"),
+    ("gemini_4_neon", "Gemini 4 Neon", "google", "apex", "*gemini*neon*"),
     ("gemini_4_carbon", "Gemini 4 Carbon", "google", "apex", "*gemini*carbon*"),
-    ("gemini_4_neon", "Gemini 4 Neon", "google", "flagship", "*gemini*neon*"),
-    ("gemini_4_hydrogen", "Gemini 4 Hydrogen", "google", "fast", "*gemini*hydrogen*"),
+    ("gemini_4_hydrogen", "Gemini 4 Hydrogen", "google", "balanced", "*gemini*hydrogen*"),
+    ("deepseek_v4_pro", "DeepSeek V4 Pro", "deepseek", "balanced", "*deepseek*v4*pro*|*deepseek-v4-pro*"),
+    ("deepseek_v4_1_flash", "DeepSeek V4.1 Flash", "deepseek", "fast", "*deepseek*v4*flash*|*deepseek-flash*"),
 )
+# Internal 6-tier AA Intelligence Index v5.x calibration ladder (E=25-35 .. S=63-66+).
+TRACK_DIFFICULTY_LEVEL: dict[str, str] = {
+    "gpt_6_3_astra": "S",
+    "claude_fable_5_2": "S",
+    "gpt_6_2_astra": "A+",
+    "gemini_4_neon": "A+",
+    "gemini_4_carbon": "A-",
+    "claude_opus_5_5": "B+",
+    "gpt_6_2_sol": "B",
+    "gpt_6_1_sol": "B-",
+    "gemini_4_hydrogen": "C+",
+    "gpt_6_1_terra": "C",
+    "deepseek_v4_pro": "C",
+    "gpt_6_1_luna": "D",
+    "gpt_5_6_luna": "E",
+    "deepseek_v4_1_flash": "E",
+}
 MODEL_TRACKS: tuple[ModelTrackInfo, ...] = tuple(
     ModelTrackInfo(track_id=key, label=label, vendor_id=vendor_id, capability_band=band)
     for key, label, vendor_id, band, _ in MODEL_TRACK_SPECS
@@ -80,7 +100,7 @@ _MODEL_VENDOR_PATTERNS = (
     ("meta", "*llama*", "meta-llama/*"),
     ("openai", "gpt-*|chatgpt-*|*codex*|*astra*|*-sol|*-sol-*|*-terra|*-terra-*|*-luna|*-luna-*|o1|o1-*|o3|o3-*|o4|o4-*", "openai/*"),
 )
-_AGENT_DEFAULT_VENDORS = {"codex": "openai", "claude_code": "anthropic", "gemini_cli": "google"}
+_AGENT_DEFAULT_VENDORS = {"codex": "openai", "claude_code": "anthropic", "gemini_cli": "google", "deepseek_harness": "deepseek"}
 
 
 class ModelProfileSpec(BaseModel):
@@ -211,7 +231,7 @@ BUILTIN_MODEL_STANDARDS: tuple[tuple[str, ModelStandardRule], ...] = (
         ),
     ),
     *_family_standards(
-        "deepseek_reasoning", "DeepSeek 推理", "*deepseek*r1*|*deepseek*reasoner*|*deepseek*thinking*|*deepseek*speciale*",
+        "deepseek_reasoning", "DeepSeek 推理", "*deepseek*v4*pro*|*deepseek*r1*|*deepseek*reasoner*|*deepseek*thinking*|*deepseek*speciale*",
         "tokens_and_duration", 0.50, 1.60, (
             ("low", 78, 88, 85, 76, 0, 0, "standard"),
             ("medium", 82, 91, 89, 81, 160, 850, "deep"),
@@ -461,11 +481,13 @@ def _builtin_model_standard(model: str | None, effort: str) -> tuple[str, ModelS
     return family, rule
 
 
-_APEX_SLUG_PATTERNS = "*astra*|*fable*|*mythos*|*gemini*carbon*"
+_APEX_SLUG_PATTERNS = "*astra*|*fable*|*mythos*|*gemini*carbon*|*gemini*neon*"
 
 
 def resolve_model_capability_band(model: str | None, agent_id: AgentId | None = None) -> CapabilityBand:
     model = (model or "").strip()
+    if (track := resolve_model_track(model)) is not None:
+        return track.capability_band
     slug = _model_slug(model)
     base_slug = _GATEWAY_SUFFIX.sub("", slug)
     if _match_slug(slug, _APEX_SLUG_PATTERNS) or _match_slug(base_slug, _APEX_SLUG_PATTERNS):

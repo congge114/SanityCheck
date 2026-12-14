@@ -4,7 +4,8 @@
     const art = window.SanityPetArt;
     const agents = [
         { id: "codex", label: "Codex" }, { id: "claude_code", label: "Claude" },
-        { id: "gemini_cli", label: "Gemini" }, { id: "openai_api", label: "API" },
+        { id: "gemini_cli", label: "Gemini" }, { id: "deepseek_harness", label: "DeepSeek" },
+        { id: "openai_api", label: "API" },
     ];
     const tiers = [
         { id: "lite", label: "轻量", count: 2 }, { id: "standard", label: "标准", count: 4 },

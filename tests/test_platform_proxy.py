@@ -179,8 +179,10 @@ def test_augmented_macos_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     assert entries.count(str(system_bin)) == 1 and entries.index(str(system_bin)) < entries.index(str(package_bin))
     assert str(tmp_path / "missing") not in entries and "relative" not in entries
     assert str(tmp_path / ".claude/local") in entries and str(tmp_path / "Library/pnpm") in entries
+    assert str(tmp_path / ".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin") in entries
     assert str(tmp_path / ".mise/shims") in entries
     assert str(Path("/Applications/Antigravity.app/Contents/Resources/bin")) in entries
+    assert str(Path("/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin")) in entries
     assert entries[-3:] == list(map(str, reversed(bins)))
     assert env["PYTHONUTF8"] == "1"
 
@@ -204,7 +206,11 @@ def test_augmented_windows_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         str(tmp_path / ".claude/local"),
         str(local / "agy/bin"),
         str(local / "Programs/Antigravity/bin"), str(local / "Programs/Antigravity"), str(local / "Antigravity/bin"),
-        str(local / "pnpm"), str(app_data / "pnpm"), str(tmp_path / ".bun/bin"), str(tmp_path / ".cargo/bin"),
+        str(local / "Programs/DeepSeek Harness/resources/runtime/cli/bin"),
+        str(local / "pnpm"), str(app_data / "pnpm"),
+        str(tmp_path / ".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node"),
+        str(tmp_path / ".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm"),
+        str(tmp_path / ".bun/bin"), str(tmp_path / ".cargo/bin"),
         str(tmp_path / "scoop/shims"), str(local / "Microsoft/WinGet/Links"), str(nvm),
         str(programs / "nodejs"), str(local / "Programs/nodejs"),
     ]
@@ -237,6 +243,9 @@ def test_cli_override_accepts_quotes_directories_and_macos_bundles(
     gemini = tmp_path / "Gemini.app"
     agy = _fake_binary(gemini / "Contents/Helpers/agy")
     assert platform.find_cli_binary(("gemini", "agy"), str(gemini)) == agy
+    dsh_app = tmp_path / "DeepSeek Harness.app"
+    dsh = _fake_binary(dsh_app / "Contents/Resources/runtime/cli/bin/dsh")
+    assert platform.find_cli_binary(("dsh", "deepseek-harness"), str(dsh_app)) == dsh
 
 
 def test_antigravity_app_uses_companion_and_explicit_missing_file_does_not_fall_back(
