@@ -270,8 +270,8 @@ _APEX_ANCHORS = {
 }
 _MODEL_TRACK_SEQUENCES = {
     "gpt_6_3_astra": (
-        "apex-seeded-migration-planner", "apex-causal-patch-ledger",
-        "apex-mvcc-snapshot-store", "apex-two-turn-persistent-checkpoint",
+        "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
+        "apex-mvcc-snapshot-store", "apex-three-turn-transactional-lock-manager",
         "frontier-conflicting-spec-audit", "ultra-async-singleflight",
         "ultra-incremental-dag", "ultra-three-turn-query",
     ),

@@ -9,9 +9,9 @@
 - **项目定位**：跨平台（macOS Apple Silicon / Windows 11）AI 编程算力降智检测与 IP 纯净度自动化诊断桌面工具
 - **技术栈**：FastAPI + Alpine.js (3.14.9 离线) + Chart.js (4.4.9 离线) + SQLite WAL + Pydantic v2 + `pywebview` 原生桌面窗口
 - **分支与版本**：
-  - 主分支：`main`（最新 Tag：`v3.6.1`）
+  - 主分支：`main`（最新 Tag：`v3.6.2`）
 - **验证基线**：
-  - `pytest -q`：**885 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
+  - `pytest -q`：**887 passed, 3 skipped**（3 项 Windows 专属 NTFS/AppContainer 单测在 macOS 跳过）
   - `scripts/build_app.py --check`：**11/11 PASS**（含 `static/index.html`、`static/companion.html`、`static/pet-animator.js` 等全部本地离线脚本与 vendor SHA-384 校验；54 张 WebP 立绘全像素零 `#FF0000` 透明键冲突；`node --check` 全部 4 份 JS PASS）
   - 已构建本地产物：`dist/SanityCheck.app` 与 `dist/SanityCheck-macOS-arm64.zip`（含 T18 零闪点击穿透、60fps 弹性网格动画引擎、原生萌系螺旋眼与坐地瘫坐降智立绘、三角色性格专属待机互动、可配置走墙趴边与 Apple HIG 双层液态玻璃）
 - **本机 macOS 开发环境要点**：
@@ -61,6 +61,13 @@
 ---
 
 ## 3. 版本更新记录（Changelog）
+
+### `v3.6.2` — 2026-12-14（GPT-6.3 Astra 专属顶级题库反天花板全面升级与变异击杀验证）
+- **三波次全局最优迁移推演与拒绝采样门禁**（`probe/case_generator.py`、`suites/builtin/tier_cases.yaml`）：
+  - 以 `apex-seeded-optimal-migration-recovery`（`migration_plan_v2`）替换原贪心迁移题：10–12 模块打乱 ID/拓扑序、三波次预算结转 + 跨波次 zone 冷却 + 位掩码 DP 精确求解；拒绝采样强制满足传递依赖深度 ≥ 3、级联回滚 ≥ 3、贪心必次优且跨波次约束改变最优解，4 类常见错误算法精确通过率 0/15。
+- **Patch Ledger 状态机差分测试与三轮高耦合事务锁**（`suites/builtin/tier_cases.yaml`、`probe/suite_loader.py`、`tests/test_vendor_matrix.py`）：
+  - `apex-causal-patch-ledger` 明确区间内零长插入冲突语义，引入 25+ 条确定性随机轨迹状态机差分测试与非 LIFO 独立回滚断言（5 类变异 100% 击杀）。
+  - 以三轮高耦合 `apex-three-turn-transactional-lock-manager`（S/X+FIFO+锁升级+死锁环 → 嵌套保存点/降级/级联唤醒 → 确定性死锁牺牲者 `acquire_or_abort`）替换原 Checkpoint 模板题（4 类变异 100% 击杀）。
 
 ### `v3.6.1` — 2026-12-13（跨平台可靠性、并发锁安全、更新器防护与常驻功耗优化）
 - **配置与存储并发加固**（`core/config.py`、`core/storage.py`、`api/routes.py`）：

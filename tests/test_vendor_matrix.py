@@ -662,7 +662,9 @@ def test_all_11_dedicated_model_tracks_are_cumulative_offline_and_isolated(loade
         assert any(spec.type == "unit_test" for spec in suite.cases[1].validators)
         assert all(spec.type not in {"vision_captcha", "llm_judge"} for case in suite.cases for spec in case.validators)
         previous_ids = ids
-    assert len(suites[1].cases[3].follow_up_turns) == 1
+    assert len(suites[1].cases[3].follow_up_turns) >= 1
+    if track.track_id == "gpt_6_3_astra":
+        assert len(suites[1].cases[3].follow_up_turns) == 2
     if track.capability_band in ("flagship", "apex"):
         assert all(case.id.startswith("ultra-") for case in suites[-1].cases[-2:])
 
@@ -677,9 +679,10 @@ def test_openai_6_tier_model_tracks_have_distinct_standard_exams(loader):
     assert standard_sets["gpt_6_1_luna"][0] == "fast-plus-seeded-tiered-invoice"
     assert standard_sets["gpt_6_2_sol"][0] == "codex-seeded-ledger-audit"
     assert standard_sets["gpt_6_2_astra"][0] == "apex-seeded-dependency-budget"
-    assert standard_sets["gpt_6_3_astra"][0] == "apex-seeded-migration-planner"
-    assert standard_sets["gpt_6_3_astra"][1] == "apex-causal-patch-ledger"
-    assert standard_sets["gpt_6_3_astra"][3] == "apex-two-turn-persistent-checkpoint"
+    assert standard_sets["gpt_6_3_astra"] == [
+        "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger",
+        "apex-mvcc-snapshot-store", "apex-three-turn-transactional-lock-manager",
+    ]
 
 
 @pytest.mark.asyncio
@@ -689,7 +692,7 @@ async def test_tier_cases_pass_with_reference_solutions(loader):
         "fast-seeded-invoice-json", "fast-clean-csv-normalizer", "fast-two-turn-config-defaults",
         "fast-plus-seeded-tiered-invoice", "fast-plus-rule-router", "fast-plus-two-turn-window-agg",
         "apex-seeded-dependency-budget", "apex-mvcc-snapshot-store", "apex-two-turn-lock-escalation",
-        "apex-seeded-migration-planner", "apex-causal-patch-ledger", "apex-two-turn-persistent-checkpoint",
+        "apex-seeded-optimal-migration-recovery", "apex-causal-patch-ledger", "apex-three-turn-transactional-lock-manager",
     }
     with pytest.raises(KeyError, match="tier_cases"):
         loader.get_suite("tier_cases")
@@ -762,15 +765,9 @@ async def test_tier_cases_pass_with_reference_solutions(loader):
     # 3b. Seeded migration planner case (gpt-6.3-astra).
     previous = None
     for seed in (0, 42, 917):
-        case, variables = CaseTemplateEngine.materialize_case(tier_cases["apex-seeded-migration-planner"], seed)
+        case, variables = CaseTemplateEngine.materialize_case(tier_cases["apex-seeded-optimal-migration-recovery"], seed)
         assert "{{" not in case.prompt
-        payload = json.dumps({
-            "wave1_order": variables["wave1_order"],
-            "rolled_back": variables["rolled_back"],
-            "wave2_order": variables["wave2_order"],
-            "migrated_final": variables["migrated_final"],
-            "total_downtime": variables["total_downtime"],
-        })
+        payload = json.dumps(_migration_reference(variables))
         async with SandboxContext(case.fixtures) as sandbox:
             ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, payload, "")
             score, passed, results = await evaluate_case_validators(case.validators, ctx)
@@ -1007,163 +1004,8 @@ async def test_tier_cases_pass_with_reference_solutions(loader):
             "        for res in touched:\n"
             "            self._wake(res)\n"
         )),
-        "apex-causal-patch-ledger": ("patch_engine.py", "", (
-            "class PatchConflictError(Exception):\n"
-            "    pass\n"
-            "class PatchLedger:\n"
-            "    def __init__(self, initial_files=None):\n"
-            "        self._files = {k: list(v) for k, v in (initial_files or {}).items()}\n"
-            "        self._seen = set()\n"
-            "        self._history = []\n"
-            "    def apply_patch(self, patch_id, ops):\n"
-            "        if patch_id in self._seen:\n"
-            "            raise PatchConflictError(patch_id)\n"
-            "        by_path = {}\n"
-            "        for op in ops:\n"
-            "            if not op:\n"
-            "                raise PatchConflictError('empty op')\n"
-            "            kind, path = op[0], op[1]\n"
-            "            by_path.setdefault(path, []).append(op)\n"
-            "        next_files = {k: list(v) for k, v in self._files.items()}\n"
-            "        before_map = {}\n"
-            "        for path, path_ops in by_path.items():\n"
-            "            existed = path in self._files\n"
-            "            before_map[path] = list(self._files[path]) if existed else None\n"
-            "            kinds = {item[0] for item in path_ops}\n"
-            "            if kinds == {'create'}:\n"
-            "                if existed or len(path_ops) != 1:\n"
-            "                    raise PatchConflictError(path)\n"
-            "                next_files[path] = list(path_ops[0][2])\n"
-            "            elif kinds == {'delete'}:\n"
-            "                if not existed or len(path_ops) != 1:\n"
-            "                    raise PatchConflictError(path)\n"
-            "                del next_files[path]\n"
-            "            elif kinds == {'replace'}:\n"
-            "                if not existed:\n"
-            "                    raise PatchConflictError(path)\n"
-            "                lines = list(self._files[path])\n"
-            "                spans = []\n"
-            "                for _, _, start, end, new_lines in path_ops:\n"
-            "                    if not (0 <= start <= end <= len(lines)):\n"
-            "                        raise PatchConflictError(path)\n"
-            "                    spans.append((start, end, list(new_lines)))\n"
-            "                spans.sort(key=lambda item: (item[0], item[1]))\n"
-            "                for idx in range(len(spans) - 1):\n"
-            "                    s1, e1, _ = spans[idx]\n"
-            "                    s2, e2, _ = spans[idx + 1]\n"
-            "                    if max(s1, s2) < min(e1, e2) or (s1 == e1 == s2 == e2):\n"
-            "                        raise PatchConflictError(path)\n"
-            "                for start, end, new_lines in reversed(spans):\n"
-            "                    lines[start:end] = new_lines\n"
-            "                next_files[path] = lines\n"
-            "            else:\n"
-            "                raise PatchConflictError(path)\n"
-            "        self._files = next_files\n"
-            "        self._seen.add(patch_id)\n"
-            "        self._history.append({'id': patch_id, 'before': before_map, 'active': True})\n"
-            "    def revert_patch(self, patch_id):\n"
-            "        target_idx = None\n"
-            "        for idx, entry in enumerate(self._history):\n"
-            "            if entry['id'] == patch_id and entry['active']:\n"
-            "                target_idx = idx\n"
-            "                break\n"
-            "        if target_idx is None:\n"
-            "            raise KeyError(patch_id)\n"
-            "        touched = set(self._history[target_idx]['before'])\n"
-            "        for later in self._history[target_idx + 1:]:\n"
-            "            if later['active'] and touched.intersection(later['before']):\n"
-            "                raise PatchConflictError(patch_id)\n"
-            "        for path, old in self._history[target_idx]['before'].items():\n"
-            "            if old is None:\n"
-            "                self._files.pop(path, None)\n"
-            "            else:\n"
-            "                self._files[path] = list(old)\n"
-            "        self._history[target_idx]['active'] = False\n"
-            "    def snapshot(self):\n"
-            "        return {k: list(v) for k, v in self._files.items()}\n"
-        )),
-        "apex-two-turn-persistent-checkpoint": ("checkpoint_runner.py", '{"status":"ready"}', (
-            "class StepFailedError(Exception):\n"
-            "    pass\n"
-            "class CheckpointRunner:\n"
-            "    def __init__(self, steps):\n"
-            "        self._steps = {}\n"
-            "        self._children = {step_id: [] for step_id in steps}\n"
-            "        indeg = {step_id: 0 for step_id in steps}\n"
-            "        for step_id, spec in steps.items():\n"
-            "            deps = list(spec.get('deps', []))\n"
-            "            retries = int(spec.get('retries', 0))\n"
-            "            fn = spec['fn']\n"
-            "            self._steps[step_id] = {'deps': deps, 'fn': fn, 'retries': retries}\n"
-            "            for dep in deps:\n"
-            "                if dep not in steps:\n"
-            "                    raise ValueError(dep)\n"
-            "                self._children[dep].append(step_id)\n"
-            "                indeg[step_id] += 1\n"
-            "        ready = sorted(k for k, v in indeg.items() if v == 0)\n"
-            "        visited = 0\n"
-            "        while ready:\n"
-            "            node = ready.pop(0)\n"
-            "            visited += 1\n"
-            "            for nxt in self._children[node]:\n"
-            "                indeg[nxt] -= 1\n"
-            "                if indeg[nxt] == 0:\n"
-            "                    ready.append(nxt)\n"
-            "            ready.sort()\n"
-            "        if visited != len(steps):\n"
-            "            raise ValueError('cycle')\n"
-            "        self._cache = {}\n"
-            "    def run(self, target=None):\n"
-            "        if target is None:\n"
-            "            scope = set(self._steps)\n"
-            "        else:\n"
-            "            if target not in self._steps:\n"
-            "                raise KeyError(target)\n"
-            "            scope = set()\n"
-            "            stack = [target]\n"
-            "            while stack:\n"
-            "                cur = stack.pop()\n"
-            "                if cur not in scope:\n"
-            "                    scope.add(cur)\n"
-            "                    stack.extend(self._steps[cur]['deps'])\n"
-            "        indeg = {k: sum(1 for d in self._steps[k]['deps'] if d in scope) for k in scope}\n"
-            "        ready = sorted(k for k, v in indeg.items() if v == 0)\n"
-            "        while ready:\n"
-            "            step_id = ready.pop(0)\n"
-            "            if step_id not in self._cache:\n"
-            "                spec = self._steps[step_id]\n"
-            "                dep_results = {d: self._cache[d] for d in spec['deps']}\n"
-            "                ok = False\n"
-            "                for _ in range(1 + spec['retries']):\n"
-            "                    try:\n"
-            "                        self._cache[step_id] = spec['fn'](dep_results)\n"
-            "                        ok = True\n"
-            "                        break\n"
-            "                    except Exception:\n"
-            "                        continue\n"
-            "                if not ok:\n"
-            "                    raise StepFailedError(step_id)\n"
-            "            for nxt in self._children[step_id]:\n"
-            "                if nxt in scope:\n"
-            "                    indeg[nxt] -= 1\n"
-            "                    if indeg[nxt] == 0:\n"
-            "                        ready.append(nxt)\n"
-            "            ready.sort()\n"
-            "        return {k: self._cache[k] for k in scope}\n"
-            "    def completed(self):\n"
-            "        return sorted(self._cache)\n"
-            "    def invalidate(self, step_id):\n"
-            "        if step_id not in self._steps:\n"
-            "            raise KeyError(step_id)\n"
-            "        stack = [step_id]\n"
-            "        seen = set()\n"
-            "        while stack:\n"
-            "            cur = stack.pop()\n"
-            "            if cur not in seen:\n"
-            "                seen.add(cur)\n"
-            "                self._cache.pop(cur, None)\n"
-            "                stack.extend(self._children[cur])\n"
-        )),
+        "apex-causal-patch-ledger": ("patch_engine.py", "", _PATCH_SOURCE),
+        "apex-three-turn-transactional-lock-manager": ("tx_lock_mgr.py", '{"status":"ready"}', _LOCK_SOURCE),
     }
     for case_id, (filename, message, source) in tier_references.items():
         case = tier_cases[case_id]
@@ -1172,3 +1014,301 @@ async def test_tier_cases_pass_with_reference_solutions(loader):
             ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, message, "")
             score, passed, results = await evaluate_case_validators(case.validators, ctx)
             assert passed is True and score == 100.0, (case_id, score, results)
+
+
+_PATCH_SOURCE = """class PatchConflictError(Exception):
+    pass
+class PatchLedger:
+    def __init__(self, initial_files=None):
+        self._files = {k: list(v) for k, v in (initial_files or {}).items()}
+        self._seen = set()
+        self._history = []
+    def apply_patch(self, patch_id, ops):
+        if patch_id in self._seen:
+            raise PatchConflictError(patch_id)
+        by_path = {}
+        for op in ops:
+            if not op:
+                raise PatchConflictError('empty op')
+            kind, path = op[0], op[1]
+            by_path.setdefault(path, []).append(op)
+        next_files = {k: list(v) for k, v in self._files.items()}
+        before_map = {}
+        for path, path_ops in by_path.items():
+            existed = path in self._files
+            before_map[path] = list(self._files[path]) if existed else None
+            kinds = {item[0] for item in path_ops}
+            if kinds == {'create'}:
+                if existed or len(path_ops) != 1:
+                    raise PatchConflictError(path)
+                next_files[path] = list(path_ops[0][2])
+            elif kinds == {'delete'}:
+                if not existed or len(path_ops) != 1:
+                    raise PatchConflictError(path)
+                del next_files[path]
+            elif kinds == {'replace'}:
+                if not existed:
+                    raise PatchConflictError(path)
+                lines = list(self._files[path])
+                spans = []
+                for _, _, start, end, new_lines in path_ops:
+                    if not (0 <= start <= end <= len(lines)):
+                        raise PatchConflictError(path)
+                    spans.append((start, end, list(new_lines)))
+                spans.sort(key=lambda item: (item[0], item[1]))
+                for idx in range(len(spans) - 1):
+                    s1, e1, _ = spans[idx]
+                    s2, e2, _ = spans[idx + 1]
+                    if s2 < e1 or (s1 == e1 == s2 == e2):
+                        raise PatchConflictError(path)
+                for start, end, new_lines in reversed(spans):
+                    lines[start:end] = new_lines
+                next_files[path] = lines
+            else:
+                raise PatchConflictError(path)
+        self._files = next_files
+        self._seen.add(patch_id)
+        self._history.append({'id': patch_id, 'before': before_map, 'active': True})
+    def revert_patch(self, patch_id):
+        target_idx = None
+        for idx, entry in enumerate(self._history):
+            if entry['id'] == patch_id and entry['active']:
+                target_idx = idx
+                break
+        if target_idx is None:
+            raise KeyError(patch_id)
+        touched = set(self._history[target_idx]['before'])
+        for later in self._history[target_idx + 1:]:
+            if later['active'] and touched.intersection(later['before']):
+                raise PatchConflictError(patch_id)
+        for path, old in self._history[target_idx]['before'].items():
+            if old is None:
+                self._files.pop(path, None)
+            else:
+                self._files[path] = list(old)
+        self._history[target_idx]['active'] = False
+    def snapshot(self):
+        return {k: list(v) for k, v in self._files.items()}
+"""
+
+_LOCK_SOURCE = """from collections import defaultdict
+
+class DeadlockError(Exception):
+    pass
+
+def reachable(graph, start):
+    seen, todo = set(), [start]
+    while todo:
+        node = todo.pop()
+        if node not in seen:
+            seen.add(node)
+            todo.extend(graph[node])
+    return seen
+
+class LockManager:
+    def __init__(self):
+        self.h = defaultdict(dict)
+        self.q = defaultdict(list)
+        self.points = defaultdict(dict)
+
+    def holders(self, r):
+        return self.h[r].copy()
+
+    def waiters(self, r):
+        return self.q[r].copy()
+
+    def blockers(self, t, r, mode):
+        return {u for u, m in self.h[r].items() if u != t and 'X' in (m, mode)}
+
+    def wake(self):
+        for r, queue in self.q.items():
+            while queue:
+                t, mode = queue[0]
+                if self.blockers(t, r, mode):
+                    break
+                queue.pop(0)
+                self.h[r][t] = mode
+
+    def request(self, tx, res, mode, abort):
+        if self.h[res].get(tx) in (mode, 'X'):
+            return True, None
+        if (tx, mode) in self.q[res]:
+            return False, None
+        self.q[res].append((tx, mode))
+        graph, reverse = defaultdict(set), defaultdict(set)
+        for r, queue in self.q.items():
+            earlier = set()
+            for t, m in queue:
+                graph[t].update(self.blockers(t, r, m) | earlier)
+                earlier.add(t)
+        for t, edges in graph.items():
+            for u in edges:
+                reverse[u].add(t)
+        cycle = reachable(graph, tx) & reachable(reverse, tx)
+        victim = None
+        if len(cycle) > 1:
+            if not abort:
+                self.q[res].pop()
+                raise DeadlockError()
+            victim = max(cycle)
+            self.release_all(victim)
+        self.wake()
+        return self.h[res].get(tx) == mode, victim
+
+    def acquire(self, tx, res, mode):
+        return self.request(tx, res, mode, False)[0]
+
+    def acquire_or_abort(self, tx, res, mode):
+        granted, victim = self.request(tx, res, mode, True)
+        return dict(granted=granted, aborted=victim)
+
+    def restore(self, tx, saved):
+        for q in self.q.values():
+            q[:] = [item for item in q if item[0] != tx]
+        for r, holders in self.h.items():
+            if r in saved:
+                holders[tx] = saved[r]
+            else:
+                holders.pop(tx, None)
+        self.wake()
+
+    def release_all(self, tx):
+        self.points.pop(tx, None)
+        self.restore(tx, {})
+
+    def savepoint(self, tx, name):
+        self.points[tx].pop(name, None)
+        self.points[tx][name] = {r: h[tx] for r, h in self.h.items() if tx in h}
+
+    def rollback_to(self, tx, name):
+        points = self.points[tx]
+        saved = points[name]
+        while next(reversed(points)) != name:
+            points.popitem()
+        self.restore(tx, saved)
+"""
+
+
+@pytest.mark.asyncio
+async def test_apex_mutation_kills(loader):
+    cases = loader._load_tier_cases_map()
+    for cid, file, msg, source, mutations in [
+        ("apex-causal-patch-ledger", "patch_engine.py", "", _PATCH_SOURCE, [
+            ("if later['active'] and touched.intersection(later['before']):", "if later['active']:"),
+            ("by_path = {}", "self._seen.add(patch_id)\n        by_path = {}"),
+            ("s2 < e1", "max(s1, s2) < min(e1, e2)"),
+            ("return {k: list(v) for k, v in self._files.items()}", "return self._files.copy()"),
+            ("next_files = {k: list(v) for k, v in self._files.items()}", "next_files = self._files"),
+        ]),
+        ("apex-three-turn-transactional-lock-manager", "tx_lock_mgr.py", '{"status":"ready"}', _LOCK_SOURCE, [
+            (" | earlier", ""),
+            ("self.q[res].pop()", "pass"),
+            ("holders[tx] = saved[r]", "holders.setdefault(tx, saved[r])"),
+            ("max(cycle)", "min(cycle)"),
+        ]),
+    ]:
+        case = cases[cid]
+        for old, new in mutations:
+            assert source.count(old) == 1
+            mutant = source.replace(old, new)
+            compile(mutant, file, "exec")
+            async with SandboxContext(case.fixtures) as sandbox:
+                (sandbox.sandbox_dir / file).write_text(mutant, encoding="utf-8")
+                ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, msg, "")
+                unit = [spec for spec in case.validators if spec.type == "unit_test"]
+                assert not (await evaluate_case_validators(unit, ctx))[1], old
+
+
+def _migration_reference(data, bug=None):
+    from itertools import combinations
+
+    mods = data["mig_modules"]
+    b1, b2, b3 = data["mig_budgets"]
+    cap = data["mig_cap"] if bug != "ignore" else 0
+    target = data["mig_incident"][1]
+    direct = {n: set(m["requires"]) for n, m in mods.items()}
+    deps = {n: parents.copy() for n, parents in direct.items()}
+    for _ in mods:
+        for parents in deps.values():
+            parents.update(*(direct[p] for p in parents))
+
+    def total(group, key):
+        return sum(mods[n][key] for n in group)
+
+    def zones(group):
+        return {mods[n]["zone"] for n in group}
+
+    def local(group):
+        return len(zones(group)) == len(group) and not any(
+            group.intersection(mods[n]["blocks"]) for n in group
+        )
+
+    groups = [set(g) for size in range(len(mods)+1) for g in combinations(sorted(mods), size)
+              if local(set(g)) and total(g, "downtime") <= max(b1, b2, b3) + cap]
+
+    def waves(budget, done, last, frozen):
+        cold = zones(last) if bug != "ignore" else set()
+
+        def fits(g):
+            return not (g & (done | frozen) or zones(g) & cold) and total(g, "downtime") <= budget
+
+        if bug in ("greedy", "bundle"):
+            chosen = set()
+            for n in sorted(mods, key=lambda n: (-mods[n]["value"], n)):
+                bundle = direct[n] if bug == "bundle" else deps[n]
+                candidate = chosen | ((bundle | {n}) - done)
+                if local(candidate) and fits(candidate):
+                    chosen = candidate
+            yield chosen
+        else:
+            for g in groups:
+                if fits(g) and all(direct[n] <= done | g for n in g):
+                    yield g
+
+    def carry(budget, group):
+        return min(cap, budget - total(group, "downtime"))
+
+    pairs = ((a, b) for a in waves(b1, set(), set(), set())
+             for b in waves(b2 + carry(b1, a), a, a, set()))
+    a, b = min(pairs, key=lambda pair: (
+        -total(pair[0] | pair[1], "value"), total(pair[0] | pair[1], "downtime"),
+        sorted(pair[0]), sorted(pair[1])))
+    parents = direct if bug == "rollback" else deps
+    rolled = {n for n in a | b if n == target or target in parents[n]}
+    remaining = (a | b) - rolled
+    c = min(waves(b3 + carry(b2 + carry(b1, a), b), remaining, b, rolled),
+            key=lambda g: (-total(g, "value"), total(g, "downtime"), sorted(g)))
+    return dict(wave1=sorted(a), wave2=sorted(b), rolled_back=sorted(rolled), wave3=sorted(c),
+                final_value=total(remaining | c, "value"), final_downtime=total(remaining | c, "downtime"))
+
+
+@pytest.mark.asyncio
+async def test_migration_hardness(loader):
+    template = loader._load_tier_cases_map()["apex-seeded-optimal-migration-recovery"]
+    for seed in range(15):
+        case, data = CaseTemplateEngine.materialize_case(template, seed)
+        mods = data["mig_modules"]
+        assert 10 <= len(mods) <= 12
+        assert any(p > n for n in mods for p in mods[n]["requires"])
+        level = set(mods)
+        for _ in range(3):
+            level = {p for n in level for p in mods[n]["requires"]}
+        assert level
+        expected = _migration_reference(data)
+        assert all(data[k] == v for k, v in expected.items())
+        assert len(expected["rolled_back"]) >= 3
+
+        def phase_value(answer):
+            return sum(mods[n]["value"] for n in answer["wave1"] + answer["wave2"])
+
+        async with SandboxContext(case.fixtures) as sandbox:
+            for bug in ("greedy", "bundle", "rollback", "ignore"):
+                wrong = _migration_reference(data, bug)
+                if bug == "greedy":
+                    assert phase_value(wrong) < phase_value(expected)
+                if bug == "ignore":
+                    assert (wrong["wave1"], wrong["wave2"]) != (expected["wave1"], expected["wave2"])
+                ctx = ValidationContext(sandbox.sandbox_dir, sandbox.initial_hashes, json.dumps(wrong), "")
+                # Count exact solutions out of 15. Individual matching fields earn partial credit.
+                score, passed, _ = await evaluate_case_validators(case.validators, ctx)
+                assert not passed and score < 100, (seed, bug)

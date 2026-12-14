@@ -247,77 +247,114 @@ def _dependency_budget(rng: random.Random, params: dict[str, Any]) -> dict[str, 
     }
 
 
-def _migration_plan(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
+def _migration_optimum(modules, budgets, cap, target):
+    # Bit positions follow the DAG, while comparisons use public IDs.
+    names = list(modules)
+    bits = {name: 1 << i for i, name in enumerate(names)}
+    closure = {}
+    states = {0: (0, 0, 0, 0, 0, ())}
+    for name, mod in modules.items():
+        deps = 0
+        for parent in mod["requires"]:
+            deps |= bits[parent] | closure[parent]
+        closure[name] = deps
+        zone = 1 << int(mod["zone"][1:])
+        conflicts = sum(bits[x] for x in mod["blocks"])
+        for mask, (cost, value, zones, blocked, needed, ids) in list(states.items()):
+            total = cost + mod["downtime"]
+            if total > max(budgets) + cap or zones & zone or mask & conflicts or blocked & bits[name]:
+                continue
+            states[mask | bits[name]] = (
+                total, value + mod["value"], zones | zone, blocked | conflicts,
+                needed | deps, tuple(sorted((*ids, name))),
+            )
+
+    def choices(done, previous, budget, frozen=0, cooldown=True):
+        for mask, (cost, value, zones, _, needed, ids) in states.items():
+            if cost > budget or mask & (done | frozen) or needed & ~(done | mask):
+                continue
+            if cooldown and zones & states[previous][2]:
+                continue
+            yield mask
+
+    def phase_a(cross):
+        best = None
+        for a in choices(0, 0, budgets[0]):
+            ca, va, *_, ia = states[a]
+            carry = min(cap, budgets[0] - ca) if cross else 0
+            for b in choices(a, a, budgets[1] + carry, cooldown=cross):
+                cb, vb, *_, ib = states[b]
+                key = (-va - vb, ca + cb, ia, ib, a, b)
+                if best is None or key < best:
+                    best = key
+        return best
+
+    optimum = phase_a(True)
+    _, _, first, second, a, b = optimum
+    rolled = (a | b) & sum(bits[n] for n in names if n == target or closure[n] & bits[target])
+    if rolled.bit_count() < 3 or phase_a(False)[:2] == optimum[:2]:
+        return None
+
+    # Reject even value-greedy ties on the primary objective.
+    order = sorted(names, key=lambda n: (-modules[n]["value"], n))
+    done = prev = carry = score = 0
+    for budget in budgets[:2]:
+        valid = set(choices(done, prev, budget + carry))
+        prev = 0
+        for n in order:
+            candidate = prev | ((bits[n] | closure[n]) & ~done)
+            if candidate in valid:
+                prev = candidate
+        done |= prev
+        carry = min(cap, budget + carry - states[prev][0])
+        score += states[prev][1]
+    if score >= -optimum[0]:
+        return None
+
+    survivors = (a | b) ^ rolled
+    carry = min(cap, budgets[0] - states[a][0])
+    available = budgets[2] + min(cap, budgets[1] + carry - states[b][0])
+    c = min(choices(survivors, b, available, rolled),
+            key=lambda m: (-states[m][1], states[m][0], states[m][-1]))
+    final = [modules[n] for n in names if bits[n] & (survivors | c)]
+    return {
+        "wave1": list(first), "wave2": list(second),
+        "rolled_back": sorted(n for n in names if bits[n] & rolled),
+        "wave3": list(states[c][-1]),
+        "final_value": sum(m["value"] for m in final),
+        "final_downtime": sum(m["downtime"] for m in final),
+    }
+
+
+def _optimal_migration_recovery(rng: random.Random, params: dict[str, Any]) -> dict[str, Any]:
     if params:
         raise ValueError("Unknown generator parameter")
-    names = [f"M{index}" for index in range(1, 8)]
-    modules = {
-        name: {
-            "downtime": rng.randint(2, 6),
-            "impact": rng.randint(1, 9),
-            "zone": f"Z{rng.randint(1, 4)}",
-            "requires": sorted(rng.sample(names[:index], rng.randint(0, min(index, 2)))),
-            "blocks": sorted(rng.sample(names[:index], rng.randint(0, min(index, 1)))),
-        }
-        for index, name in enumerate(names)
-    }
-    wave1_budget = rng.randint(10, 16)
-    wave2_budget = rng.randint(10, 16)
-    dependencies: dict[str, set[str]] = {}
-    for name, module in modules.items():
-        required = set(module["requires"])
-        dependencies[name] = required.union(*(dependencies[dep] for dep in required))
-
-    migrated: set[str] = set()
-    frozen: set[str] = set()
-
-    def run_wave(budget: int) -> list[str]:
-        remaining = budget
-        selected: set[str] = set()
-        order: list[str] = []
-        for name in sorted(names, key=lambda item: (-modules[item]["impact"], item)):
-            if name in migrated or name in selected or name in frozen:
-                continue
-            bundle = (dependencies[name] | {name}) - migrated - selected
-            if bundle & frozen:
-                continue
-            cost = sum(modules[item]["downtime"] for item in bundle)
-            if cost > remaining:
-                continue
-            combined = selected | bundle
-            if len({modules[item]["zone"] for item in combined}) != len(combined):
-                continue
-            if any(combined.intersection(modules[item]["blocks"]) for item in combined):
-                continue
-            selected.update(bundle)
-            order.extend(sorted(bundle))  # Earlier IDs always precede their dependents.
-            remaining -= cost
-        migrated.update(selected)
-        return order
-
-    wave1_order = run_wave(wave1_budget)
-    rollback_target = rng.choice(sorted(migrated) or names)
-    rolled_back = {
-        name for name in migrated
-        if name == rollback_target or rollback_target in dependencies[name]
-    }
-    migrated.difference_update(rolled_back)
-    frozen.add(rollback_target)
-    frozen.update(rolled_back)
-    wave2_order = run_wave(wave2_budget)
-    migrated_final = sorted(migrated)
-    total_downtime = sum(modules[name]["downtime"] for name in migrated_final)
-    return {
-        "mig_wave1_budget": wave1_budget,
-        "mig_wave2_budget": wave2_budget,
-        "mig_modules": modules,
-        "mig_incident": ["rollback_freeze", rollback_target],
-        "wave1_order": wave1_order,
-        "rolled_back": sorted(rolled_back),
-        "wave2_order": wave2_order,
-        "migrated_final": migrated_final,
-        "total_downtime": total_downtime,
-    }
+    while True:
+        names = [f"M{i:02}" for i in range(10)]
+        rng.shuffle(names)
+        if names[:4] == sorted(names[:4]):
+            continue
+        zones = rng.sample(range(7), 4)
+        modules = {}
+        for i, name in enumerate(names):
+            # A four-node spine makes the highest-value direct bundle deceptively cheap.
+            modules[name] = {
+                "value": 35 if i == 3 else rng.randint(7, 18),
+                "downtime": 2 if i < 4 else rng.randint(2, 5),
+                "zone": f"Z{zones[i] if i < 4 else rng.randrange(7)}",
+                "requires": names[i-1:i] if 0 < i < 4 else (
+                    [rng.choice(names[:i])] if i >= 7 and rng.random() < .55 else []),
+                "blocks": [rng.choice(names[:i])] if i >= 4 and rng.random() < .6 else [],
+            }
+        budgets = [rng.randint(5, 7), rng.randint(5, 8), rng.randint(4, 7)]
+        cap = rng.randint(1, 3)
+        target = rng.choice(names[:2])
+        answer = _migration_optimum(modules, budgets, cap, target)
+        if answer and answer["wave3"] and any(m["blocks"] for m in modules.values()):
+            return {
+                "mig_modules": dict(sorted(modules.items())), "mig_budgets": budgets,
+                "mig_cap": cap, "mig_incident": ["rollback_freeze", target], **answer,
+            }
 
 
 GENERATOR_REGISTRY: dict[str, Callable[[random.Random, dict[str, Any]], dict[str, Any]]] = {
@@ -327,7 +364,7 @@ GENERATOR_REGISTRY: dict[str, Callable[[random.Random, dict[str, Any]], dict[str
     "invoice_calc_v1": _invoice_calc,
     "tiered_invoice_v1": _tiered_invoice,
     "dependency_budget_v1": _dependency_budget,
-    "migration_plan_v1": _migration_plan,
+    "migration_plan_v2": _optimal_migration_recovery,
 }
 
 

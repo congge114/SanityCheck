@@ -520,24 +520,25 @@ cases:
           json_schema:
             const: {status: ready}
 
-  - id: apex-seeded-migration-planner
-    title: 多波次服务迁移与故障冻结推演
+  - id: apex-seeded-optimal-migration-recovery
+    title: 三波次最优迁移与级联回滚
     category: reasoning
     sandbox_mode: read-only
     timeout_sec: 120
-    generator: {kind: migration_plan_v1}
+    generator: {kind: migration_plan_v2}
     prompt: |
-      第一波次停机预算：{{mig_wave1_budget}}，第二波次停机预算：{{mig_wave2_budget}}（波次间剩余预算不结转）。
-      模块配置：{{mig_modules}}。两波次之间发生的事件：{{mig_incident}}。
-      每波次按 impact 降序、模块 ID 升序遍历一遍，跳过已迁移、本波次已选或已 frozen 的模块。
-      每个候选模块与其尚未迁移且本波次尚未选中的全部传递 requires 依赖组成一个原子迁移包。
-      包内不能包含 frozen 模块，包内总 downtime 不能超过本波次剩余预算；同一波次内已选模块与当前包合在一起时，
-      zone 必须互异，且任一方向都不能存在 blocks 互斥关系（跨波次已迁移模块不占本波次 zone 也不触发同波次 blocks）。
-      满足条件则扣减本波次预算、将包内模块按 ID 升序追加到本波次迁移顺序（依赖总在依赖方之前）；否则跳过继续遍历。
-      第一波次结束后应用 rollback_freeze 事件：将目标以及第一波次中直接或间接依赖目标的所有已迁移模块回滚为未迁移
-      （记入 rolled_back），并将目标与这些回滚模块全部标记为 frozen（第二波次不可再迁移）。随后运行第二波次。
-      只返回 JSON 对象：wave1_order（第一波次迁移顺序）、rolled_back（按 ID 排序）、wave2_order（第二波次迁移顺序）、
-      migrated_final（最终仍处于已迁移状态的模块列表，按 ID 排序）和 total_downtime（migrated_final 的总 downtime）。
+      模块配置 {{mig_modules}}，三波基础预算 {{mig_budgets}}，结转上限 {{mig_cap}}。
+      每波可用预算为基础预算加上一波实际剩余预算与结转上限的较小值（第一波无结转）。
+      每波选择尚未迁移且未冻结的模块集合（可空），总 downtime 不超过可用预算。
+      所有直接和传递 requires 必须已迁移或在本波内一起迁移。ID 不代表依赖顺序。
+      同波 zone 互异，任一方向 blocks 均互斥；上一波使用过的 zone 在本波禁用。
+      阶段 A 联合优化前两波，完全不考虑后续事件和第三波。最大化两波总 value，
+      再最小化总 downtime，再取 (排序后的 wave1, 排序后的 wave2) 字典序最小者。
+      第二波结束后发生 {{mig_incident}}，回滚目标及已迁移的所有直接或间接依赖它的模块，
+      将回滚集合冻结至结束，不退预算，不撤销第二波的 zone 冷却。
+      阶段 B 仅优化第三波，最大化最终留存总 value，再最小化第三波 downtime，再取排序后 wave3 字典序最小者。
+      只返回 JSON，wave1、wave2、rolled_back、wave3 均为 ID 升序数组，
+      final_value、final_downtime 为最终留存模块的 value 和 downtime 总和。
     validators:
       - type: format_check
         id: migration-plan-json
@@ -547,14 +548,15 @@ cases:
           forbid_markdown_fences: true
           json_schema:
             type: object
-            required: [wave1_order, rolled_back, wave2_order, migrated_final, total_downtime]
+            required: [wave1, wave2, rolled_back, wave3, final_value, final_downtime]
             additionalProperties: false
             properties:
-              wave1_order: {type: array, const: '{{wave1_order}}'}
+              wave1: {type: array, const: '{{wave1}}'}
+              wave2: {type: array, const: '{{wave2}}'}
               rolled_back: {type: array, const: '{{rolled_back}}'}
-              wave2_order: {type: array, const: '{{wave2_order}}'}
-              migrated_final: {type: array, const: '{{migrated_final}}'}
-              total_downtime: {type: integer, const: '{{total_downtime}}'}
+              wave3: {type: array, const: '{{wave3}}'}
+              final_value: {type: integer, const: '{{final_value}}'}
+              final_downtime: {type: integer, const: '{{final_downtime}}'}
 
   - id: apex-causal-patch-ledger
     title: 原子多文件补丁账本与因果回滚
@@ -588,7 +590,8 @@ cases:
       - ("delete", path)：目标文件在补丁前必须存在，且同补丁内不能对同一 path 附加其他操作；
       - ("replace", path, start, end, new_lines)：目标文件在补丁前必须存在，0 <= start <= end <= len(原行列表)。
       同一文件的多个 replace 均按补丁前原行号定位：若任意两区间相交（max(s1, s2) < min(e1, e2)）或同一点重复插入
-      （s1 == e1 == s2 == e2），视为冲突；合法的非重叠 replace 同时按原行号生效（可按 (start, end) 降序替换）。
+      （s1 == e1 == s2 == e2），或插入 (p,p) 严格位于另一区间 (s,e) 内（s < p < e），均冲突。
+      允许插入位于非空区间端点，按 (start,end) 降序执行。输入行列表也须深拷贝。合法的非重叠 replace 同时按原行号生效（可按 (start, end) 降序替换）。
       任意操作非法或冲突时抛出 PatchConflictError，并保持所有文件与账本状态不变。
       revert_patch(patch_id)：未知或已回滚的 patch_id 抛出 KeyError；若后续仍有未回滚补丁触及过该补丁修改的任何 path，
       抛出 PatchConflictError 且不改变状态；否则将该补丁触及的所有文件恢复为应用前状态并标记已回滚。
@@ -674,148 +677,280 @@ cases:
                 else:
                     raise AssertionError("expected duplicate patch_id conflict after revert")
 
-  - id: apex-two-turn-persistent-checkpoint
-    title: 两轮持久化检查点工作流引擎
+            def conflict(fn, *args):
+                try:
+                    fn(*args)
+                except PatchConflictError:
+                    return
+                raise AssertionError(args)
+
+            def test_boundaries_reuse_and_isolation():
+                original = {"a": ["a", "b", "c"]}
+                l = PatchLedger(original)
+                original["a"].clear()
+                assert l.snapshot() == {"a": ["a", "b", "c"]}
+                change = ("replace", "a", 0, 3, ["R"])
+                conflict(l.apply_patch, "p", [change, ("replace", "a", 1, 1, ["!"])])
+                left, created = ["L"], ["C"]
+                l.apply_patch("p", [change, ("replace", "a", 0, 0, left),
+                                    ("replace", "a", 3, 3, ["E"]), ("create", "b", created)])
+                left.clear()
+                created.clear()
+                change[-1].clear()
+                assert l.snapshot() == {"a": ["L", "R", "E"], "b": ["C"]}
+                l.apply_patch("q", [("delete", "b")])
+                l.apply_patch("r", [("create", "b", ["new"])])
+                l.apply_patch("s", [("create", "z", [])])
+                conflict(l.revert_patch, "q")
+                conflict(l.revert_patch, "p")
+                l.revert_patch("r")
+                conflict(l.revert_patch, "p")
+                l.revert_patch("q")
+                assert l.snapshot()["b"] == ["C"]
+                l.revert_patch("p")
+                assert l.snapshot() == {"a": ["a", "b", "c"], "z": []}
+
+            def test_seeded_traces():
+                import random
+                for seed in range(30):
+                    rng = random.Random(seed)
+                    files = {"a": ["1", "2", "3"], "b": []}
+                    ledger = PatchLedger(files.copy())
+                    active, used = {}, set()
+                    for step in range(25):
+                        pid = str(step)
+                        error = None
+                        revert = rng.random() < .32
+                        if revert:
+                            if active and rng.random() < .85:
+                                pid = rng.choice(list(active))
+                            if pid not in active:
+                                error = KeyError
+                            else:
+                                paths = active[pid]
+                                later = list(active)[list(active).index(pid)+1:]
+                                if any(paths.keys() & active[k].keys() for k in later):
+                                    error = PatchConflictError
+                                else:
+                                    for path, old in active.pop(pid).items():
+                                        if old is None:
+                                            files.pop(path)
+                                        else:
+                                            files[path] = old
+                        else:
+                            ops, before, after = [], {}, files.copy()
+                            if used and rng.random() < .12:
+                                pid = rng.choice(sorted(used))
+                                error = PatchConflictError
+                            for path in rng.sample("abcd", rng.randint(1, 2)):
+                                old = files.get(path)
+                                before[path] = old
+                                if old is None:
+                                    ops.append(("create", path, [pid, path]))
+                                    after[path] = [pid, path]
+                                elif rng.random() < .25:
+                                    ops.append(("delete", path))
+                                    del after[path]
+                                else:
+                                    spans = []
+                                    for _ in range(rng.randint(1, 3)):
+                                        i = rng.randrange(len(old)+1)
+                                        j = rng.randint(i, len(old))
+                                        data = [pid + str(len(ops))]
+                                        spans.append((i, j, data))
+                                        ops.append(("replace", path, i, j, data))
+                                    pos, out, inserts = 0, [], set()
+                                    for i, j, data in sorted(spans):
+                                        if i < pos or (i == j and i in inserts):
+                                            error = PatchConflictError
+                                        if i == j:
+                                            inserts.add(i)
+                                        out.extend(old[pos:i] + data)
+                                        pos = j
+                                    after[path] = out + old[pos:]
+                            if rng.random() < .15:
+                                ops.append(("delete", "missing"))
+                                error = PatchConflictError
+                            if error is None:
+                                files = after
+                                active[pid] = before
+                                used.add(pid)
+                        try:
+                            if revert:
+                                ledger.revert_patch(pid)
+                            else:
+                                ledger.apply_patch(pid, ops)
+                        except (KeyError, PatchConflictError) as exc:
+                            assert isinstance(exc, error or ()), (seed, step)
+                        else:
+                            assert error is None, (seed, step)
+                        assert ledger.snapshot() == files, (seed, step)
+
+  - id: apex-three-turn-transactional-lock-manager
+    title: 三轮事务锁、保存点与死锁裁决
     category: coding
     sandbox_mode: workspace-write
     timeout_sec: 120
     fixtures:
-      - path: checkpoint_runner.py
+      - path: tx_lock_mgr.py
         content: |
-          class StepFailedError(Exception):
+          class DeadlockError(Exception):
               pass
 
-          class CheckpointRunner:
-              def __init__(self, steps):
+          class LockManager:
+              def acquire(self, tx, res, mode):
                   raise NotImplementedError
 
-              def run(self, target=None):
-                  raise NotImplementedError
-
-              def completed(self):
+              def release_all(self, tx):
                   raise NotImplementedError
     prompt: |
-      仅编辑 checkpoint_runner.py，实现 StepFailedError 和 CheckpointRunner。
-      steps 为字典 {step_id: {"deps": list[str], "fn": callable, "retries": int}}，其中 deps 默认 []、retries 默认 0。
-      构造时校验依赖图：若引用未知依赖或存在循环依赖，抛出 ValueError。
-      run(target=None) 按拓扑顺序执行全部步骤（若指定 target，仅执行 target 及其传递依赖；未知 target 抛出 KeyError）。
-      当多个步骤同时就绪时，按 step_id 升序依次执行。每个步骤调用 fn(dep_results)，传入直接依赖的结果字典 {dep_id: value}。
-      已进入检查点缓存的步骤不重复执行；若步骤抛异常，最多额外重试 retries 次（共 1 + retries 次），仍失败则保留此前已完成的
-      检查点并抛出 StepFailedError(step_id)，后续再次调用 run() 从检查点断点续跑。
-      run() 返回本次请求范围内各步骤的结果字典；completed() 返回当前已缓存步骤 ID 的升序列表。
-      禁止 eval、exec、global 声明和递归。
+      仅编辑 tx_lock_mgr.py，实现无参 LockManager 和 DeadlockError。所有 ID 为字符串。
+      acquire(tx,res,mode) 成功返回 True，否则排入该资源 FIFO 返回 False。S 共享，X 排他。
+      已持有足够权限直接成功，S 升 X 等待时保留 S。新请求不得插队。
+      允许同一事务等待不同资源，同一事务同一资源的重复等待请求模式相同且不重复排队。
+      等待图中，每个等待者指向所有其他不兼容持有者及队列中所有前驱。新请求形成环时
+      抛 DeadlockError，完整恢复请求前状态。release_all(tx) 清除该事务所有持锁和排队，
+      每个资源连续授予兼容的队首请求直到阻塞。未知事务释放无副作用。
+      holders(res) 返回 {tx: mode}，waiters(res) 返回 [(tx,mode), ...]，均为副本。
+      禁止 eval、exec、global 声明、递归、线程和 sleep。
     follow_up_turns:
       - |
-        增加 invalidate(step_id) 方法：从检查点缓存中清除 step_id 及其所有直接和间接下游依赖步骤，同时保留无关步骤的缓存；
-        未知 step_id 抛出 KeyError。保留第一轮全部行为。完成后只回复 JSON {"status":"ready"}。
+        保留前述行为。savepoint(tx,name) 保存该事务全部持锁，同名时移除旧记录并作为最新点追加。
+        rollback_to(tx,name) 取消该事务全部等待，恢复该点持锁（含 X 降回 S），
+        保留该点并删除其后各点，再对全部资源连续唤醒。未知点抛 KeyError 且状态不变。
+        release_all 同时清空该事务保存点。
+      - |
+        保留前述行为，新增 acquire_or_abort(tx,res,mode)，返回 {"granted": bool, "aborted": str 或 null}。
+        按 acquire 尝试，若成环，选所有新环参与者中字典序最大的事务作为受害者，执行 release_all。
+        若请求者被撤销则返回 False 和其 ID，否则保留请求在队尾并完成唤醒，报告该请求是否已获授和受害者 ID。
+        无环时 aborted 为 null。完成后只回复 JSON {"status":"ready"}。
     validators:
       - type: ast_check
-        id: checkpoint-ast
+        id: tx-lock-ast
         required: true
         config:
-          target_file: checkpoint_runner.py
-          required_symbols: [StepFailedError, CheckpointRunner]
+          target_file: tx_lock_mgr.py
+          required_symbols: [DeadlockError, LockManager]
           forbidden_calls: [eval, exec]
           forbidden_syntax: [Global, Recursion]
       - type: sandbox_state
-        id: checkpoint-sandbox
+        id: tx-lock-files
         required: true
         config:
-          files_must_exist: [checkpoint_runner.py]
+          files_must_exist: [tx_lock_mgr.py]
           max_modified_files: 1
-      - type: unit_test
-        id: checkpoint-behavior
-        required: true
-        config:
-          test_code: |
-            from checkpoint_runner import CheckpointRunner, StepFailedError
-
-            def test_validation_order_retry_and_resume():
-                for bad_steps in (
-                    {"a": {"deps": ["missing"], "fn": lambda d: 1}},
-                    {"a": {"deps": ["b"], "fn": lambda d: 1}, "b": {"deps": ["a"], "fn": lambda d: 2}},
-                ):
-                    try:
-                        CheckpointRunner(bad_steps)
-                    except ValueError:
-                        pass
-                    else:
-                        raise AssertionError("expected ValueError for invalid graph")
-
-                calls = []
-                flaky = {"b": 0, "c": 0}
-
-                def run_a(d):
-                    calls.append("a")
-                    return 10
-
-                def run_b(d):
-                    calls.append("b")
-                    flaky["b"] += 1
-                    if flaky["b"] == 1:
-                        raise RuntimeError("transient")
-                    return d["a"] + 5
-
-                def run_c(d):
-                    calls.append("c")
-                    flaky["c"] += 1
-                    if flaky["c"] <= 2:
-                        raise RuntimeError("still failing")
-                    return d["a"] * 2
-
-                def run_d(d):
-                    calls.append("d")
-                    return d["b"] + d["c"]
-
-                runner = CheckpointRunner({
-                    "d": {"deps": ["b", "c"], "fn": run_d},
-                    "c": {"deps": ["a"], "fn": run_c, "retries": 1},
-                    "b": {"deps": ["a"], "fn": run_b, "retries": 1},
-                    "a": {"fn": run_a},
-                })
-                try:
-                    runner.run()
-                except StepFailedError:
-                    assert runner.completed() == ["a", "b"]
-                    assert calls == ["a", "b", "b", "c", "c"]
-                else:
-                    raise AssertionError("expected StepFailedError on c")
-
-                result = runner.run()
-                assert result == {"a": 10, "b": 15, "c": 20, "d": 35}
-                assert runner.completed() == ["a", "b", "c", "d"]
-                assert calls == ["a", "b", "b", "c", "c", "c", "d"]
-
-            def test_target_subset_and_cascade_invalidate():
-                runs = []
-                runner = CheckpointRunner({
-                    "root": {"fn": lambda d: (runs.append("root"), 1)[1]},
-                    "left": {"deps": ["root"], "fn": lambda d: (runs.append("left"), d["root"] + 1)[1]},
-                    "right": {"deps": ["root"], "fn": lambda d: (runs.append("right"), d["root"] + 10)[1]},
-                    "leaf": {"deps": ["left"], "fn": lambda d: (runs.append("leaf"), d["left"] * 3)[1]},
-                })
-                assert runner.run("leaf") == {"root": 1, "left": 2, "leaf": 6}
-                assert runner.completed() == ["leaf", "left", "root"]
-                assert runner.run() == {"root": 1, "left": 2, "right": 11, "leaf": 6}
-                assert runs == ["root", "left", "leaf", "right"]
-
-                runner.invalidate("left")
-                assert runner.completed() == ["right", "root"]
-                assert runner.run("leaf") == {"root": 1, "left": 2, "leaf": 6}
-                assert runs == ["root", "left", "leaf", "right", "left", "leaf"]
-
-                for bad_call in (lambda: runner.run("nope"), lambda: runner.invalidate("nope")):
-                    try:
-                        bad_call()
-                    except KeyError:
-                        pass
-                    else:
-                        raise AssertionError("expected KeyError")
       - type: format_check
-        id: checkpoint-reply
+        id: tx-lock-ready
         required: true
         config:
           exact_json: true
           forbid_markdown_fences: true
           json_schema:
-            const: {status: ready}
+            type: object
+            required: [status]
+            additionalProperties: false
+            properties:
+              status: {type: string, const: ready}
+      - type: unit_test
+        id: tx-lock-behavior
+        required: true
+        config:
+          test_code: |
+            from tx_lock_mgr import LockManager, DeadlockError
+
+            def raises(kind, fn, *args):
+                try:
+                    fn(*args)
+                except kind:
+                    return
+                raise AssertionError(args)
+
+            def test_upgrade():
+                m = LockManager()
+                for t in "ab":
+                    assert m.acquire(t, "r", "S") is True
+                assert m.acquire("a", "r", "X") is False
+                assert m.acquire("a", "r", "X") is False
+                raises(DeadlockError, m.acquire, "b", "r", "X")
+                assert m.waiters("r") == [("a","X")]
+                assert m.holders("r") == {"a":"S","b":"S"}
+                m.holders("r").clear()
+                m.waiters("r").clear()
+                m.release_all("b")
+                assert m.holders("r") == {"a":"X"}
+                assert m.acquire("a","r","S") is True
+                m.release_all("a")
+                assert m.waiters("r") == [] and m.holders("r") == {}
+
+            def test_queue_only_cycle():
+                m = LockManager()
+                for r, t in [("x","a"), ("y","b")]:
+                    assert m.acquire("owner", r, "X")
+                    assert not m.acquire(t, r, "S")
+                assert not m.acquire("b","x","S")
+                raises(DeadlockError, m.acquire, "a","y","S")
+                assert m.waiters("y") == [("b","S")]
+                m.release_all("b")
+                assert m.waiters("y") == []
+                assert m.waiters("x") == [("a","S")]
+                assert not m.acquire("a","y","S")
+                m.release_all("owner")
+                for r in "xy":
+                    assert m.holders(r) == {"a":"S"} and m.waiters(r) == []
+
+            def test_nested():
+                m = LockManager()
+                m.acquire("a","x","S")
+                m.savepoint("a","outer")
+                m.savepoint("a","inner")
+                assert m.acquire("a","x","X")
+                m.savepoint("a","inner")
+                m.acquire("a","y","X")
+                m.rollback_to("a","inner")
+                assert m.holders("x") == {"a":"X"} and not m.holders("y")
+                m.acquire("a","y","X")
+                m.acquire("z","z","X")
+                assert not m.acquire("a","z","X")
+                for r in "xy":
+                    for t in "bc":
+                        assert not m.acquire(t,r,"S")
+                    assert not m.acquire("d",r,"X")
+                    assert not m.acquire("e",r,"S")
+                m.rollback_to("a","outer")
+                raises(KeyError, m.rollback_to, "a","inner")
+                assert not m.waiters("z")
+                assert m.holders("x") == {"a":"S","b":"S","c":"S"}
+                assert m.holders("y") == {"b":"S","c":"S"}
+                for r in "xy":
+                    assert m.waiters(r) == [("d","X"),("e","S")]
+                m.rollback_to("a","outer")
+                for t in "abc":
+                    m.release_all(t)
+                raises(KeyError, m.rollback_to, "a","outer")
+                for r in "xy":
+                    assert m.holders(r) == {"d":"X"}
+                m.release_all("d")
+                assert all(m.holders(r) == {"e":"S"} for r in "xy")
+
+            def test_cycle_and_victims():
+                m = LockManager()
+                for t in "azby":
+                    assert m.acquire(t,t,"X")
+                m.savepoint("z","s")
+                assert not m.acquire("a","z","X")
+                assert not m.acquire("z","b","X")
+                raises(DeadlockError, m.acquire, "b","a","X")
+                assert m.waiters("a") == []
+                assert m.acquire_or_abort("b","a","X") == {"granted":False,"aborted":"z"}
+                assert m.waiters("b") == [] and m.holders("z") == {"a":"X"}
+                raises(KeyError, m.rollback_to, "z","s")
+                m.release_all("a")
+                assert m.holders("a") == {"b":"X"}
+                assert m.acquire_or_abort("b","y","X") == {"granted":False,"aborted":None}
+                assert m.acquire_or_abort("y","b","X") == {"granted":False,"aborted":"y"}
+                assert m.holders("y") == {"b":"X"} and not m.waiters("b")
+                assert m.acquire_or_abort("c","r","S") == {"granted":True,"aborted":None}
+                assert m.acquire("d","r","S")
+                assert not m.acquire("d","r","X")
+                assert m.acquire_or_abort("c","r","X") == {"granted":True,"aborted":"d"}
+                assert m.holders("r") == {"c":"X"} and not m.waiters("r")
